@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   createRuntimeRequestBridge,
   MAX_RUNTIME_REQUESTS,
+  NATIVE_RUNTIME_REVIEW_GUIDANCE,
   PERMISSION_RECOVERY_GUIDANCE,
   runtimeConversationQuestion,
   runtimePermissionPrompt,
@@ -150,6 +151,85 @@ test("authorization source identifiers are reviewable without exposing authoriza
   assert.equal(oversized.canUseFileTrust, true);
 });
 
+test("typed boolean authorization state is reviewable without exposing credential assignments", () => {
+  for (const diff of [
+    "bool operationAuthorization = false;",
+    "private readonly bool hasAuthorization = true;",
+    "bool\toperationAuthorization = false;",
+    "\tbool operationAuthorization\t=\tfalse\t;",
+    "class Example {\nbool operationAuthorization = false;\n}",
+    "class Example {\r\n\tbool\toperationAuthorization = true;\r\n}"
+  ]) {
+    const prompt = runtimePermissionPrompt({ kind: "write", fileName: "PermissionExample.cs", diff });
+    assert.equal(prompt.canApprove, true);
+    assert.equal(prompt.canUseFileTrust, true);
+    const state = fixture();
+    state.bridge.receive({ ...prompt, id: randomUUID() });
+    assert.equal(state.requests[0].canApprove, true);
+    assert.match(state.requests[0].details, /bool/);
+  }
+  for (const diff of [
+    'bool operationAuthorization = "synthetic-private-value";',
+    "bool operationAuthorization = ReadValue();",
+    "bool operationAuthorization: false;",
+    "bool operationAuthorization = falseValue;",
+    'bool operationAuthorization = false;\nAuthorization: synthetic-private-value',
+    'bool operationAuthorization = false;\nconst token = "synthetic-private-value";',
+    'bool\toperationAuthorization = false;\nAuthorization: synthetic-private-value',
+    "string operationAuthorization = false;",
+    "bool\toperationAuthorization = ReadValue();",
+    "bool\\toperationAuthorization = false;",
+    "\\nbool operationAuthorization = false;",
+    JSON.stringify({ source: "bool\toperationAuthorization = false;", Authorization: "synthetic-private-value" }),
+    'headers["Authorization"] = false;'
+  ]) {
+    const prompt = runtimePermissionPrompt({ kind: "write", fileName: "PermissionExample.cs", diff });
+    assert.equal(prompt.canApprove, false);
+    assert.equal(prompt.canUseFileTrust, false);
+    assert.ok(prompt.blockedReasons.includes("sensitive-content"));
+    assert.doesNotMatch(prompt.details, /synthetic-private-value/);
+  }
+});
+
+test("report-only SDK resumes disable every tool and reject inherited broad approval", async () => {
+  let resumed = false;
+  await runCopilotSession({
+    repository: "synthetic-repository", sessionId: randomUUID(), resume: true,
+    prompt: "Correct only the retained report.", reportOnly: true, toolApprovalMode: "allow-all"
+  }, {
+    client: {
+      async start() {},
+      async resumeSession(_id, options) {
+        resumed = true;
+        assert.deepEqual(options.tools.availableTools, []);
+        assert.equal(options.tools.search.enabled, false);
+        assert.equal(options.tools.definitions, undefined);
+        return {
+          rpc: managedPolicyRpc(), on() {},
+          async sendAndWait({ prompt }) {
+            assert.equal(prompt, "Correct only the retained report.");
+            for (const request of [
+              { kind: "shell", fullCommandText: "git push" },
+              { kind: "write", fileName: "source.js", diff: "new source" },
+              { kind: "read", path: "source.js" },
+              { kind: "mcp", serverName: "custom", toolName: "publish" }
+            ]) {
+              assert.deepEqual(await options.permissions.onRequest(request), { kind: "reject" });
+              assert.equal((await options.hooks.onPreToolUse({
+                toolName: request.kind, toolArgs: {}
+              }, { sessionId: "synthetic-session" })).permissionDecision, "deny");
+            }
+          }
+        };
+      },
+      async stop() { return []; }
+    },
+    ask() { assert.fail("Reporting correction must not ask for tool access."); },
+    output() {}
+  });
+  assert.equal(resumed, true);
+});
+
 test("guided recovery denies only the exact request, never creates a grant and cannot be replayed", () => {
   const state = fixture();
   const request = { ...state.permission("x".repeat(8193)), automaticRecoveryAttempted: true };
@@ -226,6 +306,7 @@ test("SDK automatically rejects one unreviewable operation for safe recovery bef
           assert.equal(first.kind, "reject");
           assert.match(first.feedback, /FixLab rejected an unreviewable operation/u);
           assert.match(first.feedback, /Do not replay, encode, conceal, split or repackage/u);
+          assert.ok(first.feedback.includes(NATIVE_RUNTIME_REVIEW_GUIDANCE));
           assert.equal(decisions, 0);
           assert.deepEqual(await options.permissions.onRequest({ kind: "shell", fullCommandText: "x".repeat(8193) }),
             { kind: "reject", feedback: PERMISSION_RECOVERY_GUIDANCE });
@@ -592,7 +673,7 @@ for (const resume of [false, true]) {
       rpc: managedPolicyRpc(),
       on(listener) { events.push(listener); },
       async sendAndWait(input) {
-        assert.equal(input.prompt, "Synthetic native-bridge scenario.");
+        assert.equal(input.prompt, `Synthetic native-bridge scenario.\n\n${NATIVE_RUNTIME_REVIEW_GUIDANCE}`);
         const permission = await config.permissions.onRequest({
           kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true
         });
@@ -634,6 +715,61 @@ for (const resume of [false, true]) {
     assert.equal(config.experiments.enableExperimentalMode, true);
     assert.deepEqual(config.filesystem.additionalDirectories, ["reviewed-directory"]);
     assert.deepEqual(output, [{ stream: "stdout", text: "Scenario complete." }]);
+  });
+
+  test(`SDK ${resume ? "resumed" : "fresh"} session can await proposal review after denial without granting tool access`, async () => {
+    let options;
+    let stopped = false;
+    let answerQuestion;
+    let questionArrived;
+    const waiting = new Promise((resolve) => { questionArrived = resolve; });
+    const answer = new Promise((resolve) => { answerQuestion = resolve; });
+    const decisions = [];
+    const session = {
+      rpc: managedPolicyRpc(), on() {},
+      async sendAndWait({ prompt }) {
+        assert.match(prompt, /canReviewPermissions is only a pending legacy folder-review indicator/u);
+        assert.match(prompt, /non-executing proposal, not a permission grant/u);
+        assert.match(prompt, /Respect every earlier denial/u);
+        assert.deepEqual(await options.permissions.onRequest({
+          kind: "shell", fullCommandText: "npm test", managedApprovalRequired: true
+        }), { kind: "reject" });
+        assert.deepEqual(await options.interaction.onUserInputRequest({
+          question: "Review a non-executing proposal to use a different existing test?",
+          choices: ["Review proposal", "Keep blocked"]
+        }), { answer: "Review proposal", wasFreeform: false });
+        assert.deepEqual(await options.permissions.onRequest({
+          kind: "shell", fullCommandText: "npm run test:focused", managedApprovalRequired: true
+        }), { kind: "reject" });
+      }
+    };
+    const startSession = async (...args) => { options = args.at(-1); return session; };
+    const run = runCopilotSession({
+      sessionId: randomUUID(), repository: "synthetic-repository", resume,
+      prompt: "Retained decision: the earlier command was denied; no legacy review is pending."
+    }, {
+      client: {
+        async start() {}, createSession: startSession, resumeSession: startSession,
+        async stop() { stopped = true; return []; }
+      },
+      async ask(request) {
+        decisions.push(request.kind);
+        if (request.kind === "permission") { return { action: "deny" }; }
+        questionArrived();
+        return answer;
+      },
+      output() {}
+    });
+    try {
+      await Promise.race([waiting, run.then(() => assert.fail("The proposal question was never requested."))]);
+      assert.equal(stopped, false);
+      assert.deepEqual(decisions, ["permission", "question"]);
+    } finally {
+      answerQuestion({ action: "answer", answer: "Review proposal", wasFreeform: false });
+      await run;
+    }
+    assert.deepEqual(decisions, ["permission", "question", "permission"]);
+    assert.equal(stopped, true);
   });
 }
 

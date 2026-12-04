@@ -8,8 +8,9 @@ export function validateToolApprovalMode(value = "ask") {
   }
   return value;
 }
-const secret = /bearer\s|(?:password|passwd|secret|token|cookie|api[_-]?key)\s*["':=]|(?:gh[pousr]_|github_pat_|eyJ)[A-Za-z0-9_-]{16,}|https?:\/\/[^/\s]+:[^/\s]+@|[?&](?:sig|code|key|access_token|client_secret)=|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
+const secret = /bearer\s|(?:password|passwd|secret|token|cookie|api[_-]?key)\s*["':=]|(?:gh[pousr]_|github_pat_|eyJ)[A-Za-z0-9_-]{16,}|https?:\/\/[^/\s]+@|[?&](?:sig|code|key|access_token|client_secret)=|-----BEGIN [A-Z ]*PRIVATE KEY-----/i;
 const credentialAssignment = /(?<![\w-])([\w-]+)(?:\s+header)?(?:(?:\\*["'])?\s*(?:\]\s*)?[:=]|\s+is\s+\S)/gi;
+const booleanSourceAssignment = /(?<=\bbool[ \t]+)[A-Za-z_]\w*[ \t]*=[ \t]*(?:true|false)[ \t]*;/g;
 const authorizationHeaderSetter = /\.\s*(?:set|append|setRequestHeader)\s*\(\s*\\*["']authorization\\*["']\s*,/i;
 const basicCredential = /\bbasic\s+([A-Za-z0-9+/]+={0,2})(?![A-Za-z0-9+/=])/gi;
 const credentialQuestion = /\b(?:password|passphrase|passwd|passcode|credential|authorization(?:\s+header)?|verification\s+code|one[ -]time\s+(?:code|password)|(?:MFA|2FA|security|recovery|backup)\s+code|OTP|TOTP|PIN|(?:access|refresh|id|session|authentication)\s*[_-]?\s*token|API\s*[_-]?\s*key|private\s*[_-]?\s*key|client\s*[_-]?\s*secret|cookie|secret)s?\b/i;
@@ -25,12 +26,28 @@ const permissionBlockReasons = {
   "control-characters": "The details contain unsupported control characters. Use an existing reviewed runner/helper; do not encode or repackage this operation."
 };
 
+export const NATIVE_RUNTIME_REVIEW_GUIDANCE =
+  "Native runtime review is available through the live permission and user-question bridges for this executor. " +
+  "Dashboard canReviewPermissions is only a pending legacy folder-review indicator; false or an empty request list " +
+  "does not mean these bridges are unavailable. Await outstanding tools and re-read the same instance/job/request " +
+  "before treating a permission snapshot as a blocker. Respect every earlier denial: never retry, reconstruct, " +
+  "split or repackage its operation, recover hidden details, or infer approval from existing file trust. " +
+  "Continue independent authorized work. If a materially different safe proposal needs an owner decision, " +
+  "present its purpose, exact scope and remaining restrictions through the live user-question tool before ending " +
+  "the stage merely because no review is pending. This is a non-executing proposal, not a permission grant. " +
+  "A question answer never supplies a native permission decision, and Allow all never answers a question. " +
+  "Neither supersedes an earlier denial or bypasses managed policy, sign-in or business-write controls. " +
+  "Use the existing identity-bound source-edit " +
+  "review flow when offered; do not invent a replacement approval. If no safe proposal exists or the owner " +
+  "declines it, report the exact blocker without repeating the request.";
+
 const SAFE_RECOVERY_GUIDANCE =
   "Do not replay, encode, conceal, split or repackage the rejected operation to evade review. " +
   "Reuse existing reviewed repository-owned tests, configured runner commands and authentication helpers. " +
   "Do not create or modify credential-handling code as a workaround. Keep completed evidence and existing failures. " +
   "Human sign-in, managed policy and normal permissions remain required. This grants no new file access, " +
-  "external writes or publication. If a safe prerequisite is unavailable, explain the exact blocker and stop that stage.";
+  "external writes or publication. If a safe prerequisite is unavailable, explain the exact blocker. " +
+  NATIVE_RUNTIME_REVIEW_GUIDANCE;
 
 export const PERMISSION_RECOVERY_GUIDANCE =
   "The user denied this exact operation and requested safe recovery of the blocked stage. " +
@@ -41,9 +58,24 @@ export const AUTOMATIC_PERMISSION_RECOVERY_GUIDANCE =
   SAFE_RECOVERY_GUIDANCE;
 
 function hasCredentialLikeText(value) {
+  if (/^[{["]/u.test(value.trimStart())) {
+    try {
+      JSON.parse(value);
+      // Decode only valid serialized text, never backslash escapes in arbitrary source.
+      value = value.replace(/"(?:\\.|[^"\\])*"/gu, (text) => `"${JSON.parse(text)}"`);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) { throw error; }
+    }
+  }
   if (secret.test(value) || authorizationHeaderSetter.test(value)) { return true; }
-  for (const [, name] of value.matchAll(credentialAssignment)) {
-    if (/authorization/i.test(name)) { return true; }
+  let booleanAssignments;
+  for (const assignment of value.matchAll(credentialAssignment)) {
+    if (/authorization/i.test(assignment[1])) {
+      booleanAssignments ??= new Set(
+        Array.from(value.matchAll(booleanSourceAssignment), (declaration) => declaration.index)
+      );
+      if (!booleanAssignments.has(assignment.index)) { return true; }
+    }
   }
   for (const [, encoded] of value.matchAll(basicCredential)) {
     // Basic credentials encode user:password, unlike ordinary authentication prose.

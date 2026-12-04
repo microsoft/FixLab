@@ -22,6 +22,7 @@ import { EventEmitter } from "node:events";
 import {
   createAzureDevOpsLoader,
   createAzureDevOpsTicketClient,
+  createAzureDevOpsTokenProvider,
   azureDevOpsCommentFingerprint,
   formatAzureDevOpsComment,
   MAX_SCREENSHOT_BYTES,
@@ -38,6 +39,7 @@ import { PR_TEAM_REVIEW_GUIDANCE } from "../dashboard/workflow-policy.js";
 import { ANALYSIS_EVIDENCE_GUIDANCE, analysisEvidenceContext, configuredAnalysisEvidence } from "../dashboard/analysis-evidence.js";
 import { issuePlanConfiguration } from "../dashboard/issue-plans.js";
 import { renderTraceImage } from "../dashboard/trace-image.js";
+import { configuredSecurityEvidence, discoverSecurityEvidence, securityEvidenceReadiness } from "../dashboard/security-evidence.js";
 
 const png = Buffer.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
@@ -579,6 +581,254 @@ test("version phases merge only compatible bounded trace evidence and preserve t
   }
 });
 
+function securityFixture() {
+  const fixture = ticketFixture();
+  fixture.profile.analysis = { securityEvidence: {
+    enabled: true,
+    azureDevOpsProjects: [
+      { organization: "example-org", project: "Example Project" },
+      { organization: "security-org", project: "Security Findings" }
+    ],
+    artifactMappings: [{ component: "runtime", paths: ["package-lock.json"] }]
+  } };
+  writeFileSync(join(fixture.repository, "package-lock.json"), "{}");
+  return fixture;
+}
+
+test("security evidence is opt-in, plans offline and validates source scopes, paths and scanner hashes", async () => {
+  const fixture = securityFixture();
+  try {
+    const neverRead = { tokenProvider() { assert.fail("Planning must not authenticate."); } };
+    assert.equal((await securityEvidenceReadiness(fixture.repository, {}, neverRead)).status, "disabled");
+    const plan = await securityEvidenceReadiness(fixture.repository, fixture.profile, neverRead);
+    assert.equal(plan.status, "incomplete");
+    assert.deepEqual(plan.sources.map(source => source.status), ["not-checked", "not-checked"]);
+    assert.equal(plan.scanner.status, "not-configured");
+    assert.equal(plan.ordinaryBugOnboardingBlocked, false);
+    assert.equal(plan.artifactMappings[0].pathsPresent, true);
+    const configured = fixture.profile.analysis.securityEvidence;
+    configured.remediation = { agencyProfile: "private-security" };
+    const privatePlan = await securityEvidenceReadiness(fixture.repository, fixture.profile, neverRead);
+    assert.equal(privatePlan.remediation.agencyProfile, "private-security");
+    assert.equal(privatePlan.remediation.status, "configured-not-checked");
+    assert.equal(privatePlan.remediation.runtime, "agency");
+    for (const change of [
+      value => { value.azureDevOpsProjects[0].organization = "evil/redirect"; },
+      value => { value.azureDevOpsProjects.push(value.azureDevOpsProjects[0]); },
+      value => { value.artifactMappings[0].paths = ["../outside"]; },
+      value => { value.artifactMappings[0].paths = [".auth/state.json"]; },
+      value => { value.enabled = "true"; },
+      value => { value.remediation.agencyProfile = "--allow-all"; }
+    ]) {
+      const invalid = structuredClone(configured);
+      change(invalid);
+      assert.throws(() => configuredSecurityEvidence(fixture.repository, {
+        analysis: { securityEvidence: invalid }
+      }));
+    }
+    const source = 'throw new Error("Onboarding must not execute a scanner helper.");';
+    writeFileSync(join(fixture.repository, "scanner.mjs"), source);
+    configured.scanner = { helper: "scanner.mjs", helperSha256: createHash("sha256").update(source).digest("hex") };
+    assert.equal((await securityEvidenceReadiness(fixture.repository, fixture.profile, neverRead)).scanner.status,
+      "configured-not-checked");
+    writeFileSync(join(fixture.repository, "scanner.mjs"), source + "\n");
+    assert.throws(() => configuredSecurityEvidence(fixture.repository, fixture.profile), /changed/);
+  } finally { fixture.cleanup(); }
+});
+
+test("security readiness checks only approved project metadata and preserves denial without retries or credentials", async () => {
+  const fixture = securityFixture();
+  try {
+    let tokens = 0;
+    const calls = [];
+    const result = await securityEvidenceReadiness(fixture.repository, fixture.profile, {
+      checkAccess: true,
+      tokenProvider: () => { tokens += 1; return "private-token"; },
+      requestJson: async (url, token) => {
+        assert.equal(token, "private-token");
+        calls.push(url);
+        assert.match(url, /^https:\/\/dev\.azure\.com\/(?:example-org|security-org)\/_apis\/projects\//u);
+        if (url.includes("/security-org/")) {
+          throw Object.assign(new Error("private-denial"), { httpStatus: 403 });
+        }
+        return { name: "Example Project" };
+      }
+    });
+    assert.equal(tokens, 1);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(result.sources.map(source => source.status), ["ready", "access-required"]);
+    assert.equal(result.sources[1].httpStatus, 403);
+    assert.equal(result.scanner.status, "not-configured");
+    assert.doesNotMatch(JSON.stringify(result), /private-token|private-denial/u);
+    let authentications = 0;
+    const expired = await securityEvidenceReadiness(fixture.repository, fixture.profile, {
+      checkAccess: true,
+      tokenProvider() { authentications += 1; throw new Error("private-auth-failure"); },
+      requestJson() { assert.fail("Missing authentication must not send requests."); }
+    });
+    assert.equal(authentications, 1);
+    assert.ok(expired.sources.every(source => source.status === "access-required"));
+  } finally { fixture.cleanup(); }
+});
+
+test("security discovery follows approved finding links but never downloads dashboards or binary attachments", async () => {
+  const fixture = securityFixture();
+  try {
+    const calls = [];
+    const result = await discoverSecurityEvidence(fixture.repository, fixture.profile,
+      "https://dev.azure.com/example-org/Example%20Project/_workitems/edit/42", {
+        tokenProvider: () => "private-token",
+        requestJson: async url => {
+          calls.push(url);
+          assert.equal(new URL(url).hostname, "dev.azure.com");
+          if (url.includes("/comments?")) {
+            return { comments: [{ text: '[FixLab automation old] https://dev.azure.com/example-org/Example%20Project/_workitems/edit/99 password="synthetic-private-value"' }] };
+          }
+          return url.includes("/example-org/")
+            ? { id: 42, fields: { "System.TeamProject": "Example Project", "System.Title": "Security finding", "System.Description":
+              '<a href="https://dev.azure.com/security-org/Security%20Findings/_workitems/edit/43">source</a> AccessKey=private-key' },
+            relations: [{ rel: "AttachedFile", attributes: { name: "scanner.xlsx" }, url: "https://unapproved.example/file" }] }
+            : { id: 43, fields: { "System.TeamProject": "Security Findings", "System.Description":
+              '<a href="https://dataexplorer.azure.com/dashboards/11111111-1111-4111-8111-111111111111?p-VulnId=v-22222222-2222-4222-8222-222222222222">scanner</a>' } };
+        }
+      });
+    assert.equal(calls.length, 4);
+    assert.deepEqual(result.items.map(item => item.id), [42, 43]);
+    assert.equal(result.items[0].attachments[0].status, "not-read");
+    assert.equal(result.references[0].vulnerabilityId, "v-22222222-2222-4222-8222-222222222222");
+    assert.equal(result.references[0].status, "not-read");
+    assert.equal(result.referencesTruncated, false);
+    assert.equal(result.evidenceStatus, "assessment-required");
+    assert.doesNotMatch(JSON.stringify(result), /private-key|private-token/u);
+  } finally { fixture.cleanup(); }
+});
+
+test("security discovery omits credential-bearing ticket fields, comments and attachment names", async () => {
+  const fixture = securityFixture();
+  try {
+    for (const text of [
+      'password="synthetic-private-value"',
+      "'password': 'synthetic-private-value'",
+      'token = "synthetic-private-value"',
+      "Cookie: session=synthetic-private-value; other=private-other-value",
+      'Authorization: "synthetic-private-value"',
+      "https://synthetic-private-value:private-password@example.test/path",
+      "https://synthetic-private-value@example.test/path",
+      'AccountKey="synthetic-private-value"',
+      "AccessKey='synthetic-private-value'",
+      'headers.set("Authorization", "synthetic-private-value")'
+    ]) {
+      const result = await discoverSecurityEvidence(fixture.repository, fixture.profile,
+        "https://dev.azure.com/example-org/Example%20Project/_workitems/edit/42", {
+          tokenProvider: () => "private-token",
+          requestJson: async url => url.includes("/comments?")
+            ? { comments: [{ text }] }
+            : { id: 42, fields: {
+              "System.TeamProject": "Example Project", "System.Title": text,
+              "System.Description": text, "Microsoft.VSTS.TCM.ReproSteps": text,
+              "Microsoft.VSTS.Common.AcceptanceCriteria": text
+            }, relations: [{ rel: "AttachedFile", attributes: { name: text } }] }
+        });
+      assert.doesNotMatch(JSON.stringify(result), /synthetic-private-value|private-other-value|private-password/u, text);
+      assert.match(JSON.stringify(result), /omitted|redacted/iu);
+    }
+  } finally { fixture.cleanup(); }
+});
+
+test("security evidence 401 invalidates the shared token without replaying failed reads", async () => {
+  const fixture = securityFixture();
+  try {
+    for (const operation of ["readiness", "discovery"]) {
+      let tokens = 0;
+      let requests = 0;
+      const tokenProvider = createAzureDevOpsTokenProvider({
+        run() {
+          tokens += 1;
+          return { status: 0, stdout: JSON.stringify({
+            accessToken: "private-token", expires_on: Math.floor(Date.now() / 1000) + 3600
+          }) };
+        }
+      });
+      tokenProvider();
+      const options = { tokenProvider, requestJson: async () => {
+        requests += 1;
+        throw Object.assign(new Error("Rejected private-token"), { httpStatus: 401 });
+      } };
+      const result = operation === "readiness"
+        ? await securityEvidenceReadiness(fixture.repository, fixture.profile, { ...options, checkAccess: true })
+        : await discoverSecurityEvidence(fixture.repository, fixture.profile,
+          "https://dev.azure.com/example-org/Example%20Project/_workitems/edit/42", options);
+      assert.equal(requests, 1, "A rejected token must not be sent again, even to another configured source.");
+      assert.doesNotMatch(JSON.stringify(result), /private-token/u);
+      tokenProvider();
+      assert.equal(tokens, 2, "The next independent operation must reacquire the token.");
+    }
+  } finally { fixture.cleanup(); }
+});
+
+test("security discovery rejects unauthorized scope before authentication and reports bounded incomplete evidence", async () => {
+  const fixture = securityFixture();
+  const root = "https://dev.azure.com/example-org/Example%20Project/_workitems/edit/";
+  try {
+    for (const url of [
+      "https://unapproved.example/42", root.replace("https:", "http:") + "42",
+      root.replace("example-org", "other-org") + "42",
+      root.replace("dev.azure.com", "user@dev.azure.com") + "42",
+      root.replace("dev.azure.com", "dev.azure.com:444") + "42"
+    ]) {
+      await assert.rejects(discoverSecurityEvidence(fixture.repository, fixture.profile, url, {
+        tokenProvider() { assert.fail("Out-of-scope input must not authenticate."); }
+      }));
+    }
+    let calls = 0;
+    const result = await discoverSecurityEvidence(fixture.repository, fixture.profile, root + "42", {
+      tokenProvider: () => "private-token",
+      requestJson: async url => {
+        calls += 1;
+        if (url.includes("/comments?")) { return { comments: [], continuationToken: "more" }; }
+        const id = Number(/workitems\/(\d+)/u.exec(url)[1]);
+        return { id, fields: { "System.TeamProject": "Example Project", "System.Description": id === 42
+          ? [43, 44, 45, 46].map(next => `${root}${next}`).join(" ") + " " +
+            Array.from({ length: 21 }, (_, index) =>
+              `https://dataexplorer.azure.com/dashboards/11111111-1111-4111-8111-${String(index).padStart(12, "0")}`)
+              .join(" ") + " " + "x".repeat(5000)
+          : root + "42" } };
+      }
+    });
+    assert.equal(calls, 8);
+    assert.equal(result.items.length, 4);
+    assert.equal(result.discoveryTruncated, true);
+    assert.equal(result.references.length, 20);
+    assert.equal(result.referencesTruncated, true);
+    assert.equal(result.items[0].description.truncated, true);
+    assert.ok(result.items.every(item => item.commentsTruncated));
+    const denied = await discoverSecurityEvidence(fixture.repository, fixture.profile, root + "42", {
+      tokenProvider: () => "private-token",
+      requestJson: async url => {
+        if (url.includes("/comments?")) { throw Object.assign(new Error("private-body"), { httpStatus: 403 }); }
+        return { id: 42, fields: { "System.TeamProject": "Example Project" } };
+      }
+    });
+    assert.equal(denied.items[0].status, "partial");
+    assert.equal(denied.items[0].commentsHttpStatus, 403);
+    for (const project of [undefined, "Unapproved Project"]) {
+      let requests = 0;
+      await assert.rejects(discoverSecurityEvidence(fixture.repository, fixture.profile, root + "42", {
+        tokenProvider: () => "private-token",
+        requestJson() {
+          requests += 1;
+          return { id: 42, fields: { "System.TeamProject": project } };
+        }
+      }), /response identity or schema/u);
+      assert.equal(requests, 1, "Do not read comments or linked content from a mismatched project.");
+    }
+    await assert.rejects(discoverSecurityEvidence(fixture.repository, fixture.profile, root + "42", {
+      tokenProvider: () => "private-token",
+      requestJson() { throw new Error("private-token invalid JSON or transport"); }
+    }), /transport, response size or JSON/u);
+  } finally { fixture.cleanup(); }
+});
+
 test("incident evidence discovers environment-bound source helpers without executing or granting access", () => {
   const fixture = ticketFixture();
   try {
@@ -1018,7 +1268,7 @@ test("ADO tables render escaped cells without interpreting HTML or splitting esc
   assert.doesNotMatch(formatAzureDevOpsComment("| Topic | Findings |\n| --- | --- |\n| Incomplete |"), /<table/u);
 });
 
-test("ticket feedback gives a high-level summary while retaining detailed work and evidence in history", async () => {
+test("ticket feedback stays concise while retaining detailed work and evidence in history", async () => {
   const fixture = ticketFixture({ readable: true });
   try {
     const result = {
@@ -1041,17 +1291,12 @@ test("ticket feedback gives a high-level summary while retaining detailed work a
       return result;
     } });
     const text = fixture.posted[0].text;
-    assert.match(text, /## Analysis summary\n\| Topic \| Findings \|/u);
-    for (const row of ["What happened", "Confirmed cause", "Evidence", "Code changes", "Validation", "Next action"]) {
-      assert.ok(text.includes(`| ${row} |`), `Missing analysis row: ${row}`);
-    }
-    assert.match(text, /\| Confirmed cause \| A stale row snapshot wins\./u);
-    assert.doesNotMatch(text, /## (Overview|Work in progress|Planned work|Root cause)/);
-    assert.match(text, /The reducer replaces the saved value/u);
-    assert.match(text, /src\/editor\.js:42/u);
+    assert.match(text, /Finding: The saved edit is overwritten by a stale row snapshot\./u);
+    assert.match(text, /Next: Update the reducer and add a focused regression\./u);
+    assert.doesNotMatch(text, /##|\| Topic \||src\/editor\.js:42|The reducer replaces the saved value/u);
     assert.match(text, /Not run: type-check, build and live journey/u);
-    assert.match(formatAzureDevOpsComment(text), /<table/u);
-    assert.ok(text.length < 1500);
+    assert.doesNotMatch(formatAzureDevOpsComment(text), /<table/u);
+    assert.ok(text.length < 650);
     const history = readTicketAutomationHistory(fixture.repository);
     assert.deepEqual(history.attempts[0].report, result.report);
     assert.equal(history.attempts[0].confirmedCause.evidence, result.confirmedCause.evidence);
@@ -1065,6 +1310,66 @@ test("ticket feedback gives a high-level summary while retaining detailed work a
     }
   } finally {
     fixture.cleanup();
+  }
+});
+
+test("concise watcher feedback includes verified existing PRs and their watched-branch mismatch", async () => {
+  const fixture = ticketFixture({ readable: true });
+  let reviews = 0;
+  const url = id => `https://dev.azure.com/example-org/Example%20Project/_git/example-repo/pullrequest/${id}`;
+  const prs = [
+    { id: 16, title: "Remove a development origin.", status: "completed", isDraft: false, targetBranch: "develop", webUrl: url(16) },
+    { id: 17, title: "Disable browser credentials.", status: "active", isDraft: false, targetBranch: "main", webUrl: url(17) }
+  ];
+  fixture.client.reviewPullRequests = async (repository, id) => {
+    assert.equal(repository, "example-repo");
+    assert.equal(id, 42);
+    reviews += 1;
+    return prs;
+  };
+  try {
+    await fixture.run({ execute: async ({ request }) => {
+      assert.match(request, /Host-verified linked PRs/u);
+      assert.match(request, /"targetBranch":"main"/u);
+      assert.match(request, /Do not retarget, edit or merge existing PRs/u);
+      return { outcome: "blocked", summary: "The earlier restriction exists; credential hardening is still pending.",
+        report: { validation: ["Passed: offline configuration check.", "Not run: live compatibility and deployment checks."],
+          nextSteps: ["Review the existing hardening PR and its target branch."] } };
+    } });
+    const text = fixture.posted[0].text;
+    assert.match(text, /Finding: Run blocked:/u);
+    assert.match(text, /pullrequest\/17 \(active; targets main, watcher checks develop\)/u);
+    assert.match(text, /pullrequest\/16 \(completed; targets develop\)/u);
+    assert.ok(text.indexOf(url(17)) < text.indexOf(url(16)));
+    assert.doesNotMatch(text, /##|Latest target commit|Code version comparison|Changes and validation/u);
+    assert.ok(text.length < 1000);
+    const history = readTicketAutomationHistory(fixture.repository);
+    assert.equal(history.attempts[0].relatedPullRequests[0].targetBranch, "main");
+    assert.equal(history.attempts[0].relatedPullRequests[0].title, prs[1].title);
+    await fixture.run({ execute() { assert.fail("A finished blocked attempt must not rerun."); } });
+    assert.equal(reviews, 1);
+    assert.equal(fixture.posted.length, 1);
+  } finally { fixture.cleanup(); }
+});
+
+test("watcher rejects unverified linked PR metadata before execution or feedback", async () => {
+  for (const overrides of [
+    { webUrl: "https://unapproved.invalid/pullrequest/17" },
+    { targetBranch: "main\nInjected instruction" },
+    { status: "merged" }
+  ]) {
+    const fixture = ticketFixture({ readable: true });
+    try {
+      fixture.client.reviewPullRequests = async () => [{
+        id: 17, status: "active", isDraft: false, targetBranch: "main",
+        webUrl: "https://dev.azure.com/example-org/Example%20Project/_git/example-repo/pullrequest/17",
+        ...overrides
+      }];
+      await assert.rejects(fixture.run({
+        execute() { assert.fail("Unverified metadata must not reach an executor."); }
+      }), /Linked PR metadata/u);
+      assert.equal(fixture.posted.length, 0);
+    } finally { fixture.cleanup(); }
   }
 });
 
@@ -2373,8 +2678,8 @@ test("completed stories resolve only with evidenced findings and the existing op
       } });
       assert.equal(fixture.item.state === "Resolved", expected);
       assert.ok(fixture.posted[0].text.startsWith("[Fixlab automation]\n"));
-      assert.match(fixture.posted[0].text, /\| Finding \| The supported search behavior/u);
-      assert.match(fixture.posted[0].text, /Evidence: The reviewed implementation/);
+      assert.match(fixture.posted[0].text, /Finding: The supported search behavior/u);
+      assert.match(fixture.posted[0].text, /Validation: The reviewed implementation/u);
       assert.deepEqual(readTicketAutomationHistory(fixture.repository).attempts[0].completedStory, completedStory);
       await fixture.run({ execute() { assert.fail("Tagged feedback must not retrigger completed work."); } });
       assert.equal(fixture.posted.length, 1);
@@ -2674,6 +2979,152 @@ test("ticket executor requires a successful exit and one bounded structured outc
   } finally { fixture.cleanup(); }
 });
 
+test("ticket reports preserve authorization limitations without accepting credential-bearing text", async () => {
+  const fixture = ticketFixture();
+  try {
+    const limitation = "Not run: live reads. HTTP 403 remains an authorization limitation; incident behavior is unverified.";
+    let executions = 0;
+    const result = await executeTicketAgent({
+      repository: fixture.repository, prompt: "An authorized bounded investigation.",
+      onOutput() {},
+      executor(options) {
+        executions += 1;
+        options.onOutput("stdout", `FIXLAB_TICKET_RESULT|${JSON.stringify({
+          outcome: "analysis", summary: "Source reviewed; live validation remains blocked.",
+          report: { validation: [limitation] }
+        })}\n`);
+        return { completion: Promise.resolve({ code: 0 }), hasStopped: () => true, terminate() {} };
+      }
+    });
+    assert.equal(executions, 1, "Safe access-limit prose must not trigger report correction.");
+    assert.equal(result.outcome, "analysis");
+    assert.deepEqual(result.report.validation, [limitation]);
+    for (const text of [
+      "Authorization: Bearer fixture-private-value",
+      "Proxy-Authorization: Basic dXNlcjpwYXNz",
+      'headers.set("Authorization", "fixture-private-value")',
+      "authorization is fixture-private-value",
+      '"Authorization": "fixture-private-value"',
+      "customAuthorization = fixture-private-value"
+    ]) {
+      assert.throws(() => ticketOutcome({
+        outcome: "analysis", summary: "Source reviewed.", report: { validation: [text] }
+      }), /valid bounded/u);
+    }
+  } finally { fixture.cleanup(); }
+});
+
+test("ticket executor repairs one rejected report only after releasing the stopped session lease", async () => {
+  const fixture = ticketFixture();
+  try {
+    let attempts = 0;
+    let stopped = false;
+    let sessionId;
+    const activities = [];
+    const result = await executeTicketAgent({
+      repository: fixture.repository, prompt: "An authorized bounded investigation.",
+      onOutput() {}, onActivity(value) { activities.push(value); },
+      executor: Object.assign(function executor(options) {
+        attempts += 1;
+        if (attempts === 1) {
+          sessionId = options.sessionId;
+          options.onOutput("stdout", `FIXLAB_TICKET_RESULT|${JSON.stringify({
+            outcome: "analysis", summary: "Existing source fix identified.",
+            report: { evidence: ["x".repeat(201)] }
+          })}\n`);
+        } else {
+          assert.equal(attempts, 2);
+          assert.equal(stopped, true);
+          assert.equal(options.sessionId, sessionId);
+          assert.equal(options.resume, true);
+          assert.equal(options.mode, "validate-only");
+          assert.equal(options.reportOnly, true);
+          assert.equal(options.toolApprovalMode, "ask");
+          assert.match(options.prompt, /REPORTING-ONLY/u);
+          assert.match(options.prompt, /Do not call tools, run commands, repeat checks/u);
+          options.onOutput("stdout", 'FIXLAB_TICKET_RESULT|{"outcome":"analysis","summary":"Existing source fix identified; deployment remains unverified."}\n');
+        }
+        return {
+          completion: Promise.resolve({ code: 0 }), hasStopped: () => stopped,
+          terminate() { stopped = true; }
+        };
+      }, { supportsToolFreeReporting: true })
+    });
+    assert.equal(attempts, 2);
+    assert.equal(result.outcome, "analysis");
+    assert.deepEqual(activities.map(value => value.status), ["running", "passed"]);
+  } finally { fixture.cleanup(); }
+});
+
+test("ticket report correction stays blocked when the executor cannot enforce tool-free reporting", async () => {
+  const fixture = ticketFixture();
+  try {
+    let attempts = 0;
+    const result = await executeTicketAgent({
+      repository: fixture.repository, prompt: "A bounded investigation.", onOutput() {},
+      executor(options) {
+        attempts += 1;
+        options.onOutput("stdout", 'FIXLAB_TICKET_RESULT|{"outcome":"invalid","summary":"Rejected."}\n');
+        return { completion: Promise.resolve({ code: 0 }), hasStopped: () => true, terminate() {} };
+      }
+    });
+    assert.equal(attempts, 1);
+    assert.equal(result.outcome, "blocked");
+    assert.match(result.summary, /cannot enforce tool-free reporting/u);
+  } finally { fixture.cleanup(); }
+});
+
+test("ticket report repair is bounded and ambiguous frames never resume the executor", async () => {
+  const fixture = ticketFixture();
+  try {
+    for (const scenario of ["invalid", "duplicate", "conflicting"]) {
+      let attempts = 0;
+      const displayed = [];
+      const result = await executeTicketAgent({
+        repository: fixture.repository, prompt: "A bounded investigation.",
+        onOutput(_stream, text) { displayed.push(text); },
+        executor: Object.assign(function executor(options) {
+          attempts += 1;
+          const frame = scenario === "duplicate"
+            ? 'FIXLAB_TICKET_RESULT|{"outcome":"analysis","summary":"One result."}\n'
+            : 'FIXLAB_TICKET_RESULT|{"outcome":"invalid","summary":"Bearer private-value"}\n';
+          options.onOutput("stdout", frame + (scenario === "duplicate" ? frame : ""));
+          if (scenario === "conflicting") {
+            options.onOutput("stdout", 'FIXLAB_TICKET_RESULT|{"outcome":"analysis","summary":"A conflicting result."}\n');
+          }
+          return { completion: Promise.resolve({ code: 0 }), hasStopped: () => true, terminate() {} };
+        }, { supportsToolFreeReporting: true })
+      });
+      assert.equal(attempts, scenario === "invalid" ? 2 : 1);
+      assert.equal(result.outcome, "blocked");
+      assert.doesNotMatch(displayed.join(""), /private-value|FIXLAB_TICKET_RESULT/u);
+    }
+  } finally { fixture.cleanup(); }
+});
+
+test("ticket report repair does not resume a cancelled or unverified-running executor", async () => {
+  for (const cancelled of [false, true]) {
+    const fixture = ticketFixture();
+    try {
+      const controller = new AbortController();
+      let attempts = 0;
+      const run = executeTicketAgent({
+        repository: fixture.repository, prompt: "A bounded investigation.", signal: controller.signal,
+        onOutput() {},
+        executor(options) {
+          attempts += 1;
+          options.onOutput("stdout", 'FIXLAB_TICKET_RESULT|{"outcome":"invalid","summary":"Rejected."}\n');
+          if (cancelled) { controller.abort(); }
+          return { completion: Promise.resolve({ code: 0 }), hasStopped: () => cancelled, terminate() {} };
+        }
+      });
+      if (cancelled) { assert.equal((await run).outcome, "blocked"); }
+      else { await assert.rejects(run, error => error.ownedExecutorRunning === true); }
+      assert.equal(attempts, 1);
+    } finally { fixture.cleanup(); }
+  }
+});
+
 test("ticket output is redacted before forwarding, including split credentials and final stderr fragments", async () => {
   const fixture = ticketFixture();
   try {
@@ -2806,6 +3257,230 @@ test("executor launch failures release a lease only when launch is explicitly kn
   }
 });
 
+test("ADO token reuse is bounded by expiry and stays invalidatable in memory", () => {
+  let time = 1800000000000;
+  let calls = 0;
+  let lifetime = 3600;
+  const provider = createAzureDevOpsTokenProvider({
+    now: () => time,
+    run(command, args) {
+      assert.equal(command, "az");
+      assert.deepEqual(args, ["account", "get-access-token", "--resource",
+        "499b84ac-1321-427f-aa17-267ca6975798", "--output", "json"]);
+      calls += 1;
+      return { status: 0, stdout: JSON.stringify({
+        accessToken: `private-test-token-${calls}`,
+        ...(lifetime === null ? {} : { expires_on: Math.floor(time / 1000) + lifetime })
+      }) };
+    }
+  });
+  assert.equal(provider(), "private-test-token-1");
+  time += 299000;
+  assert.equal(provider(), "private-test-token-1");
+  assert.equal(calls, 1);
+  time += 1000;
+  assert.equal(provider(), "private-test-token-2");
+  provider.invalidate();
+  lifetime = 121;
+  assert.equal(provider(), "private-test-token-3");
+  time += 1000;
+  assert.equal(provider(), "private-test-token-4");
+  provider.invalidate();
+  lifetime = null;
+  assert.equal(provider(), "private-test-token-5");
+  assert.equal(provider(), "private-test-token-6");
+  lifetime = -1;
+  assert.throws(provider, /expired access token/u);
+});
+
+test("ADO token acquisition bounds timeout retries and never exposes CLI credential output", () => {
+  const valid = { status: 0, stdout: JSON.stringify({ accessToken: "private-test-token" }) };
+  const timeout = { status: null, error: { code: "ETIMEDOUT" }, stderr: "private-test-token" };
+  let calls = 0;
+  const recovered = createAzureDevOpsTokenProvider({
+    run: () => ++calls === 1 ? timeout : valid
+  });
+  assert.equal(recovered(), "private-test-token");
+  assert.equal(calls, 2);
+  for (const [result, code, count] of [
+    [timeout, "FIXLAB_ADO_TOKEN_TIMEOUT", 2],
+    [{ status: 1, stderr: "private-test-token AADSTS50076 person@example.invalid" }, "FIXLAB_ADO_TOKEN_UNAVAILABLE", 1],
+    [{ status: 0, stdout: "private-test-token invalid JSON" }, "FIXLAB_ADO_TOKEN_RESPONSE", 1],
+    [{ status: 0, stdout: "{}" }, "FIXLAB_ADO_TOKEN_RESPONSE", 1]
+  ]) {
+    let attempts = 0;
+    const provider = createAzureDevOpsTokenProvider({ run() { attempts += 1; return result; } });
+    assert.throws(provider, error => {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /private-test-token|person@example/u);
+      if (result.status === 1) { assert.match(error.message, /AADSTS50076/u); }
+      return true;
+    });
+    assert.equal(attempts, count);
+  }
+});
+
+test("ADO 401 invalidates the shared token without replaying loader or client requests", async () => {
+  for (const source of ["loader", "client"]) {
+    let tokens = 0;
+    let requests = 0;
+    const tokenProvider = createAzureDevOpsTokenProvider({
+      run() {
+        tokens += 1;
+        return { status: 0, stdout: JSON.stringify({
+          accessToken: "private-test-token", expires_on: Math.floor(Date.now() / 1000) + 3600
+        }) };
+      }
+    });
+    tokenProvider();
+    const profile = { azureDevOps: { organization: "example-org", project: "Example Project" } };
+    const options = { tokenProvider, requestJson: async () => {
+      requests += 1;
+      throw Object.assign(new Error("Denied private-test-token"), { httpStatus: 401 });
+    } };
+    const run = source === "loader"
+      ? () => createAzureDevOpsLoader(options)({ workItem: "42", profile, includeImages: false })
+      : () => createAzureDevOpsTicketClient({ ...options, profile }).findTagged("FixLab", ["Example Project\\Application"]);
+    await assert.rejects(run, error => {
+      assert.equal(error.httpStatus, 401);
+      assert.doesNotMatch(error.message, /private-test-token/u);
+      return true;
+    });
+    assert.equal(requests, source === "loader" ? 2 : 1);
+    tokenProvider();
+    assert.equal(tokens, 2);
+  }
+});
+
+test("watcher retries blocked read-only polls and confirms idle only after ADO reads finish", async () => {
+  const fixture = ticketFixture();
+  const controller = new AbortController();
+  try {
+    await fixture.run({ execute: async () => ({ outcome: "analysis", summary: "Already investigated." }) });
+    let polls = 0;
+    let waits = 0;
+    const events = [];
+    fixture.client.findTagged = async () => {
+      polls += 1;
+      assert.equal(readTicketAutomationHistory(fixture.repository).status, "polling");
+      if (polls === 1) {
+        throw Object.assign(new Error("Token acquisition unavailable."), { code: "FIXLAB_ADO_TOKEN_UNAVAILABLE" });
+      }
+      return [42];
+    };
+    fixture.client.load = async () => {
+      assert.equal(readTicketAutomationHistory(fixture.repository).status, "polling");
+      if (polls === 2) {
+        throw Object.assign(new Error("Token acquisition timed out."), { code: "FIXLAB_ADO_TOKEN_TIMEOUT" });
+      }
+      return structuredClone(fixture.item);
+    };
+    await assert.rejects(fixture.run({
+      once: false, signal: controller.signal, onEvent: message => events.push(message),
+      execute() { assert.fail("Completed work must not rerun after read recovery."); },
+      async wait(milliseconds) {
+        assert.equal(milliseconds, fixture.plan.pollSeconds * 1000);
+        waits += 1;
+        const history = readTicketAutomationHistory(fixture.repository);
+        assert.equal(history.status, waits < 3 ? "blocked" : "idle");
+        if (waits === 3) {
+          assert.match(history.message, /ADO scan completed; checked work items: 42/u);
+          controller.abort();
+          controller.signal.throwIfAborted();
+        }
+      }
+    }), { name: "AbortError" });
+    assert.equal(polls, 3);
+    assert.equal(events.length, 2);
+    assert.equal(fixture.posted.length, 1);
+    assert.equal(readTicketAutomationHistory(fixture.repository).attempts.length, 1);
+    fixture.client.findTagged = async () => {
+      throw Object.assign(new Error("Token acquisition unavailable."), { code: "FIXLAB_ADO_TOKEN_UNAVAILABLE" });
+    };
+    await assert.rejects(fixture.run({
+      execute() { assert.fail("A failed single-pass read must not execute."); }
+    }), { code: "FIXLAB_ADO_TOKEN_UNAVAILABLE" });
+  } finally { fixture.cleanup(); }
+});
+
+test("watcher never treats a token failure during feedback as a retryable discovery poll", async () => {
+  const fixture = ticketFixture();
+  let writes = 0;
+  fixture.client.comment = async () => {
+    writes += 1;
+    throw Object.assign(new Error("Token acquisition timed out."), { code: "FIXLAB_ADO_TOKEN_TIMEOUT" });
+  };
+  try {
+    await assert.rejects(fixture.run({
+      once: false,
+      execute: async () => ({ outcome: "analysis", summary: "The scoped finding." }),
+      wait() { assert.fail("Uncertain feedback must not enter the read-only poll retry."); }
+    }), { code: "FIXLAB_ADO_TOKEN_TIMEOUT" });
+    assert.equal(writes, 1);
+    const history = readTicketAutomationHistory(fixture.repository);
+    assert.equal(history.status, "blocked");
+    assert.equal(history.attempts[0].status, "feedback-pending");
+  } finally { fixture.cleanup(); }
+});
+
+for (const pending of ["snapshot", "authentication"]) {
+  test(`watcher recovers read-only sign-in failures for ${pending}-pending jobs without duplicating execution`, async () => {
+    const fixture = ticketFixture({ readable: true });
+    const controller = new AbortController();
+    let executions = 0;
+    let waits = 0;
+    try {
+      if (pending === "snapshot") {
+        await assert.rejects(fixture.run({
+          prepareSnapshot() { throw new Error("Synthetic snapshot fetch failure."); },
+          execute() { assert.fail("Preparation failed before execution."); }
+        }), /Synthetic snapshot fetch failure/u);
+      } else {
+        await fixture.run({ execute: async ({ onSession }) => {
+          onSession(randomUUID());
+          return { outcome: "blocked", summary: "Approved read requires sign-in.",
+            authenticationRequired: { provider: "azure-cli", reason: "Approved sign-in expired." } };
+        } });
+      }
+      const load = fixture.client.load;
+      let reads = 0;
+      fixture.client.load = async id => {
+        if (++reads === 1) {
+          throw Object.assign(new Error("Token acquisition timed out."), { code: "FIXLAB_ADO_TOKEN_TIMEOUT" });
+        }
+        return load(id);
+      };
+      await assert.rejects(fixture.run({
+        once: false, signal: controller.signal,
+        ...(pending === "authentication" ? { resumeWorkItemId: 42 } : {}),
+        execute: async () => {
+          executions++;
+          return { outcome: "analysis", summary: "The scoped read recovered." };
+        },
+        async wait(milliseconds) {
+          assert.equal(milliseconds, fixture.plan.pollSeconds * 1000);
+          const history = readTicketAutomationHistory(fixture.repository);
+          if (++waits === 1) {
+            assert.equal(history.status, "blocked");
+            assert.match(history.message, /sign-in check timed out/u);
+            assert.doesNotMatch(history.message, /Sensitive detail omitted/u);
+            assert.equal(history.attempts[0].status, `${pending}-pending`);
+            assert.equal(executions, 0);
+          } else {
+            assert.equal(history.attempts[0].status, "complete");
+            controller.abort();
+            controller.signal.throwIfAborted();
+          }
+        }
+      }), { name: "AbortError" });
+      assert.equal(waits, 2);
+      assert.equal(executions, 1);
+      assert.equal(readTicketAutomationHistory(fixture.repository).attempts.length, 1);
+      assert.equal(fixture.posted.length, pending === "snapshot" ? 1 : 2);
+    } finally { fixture.cleanup(); }
+  });
+}
+
 test("ADO automation client confines reads and feedback to the configured project and verifies draft state", async () => {
   const calls = [];
   let draft = true;
@@ -2841,7 +3516,7 @@ test("ADO automation client confines reads and feedback to the configured projec
         return { value: [{ id: linkedTicketId }] };
       }
       if (url.includes("/pullrequests/")) {
-        return { pullRequestId: 17, isDraft: draft, status: "active",
+        return { pullRequestId: 17, isDraft: draft, status: "active", title: "Existing scoped change",
           targetRefName: "refs/heads/develop", repository: { id: linkedRepository, name: "example-repo" } };
       }
       if (url.includes("/comments?")) {
@@ -2875,6 +3550,8 @@ test("ADO automation client confines reads and feedback to the configured projec
   assert.equal(reviewed[0].id, 17);
   assert.equal(reviewed[0].isDraft, true);
   assert.equal(reviewed[0].status, "active");
+  assert.equal(reviewed[0].targetBranch, "develop");
+  assert.equal(reviewed[0].title, "Existing scoped change");
   assert.match(reviewed[0].webUrl, /example-repo\/pullrequest\/17$/);
   linkedRepository = "other-repository";
   await assert.rejects(client.reviewPullRequests("example-repo", 42), /could not be verified/);
@@ -3008,7 +3685,7 @@ test("Azure DevOps loader returns safe fields without exposing tokens", async ()
         },
         _links: {
           html: {
-            href: "https://dev.azure.com/profile-org/Profile%20Project/_workitems/edit/42"
+            href: "https://dev.azure.com/profile-org/12345678-1234-1234-1234-123456789abc/_workitems/edit/42"
           }
         }
       };
@@ -3030,6 +3707,7 @@ test("Azure DevOps loader returns safe fields without exposing tokens", async ()
   assert.equal(item.description, "Save & continue fails.");
   assert.equal(item.reproduction, "- Open");
   assert.equal(item.acceptanceCriteria, "Save succeeds.");
+  assert.equal(item.webUrl, "https://dev.azure.com/profile-org/Profile%20Project/_workitems/edit/42");
   assert.deepEqual(item.comments, [
     {
       author: "Reviewer",

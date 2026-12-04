@@ -47,6 +47,7 @@ import { componentRetrievalGuidance } from "./affected-surface.js";
 import { apiAuthenticationConfiguration } from "./api-authentication.js";
 import { analysisEvidenceContext, configuredAnalysisEvidence } from "./analysis-evidence.js";
 import { issuePlanConfiguration, issuePlanContext, SOURCE_GUIDED_ANALYSIS } from "./issue-plans.js";
+import { securityEvidenceContext, securityRemediationProfile } from "./security-evidence.js";
 import { createDevWriteApproval, createPpeWriteApproval, createPostBaseApproval, createPostWriteApproval, inspectPostBaseConfiguration, inspectDevApiConfiguration, inspectPpeWriteConfiguration, isOriginWriteApproval, persistentDevApiConfiguration } from "./dev-post.js";
 import { browserConfigurationErrors } from "./repository-setup.js";
 import { applyRepositorySettings, inspectRepositorySettings, localRepository, planRepositorySettings } from "./repository-settings.js";
@@ -56,7 +57,7 @@ import { portalApiProofRevision } from "./portal-api-proof.js";
 import { prepareSharedWorktree, reviewSharedWorktree, sharedWorktreeConfig, sharedWorktreeGuidance, stashReviewedSharedWorktree, verifySharedWorktreeBranch } from "./shared-worktree.js";
 import { compactControlResult, conversationOperations } from "./conversation-operations.js";
 const windowsOwnedTrees = new WeakMap();
-import { ValidationSession, validationGates, selectedValidationGates, defaultValidationIntent } from "./validation-gates.js";
+import { ValidationSession, validationGates, stagedLiveValidationGates, selectedValidationGates, defaultValidationIntent } from "./validation-gates.js";
 import { repositoryState } from "../bin/structured-command.js";
 import { readTicketAutomationHistory, readTicketAutomationTitles, reviewInterruptedTicket, reconcileInterruptedTicket, reviewTicketHandoff } from "./ticket-automation.js";
 import { sanitizeCommandOutput } from "../bin/structured-command.js";
@@ -1070,6 +1071,12 @@ function getPullRequestReadiness(job) {
   };
 }
 
+function repositoryReadyForJob(readiness, job) {
+  return readiness.profileReady || (readiness.draftOnlyReady &&
+    (allowsUnverifiedDraft(job) ||
+      (readiness.configurationReady && allowsDraftIntegrationDeferral(job))));
+}
+
 export function inspectRepository(repository) {
   const resolvedRepository = resolve(repository);
   pruneArtifactDirectories(resolvedRepository);
@@ -1142,6 +1149,10 @@ export function inspectRepository(repository) {
       postBaseSetupErrors: postBases.errors,
       devApiConfigured: devApi.configured,
       devApiSetupError: devApi.error,
+      liveValidationPhases: stagedLiveValidationGates(profile).map(gate => ({
+        id: gate.id, command: `${gate.command} ${gate.args.join(" ")}`,
+        workingDirectory: gate.workingDirectory
+      })),
       playwrightMode: profile.browserAutomation?.mode ?? "browser",
       profilePath,
       environments: configuredValidationEnvironments(profile),
@@ -1237,6 +1248,7 @@ export function buildJobPrompt({
       commentsWarning
     })
   );
+  const securityGuidance = securityEvidenceContext(`${request}\n${JSON.stringify(intakeSummary)}`);
   const bugResults = extractBugResults(request, intakeWorkItems);
   const outputProtocol = `FixLab output protocol (follow before any tool call):
 - First emit FIXLAB_STAGE|intake|running|Accepted the request and starting intake.
@@ -1340,6 +1352,7 @@ ${intakeSummary.length ? `Loaded work items: ${JSON.stringify(intakeSummary)}\n`
 Repository requirements:
 - Read .github/fixlab/repository-profile.json and all applicable repository instructions; preserve safety, authentication, environment and process ownership.
 ${COPILOT_EXECUTION_GUIDANCE}
+${securityGuidance}
 ${RUNTIME_RECOVERY_GUIDANCE}
 ${browserDataGuidance}
 ${apiOnly ? API_ONLY_PLAYWRIGHT_GUIDANCE : EXISTING_APPLICATION_GUIDANCE}
@@ -1398,6 +1411,7 @@ Use this concise metadata only to avoid repeated discovery. Verify task-specific
 Repository requirements:
 - Read .github/fixlab/repository-profile.json and all repository-owned instructions before acting.
 ${COPILOT_EXECUTION_GUIDANCE}
+${securityGuidance}
 ${RUNTIME_RECOVERY_GUIDANCE}
 ${browserDataGuidance}
 ${apiOnly ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
@@ -2029,6 +2043,7 @@ export function buildAgencyInvocation({
   packageRoot,
   prompt,
   sessionId,
+  profile = {},
   resume = false,
   additionalDirs = [],
   toolApprovalMode = "ask"
@@ -2036,11 +2051,13 @@ export function buildAgencyInvocation({
   if (!sessionId) {
     throw new Error("Agency invocation requires a session ID");
   }
+  const agencyProfile = securityRemediationProfile(profile);
   return {
     args: [
       "copilot",
       "--session-id",
       sessionId,
+      ...(agencyProfile ? ["--profile", agencyProfile] : []),
       "--",
       "--plugin-dir",
       packageRoot,
@@ -2104,7 +2121,7 @@ function findDirectExecutable(command) {
 }
 
 function createExecutor({ command, packageRoot, buildInvocation, defaultModel = "", native = false }) {
-  return ({
+  const execute = ({
     repository,
     artifactDirectories = [],
     runtimeDirectories = [],
@@ -2113,6 +2130,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
     resume,
     model,
     mode,
+    reportOnly = false,
     usage,
     inputTokenLimit,
     toolApprovalMode = "ask",
@@ -2128,6 +2146,11 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
     onUsage = () => {},
     onRuntimeRequests = () => {}
   }) => {
+    if (reportOnly && !native) {
+      const error = new Error("This CLI executor cannot enforce tool-free reporting; no correction was started.");
+      error.executorNotStarted = true;
+      throw error;
+    }
     const executable = native ? process.execPath : findDirectExecutable(command);
     if (!executable) {
       const error = new Error(
@@ -2140,6 +2163,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
     try {
       invocation = buildInvocation({
         packageRoot,
+        ...(command === "agency" ? { profile: loadRepositoryProfile(repository) } : {}),
         prompt,
         sessionId,
         resume,
@@ -2159,7 +2183,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
       invocation = {
         args: [join(packageRoot, "dashboard", "copilot-session.js")],
         input: JSON.stringify({
-          type: "start", packageRoot, repository, prompt, sessionId, resume, usage, mode, inputTokenLimit, toolApprovalMode, protectedPaths, fileAccess, dashboardPort, targetEnvironment, testMutationMode, selectedTestMutationMode, allowPostRequests, postWriteApproval,
+          type: "start", packageRoot, repository, prompt, sessionId, resume, usage, mode, reportOnly, inputTokenLimit, toolApprovalMode, protectedPaths, fileAccess, dashboardPort, targetEnvironment, testMutationMode, selectedTestMutationMode, allowPostRequests, postWriteApproval,
           model: model ?? defaultModel,
           additionalDirs: [
             ...linkedDependencyDirectories(repository), ...artifactDirectories, ...runtimeDirectories
@@ -2330,6 +2354,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
       }
     };
   };
+  return Object.assign(execute, { supportsToolFreeReporting: Boolean(native) });
 }
 
 export function createProcessCompletion(
@@ -4146,6 +4171,13 @@ export function createDashboardServer({
     persistDashboardState();
   }
 
+  function recordBusinessWriteStart() {
+    persistDashboardState();
+    if (dashboardHistoryWarning) {
+      throw new Error("Business-write execution cannot start until its attempt is durably recorded in dashboard history.");
+    }
+  }
+
   function archiveJob(job) {
     if (!job || completedJobs.some((entry) => entry.id === job.id)) {
       return;
@@ -4517,8 +4549,7 @@ export function createDashboardServer({
         if (job.sharedWorkspace) {
           persistDashboardState();
           const readiness = inspectRepository(resolvedRepository);
-          if (!readiness.profileReady &&
-              !(readiness.draftOnlyReady && allowsUnverifiedDraft(job))) {
+          if (!repositoryReadyForJob(readiness, job)) {
             throw new Error(`Shared checkout configuration is not ready after branch acquisition: ${readiness.error}`);
           }
           pushLog(job, {
@@ -4549,6 +4580,7 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
   node "${join(packageRoot, "bin", "fixlab.js")}" gate --port ${server.address().port} --job ${job.id} --gate <id> --repository "${resolvedRepository}"
 - Required gate IDs: ${validation.gates.filter((gate) => gate.required).map((gate) => gate.id).join(", ") || "none"}.
 - Optional gate IDs: ${validation.gates.filter((gate) => !gate.required).map((gate) => gate.id).join(", ") || "none"}. Optional means runnable, not passed.
+${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: run live-synthetic through the dashboard first, with real mutations intercepted. Only its fresh successful executor result unlocks live-business-write for the same checkout/profile/helper revision. Then use that gate for real DEV test-record writes and independent saved-state assertions. Both npm scripts must contain scenario assertions, not just setup or sign-in. Record IDs, request correlations, actual screenshots and permitted cleanup outcomes without credentials or raw business data. Synthetic results never prove backend writes. Do not execute these scripts outside their gates, change read-only selections, claim stage markers as proof, or replay business writes after an uncertain/failed attempt; reconcile the outcome before a new reviewed job." : ""}
 - These operations return compact structured evidence. Do not run the same required commands separately.
 - Validation intent: ${job.validationSession.validationIntent ?? "full"}. ${job.validationSession.advisory ? "Efficient delivery separates applicability from publication requirements. Broad unit tests and optional builds run only by saved preference or explicit selection. Explicit required: true gates still run before publication." : "Full runs every configured gate."} Affected uses explicit profile policies or conservative automatic component mappings; the dashboard, not the agent, determines applicability from the complete Git diff.
 - Invoke the configured gates after changes. An excluded gate returns NOT APPLICABLE, never PASS. Do not run its command separately or claim that it passed.
@@ -5494,7 +5526,8 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
           body.gateId,
           body.repository,
           loadRepositoryProfile(resolvedRepository),
-          { jobId: job.id, environment: { FIXLAB_HELPER_ROOT: packageRoot,
+          { jobId: job.id, onBusinessWriteStart: recordBusinessWriteStart,
+            environment: { FIXLAB_HELPER_ROOT: packageRoot,
             FIXLAB_REPOSITORY: resolvedRepository, FIXLAB_DEV_API_ENVIRONMENT: job.targetEnvironment ?? "",
             FIXLAB_DEV_API_MUTATION_MODE: job.testEvidence.mutationMode,
             FIXLAB_DEV_API_SELECTED_MUTATION_MODE: job.testEvidence.selectedMutationMode ?? "" } }
@@ -5571,7 +5604,13 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
             for (const gate of gates) {
               if (operation.cancelled) {break;}
               const result = await job.validationSession.run(gate.id, resolvedRepository,
-                loadRepositoryProfile(resolvedRepository), { jobId: job.id });
+                loadRepositoryProfile(resolvedRepository), {
+                  jobId: job.id, onBusinessWriteStart: recordBusinessWriteStart, environment: {
+                  FIXLAB_HELPER_ROOT: packageRoot, FIXLAB_REPOSITORY: resolvedRepository,
+                  FIXLAB_DEV_API_ENVIRONMENT: job.targetEnvironment ?? "",
+                  FIXLAB_DEV_API_MUTATION_MODE: job.testEvidence.mutationMode,
+                  FIXLAB_DEV_API_SELECTED_MUTATION_MODE: job.testEvidence.selectedMutationMode ?? ""
+                } });
               pushLog(job, { index: job.nextLogIndex, timestamp: new Date().toISOString(),
                 stream: "dashboard", message: result.summary });
               recordJobMetric(job);
@@ -7362,6 +7401,10 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
             repositoryProfile.validation?.liveTestsRequired !== false) {
           targetEnvironment = allowedEnvironments[0];
         }
+        if (stagedLiveValidationGates(repositoryProfile).length && !skipLiveTests && !deferValidation &&
+            !/^dev$/iu.test(body.targetEnvironment?.trim())) {
+          throw new Error("Staged synthetic and business-write validation requires selecting DEV before starting the job.");
+        }
         if (body.allowDevWrites === true && targetEnvironment.toLowerCase() !== "dev") {
           throw new Error("Broad DEV writes are available only for an explicitly selected DEV environment.");
         }
@@ -7462,11 +7505,10 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
       }
 
       const readiness = inspectRepository(resolvedRepository);
-      if (!readiness.repositoryReady || (!readiness.profileReady &&
-          !(readiness.draftOnlyReady && allowsUnverifiedDraft({
+      if (!readiness.repositoryReady || !repositoryReadyForJob(readiness, {
             mode: body.mode, workflow, deferValidation, manualLocalhostTest,
             runAllUiScenarios, testEvidence
-          })))) {
+          })) {
         sendJson(response, 400, { error: readiness.error, readiness });
         return;
       }

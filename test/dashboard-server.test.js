@@ -792,6 +792,41 @@ test("Agency executor passes the stable Copilot agent through and keeps long pro
   );
 });
 
+test("private remediation profiles select Agency configuration without granting tools or changing Copilot", () => {
+  const profile = { analysis: { securityEvidence: {
+    enabled: true, remediation: { agencyProfile: "private-security" }
+  } } };
+  const options = { packageRoot, prompt: "Review the configured security finding.", sessionId: randomUUID(), profile };
+  for (const resume of [false, true]) {
+    const invocation = buildAgencyInvocation({ ...options, resume });
+    const index = invocation.args.indexOf("--profile");
+    assert.equal(invocation.args[index + 1], "private-security");
+    assert.ok(index > 0 && index < invocation.args.indexOf("--"));
+    assert.equal(invocation.args.includes("--allow-all-tools"), false);
+    assert.equal(invocation.args.includes("fixlab:fixlab"), true);
+    assert.equal(invocation.input, options.prompt);
+    assert.equal(buildCopilotInvocation({ ...options, resume }).args.includes("--profile"), false);
+  }
+  profile.analysis.securityEvidence.enabled = false;
+  assert.equal(buildAgencyInvocation(options).args.includes("--profile"), false);
+  profile.analysis.securityEvidence.enabled = true;
+  for (const agencyProfile of ["--allow-all", "../other", "private;command", "", null]) {
+    profile.analysis.securityEvidence.remediation.agencyProfile = agencyProfile;
+    assert.throws(() => buildAgencyInvocation(options), /named Agency profile/u);
+  }
+});
+
+test("CLI executors refuse tool-free report correction before launching a process", () => {
+  for (const runtime of ["agency", "copilot"]) {
+    const executor = createRuntimeExecutor({ packageRoot, runtime, native: false });
+    assert.equal(executor.supportsToolFreeReporting, false);
+    assert.throws(() => executor({
+      repository: "synthetic-repository", sessionId: randomUUID(), resume: true,
+      prompt: "Correct only the report.", reportOnly: true, toolApprovalMode: "allow-all"
+    }), error => error.executorNotStarted === true && /tool-free reporting/u.test(error.message));
+  }
+});
+
 test("local browser opener accepts only credential-free loopback URLs", async () => {
   const launches = [];
   const child = new EventEmitter();
@@ -2864,6 +2899,57 @@ test("POST checkbox write consent is origin-bound, job-scoped and never recovere
   }
 });
 
+test("staged job admission requires explicit DEV rather than the single-environment fallback", async () => {
+  const repository = createGitRepository();
+  const profile = validProfile({ environments: ["dev"] });
+  profile.browserAutomation.validationPhases = {
+    syntheticScript: "test:synthetic", businessWriteScript: "test:business"
+  };
+  profile.browserAutomation.testSynthesis.defaultDataSource = "non-production-approved";
+  profile.browserAutomation.testSynthesis.mutationMode = "approved-write";
+  profile.browserAutomation.dataSafety.devWrite = {
+    allowAll: true, origins: ["https://api.dev.example.test"],
+    scope: "api://fixture/write", sessionHelper: "session.mjs"
+  };
+  writeFileSync(join(repository, "session.mjs"), "throw new Error('Admission must not authenticate');");
+  writeFileSync(join(repository, "package.json"), JSON.stringify({
+    scripts: { "test:synthetic": "node synthetic.mjs", "test:business": "node business.mjs" }
+  }));
+  const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+  writeFileSync(profilePath, JSON.stringify(profile));
+  const launches = [];
+  const running = await startDashboard(repository, input => {
+    launches.push(input);
+    return { completion: new Promise(() => {}) };
+  });
+  try {
+    const post = changes => jsonRequest(running.url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Validate configured phases.", mode: "validate-only",
+        allowPostRequests: false, ...changes })
+    });
+    for (const targetEnvironment of [undefined, "", null]) {
+      const rejected = await post({ targetEnvironment });
+      assert.equal(rejected.response.status, 400, rejected.body.error);
+      assert.equal(launches.length, 0);
+    }
+    const explicit = await post({ targetEnvironment: "dev" });
+    assert.equal(explicit.response.status, 202, explicit.body.error);
+    assert.equal(explicit.body.job.targetEnvironment, "dev");
+    const deferred = await post({ skipLiveTests: true, mode: "fix-and-validate" });
+    assert.equal(deferred.response.status, 202, deferred.body.error);
+    const codeOnly = await post({ deferValidation: true, mode: "fix-and-validate" });
+    assert.equal(codeOnly.response.status, 202, codeOnly.body.error);
+    delete profile.browserAutomation.validationPhases;
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const ordinary = await post({});
+    assert.equal(ordinary.response.status, 202, ordinary.body.error);
+  } finally {
+    await running.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
 for (const [environment, pathScoped] of [["dev", false], ["ppe", false], ["dev", true]]) {
 test(`${environment.toUpperCase()} ${pathScoped ? "path-scoped " : ""}write checkbox requires fresh native loopback consent and loses broad approval on hold/recovery`, async () => {
   const repository = createGitRepository();
@@ -3314,7 +3400,7 @@ test("native executor forwards budget/protected-path configuration and retains b
   writeFileSync(join(runtime, "dashboard", "copilot-session.js"), `
 process.stdin.once("data", (chunk) => {
   const config = JSON.parse(chunk.toString());
-  const valid = config.inputTokenLimit === 100 &&
+  const valid = config.inputTokenLimit === 100 && config.reportOnly === true &&
     config.targetEnvironment === "dev" &&
     process.env.FIXLAB_DEV_API_ENVIRONMENT === "dev" &&
     process.env.FIXLAB_DEV_API_MUTATION_MODE === "none" &&
@@ -3344,7 +3430,7 @@ setInterval(() => {}, 1000);
   t.signal.addEventListener("abort", () => handle?.terminate(), { once: true });
   try {
     handle = createCopilotExecutor({ packageRoot: runtime })({
-      repository, sessionId, prompt: "Synthetic owned budget protocol.", targetEnvironment: "dev",
+      repository, sessionId, prompt: "Synthetic owned budget protocol.", targetEnvironment: "dev", reportOnly: true,
       testMutationMode: "none", selectedTestMutationMode: "none",
       postWriteApproval: { jobId: sessionId, environment: "dev", revision: "a".repeat(64), mode: "dev-origin" },
       fileAccess: { mode: "source-read-write", repository: realpathSync.native(repository), jobId: sessionId },
@@ -9086,6 +9172,65 @@ for (const askBeforeLiveTests of [false, true]) {
     }
   });
 }
+
+test("draft code work permits missing live sign-in without deferring required local checks", async () => {
+  const repository = createGitRepository();
+  const profile = validProfile({ environments: ["dev"],
+    workflow: { mode: "efficient", publication: "draft" },
+    validation: { gates: [
+      { id: "local-tests", stage: "review", required: true, command: process.execPath,
+        args: ["-e", "process.exit(7)"], workingDirectory: ".", timeoutSeconds: 30 }
+    ] } });
+  profile.browserAutomation.authentication = { required: true, command: "npm run sso",
+    statusPaths: ["missing-sign-in-state"] };
+  const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+  writeFileSync(profilePath, JSON.stringify(profile));
+  let prompt;
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompt = input.prompt;
+    let finish;
+    return { completion: new Promise((resolve) => { finish = resolve; }),
+      terminate() { finish({ code: 130 }); } };
+  });
+  try {
+    const post = (body = {}) => jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Fix code with focused local checks.", mode: "fix-and-validate",
+        targetEnvironment: "dev", ...body })
+    });
+    for (const fields of [
+      { mode: "validate-only" }, { mode: "playwright-only" },
+      { manualLocalhostTest: true }, { runAllUiScenarios: true }
+    ]) {
+      assert.equal((await post(fields)).response.status, 400);
+    }
+    writeFileSync(profilePath, JSON.stringify({
+      ...profile, workflow: { mode: "strict", publication: "ready" }
+    }));
+    assert.equal((await post()).response.status, 400, "Ready publication still requires live readiness.");
+    writeFileSync(profilePath, JSON.stringify({ ...profile, browserAutomation: {} }));
+    assert.equal((await post()).response.status, 400, "Draft work still requires valid configuration.");
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const started = await post();
+    assert.equal(started.response.status, 202, started.body.error);
+    assert.equal(started.body.job.deferValidation, false);
+    assert.equal(started.body.job.skipLiveTests, false);
+    assert.equal(started.body.job.workflow.publication, "draft");
+    assert.doesNotMatch(prompt, /Explicit unverified draft:/u);
+    const exitCode = await runValidationGate([
+      "--port", new URL(url).port, "--job", started.body.job.id,
+      "--gate", "local-tests", "--repository", repository
+    ], { stdout: { write() {} }, stderr: { write() {} } });
+    assert.equal(exitCode, 7);
+    const job = (await jsonRequest(url, "/api/job")).body.job;
+    assert.equal(job.validation.gates[0].status, "failed");
+    assert.equal(job.pullRequestReadiness.ready, false);
+    assert.notEqual(job.stages["live-test"].status, "passed");
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
 
 test("unverified drafts bypass neither validation evidence nor merge policy and need no live authentication or local tools", async () => {
   const repository = createGitRepository();

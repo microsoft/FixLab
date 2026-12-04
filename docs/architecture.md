@@ -7,6 +7,33 @@ installation and usage guides.
 
 FixLab separates orchestration from repository-specific behavior.
 
+Optional `analysis.securityEvidence` is a product-neutral onboarding contract,
+disabled by default. A standalone readiness command and approved onboarding
+access check report ADO metadata access separately from application readiness.
+Discovery follows only explicitly configured ADO projects with bounded linked
+items/comments and attachment metadata. It reuses the bounded authenticated
+intake transport without retries, redirects, write APIs or retained credentials.
+ADO intake builds work-item links from the requested organization/project
+identity rather than server HTML aliases, so project-GUID links do not replace
+reviewed project names when evidence readers enforce their allowlists.
+Scanner helpers are contained source/hash-verified discovery entries, never
+automatically executed or considered proof of read-only enforcement/access.
+Dashboards and binary attachments remain unread; missing scanner evidence
+retains a precise blocker. Shared runtime, watcher and initialized-agent
+instructions distinguish applicability, code fix, deployment and scanner
+clearance without authorizing production changes or speculative upgrades.
+Dashboard prompts add this guidance only for security-related requests or loaded
+work-item metadata. Interactive CLI sessions reuse packaged-agent guidance
+instead of duplicating the security paragraph on the Windows command line.
+
+An optional repository-owned remediation selector names a separately installed
+private Agency profile. Agency arguments select it before the engine separator
+while retaining the FixLab agent and existing tool-approval mode. Direct CLI,
+dashboard and watcher Agency sessions share this selection; plain Copilot
+execution does not interpret it. Provider code, configuration and authentication
+remain outside the public package. Readiness never loads the provider or treats
+its installation as scanner access, remediation or validation proof.
+
 The dashboard's native Copilot transport uses `@microsoft/copilot-sdk` v2
 and runtime protocol 4. Client startup explicitly selects coding-agent mode
 and a spawned stdio transport; session permissions, managed settings, tools
@@ -19,6 +46,17 @@ status serially, matching the instance, job and request identity before asking
 for a decision or stopping a stage. A completed concurrent tool settles only its
 own request; denial, managed policy, sign-in and write approvals remain separate.
 The MCP status tool exposes the same snapshot semantics to connected clients.
+
+Fresh and resumed native executor prompts also distinguish the legacy
+`canReviewPermissions` pending-folder-review flag from live runtime bridge
+availability. An empty request list does not disable native questions or
+permission review. Safe-recovery feedback retains the denial and directs the
+agent to ask a live question about a materially different, non-executing scoped
+proposal when an owner decision is needed, rather than ending solely because
+no review is pending. Question answers grant no tool permissions and do not
+supersede denials; the existing identity-bound source-edit review flow, managed
+policy, authentication and business-write controls remain authoritative.
+Reporting-only correction remains tool-free and does not receive this guidance.
 
 The optional `fixlab watch` entry point polls explicitly tagged ADO work items
 assigned to the authenticated Azure DevOps user (`@Me`)
@@ -36,6 +74,44 @@ before posting, so restarts deduplicate completed revisions and uncertain
 acknowledgements without silently rerunning interrupted work. This explicitly
 approved local session is separate from dashboard jobs and normal per-executor
 tool consent. Setup only supplies defaults; it never starts a watcher.
+
+ADO access tokens stay in process memory for at most five minutes and never past
+two minutes before the CLI-reported Unix expiry. Missing expiry disables reuse;
+HTTP 401 invalidates the retained token without replaying the failed request.
+Token acquisition retries one CLI timeout, distinguishes timeout from sign-in
+failure, and never records token output or raw CLI errors. A long-running watcher
+keeps failed read-only discovery, snapshot-pending and explicitly resumed job
+reads blocked until the next normal interval, with a readable sign-in diagnostic;
+it does not retry an investigation or uncertain write. Single-pass runs still
+fail explicitly. Status is `polling` until the reads finish; `idle` then records
+the checked work-item IDs and completion time, not merely successful startup.
+
+New readable attempts review at most 20 explicitly linked PRs in the configured
+repository before execution. Canonical URLs, state, title and target branch are
+retained in private history and bounded metadata is supplied as untrusted context
+for reconciling existing work. Non-trace comments use a concise format: finding,
+up to two verified PR links (active first), target mismatch, validation and next
+action. Full reports and version evidence remain in Watcher jobs. Trace feedback
+and pending historical deliveries retain their existing formats and fingerprints.
+An active or completed PR is never treated as proof of deployment or scanner
+clearance, and this read grants no authority to edit, retarget or merge it.
+
+If an executor emits one malformed final report, the watcher first verifies
+termination and releases its executor lease, then requests one reporting-only
+correction in the same runtime session using validation-only mode. The correction
+must use retained evidence without tools, repeated checks, source edits or new
+publication. The normal bounded result contract, version comparison and PR
+verification still apply. Multiple result frames, cancellation or unverified
+termination never trigger this correction. A second invalid report remains
+blocked; completed journal attempts are not replayed.
+Plain-language authorization limitations remain reportable; credential-like
+assignments, header values and other sensitive content still fail the existing
+runtime-text and command-output checks before reports are retained.
+Draft implementation jobs with valid repository configuration can start while
+live sign-in is unavailable, including after shared-checkout acquisition.
+Required local checks remain enforced; live checks retain their authentication
+requirements. Ready publication and explicit live/manual jobs still require
+their normal readiness checks.
 
 New attempts fetch the configured target into a private per-ticket ref without
 updating the watcher's branch, working files or shared remote-tracking refs.
@@ -335,8 +411,11 @@ grants permissions or changes browser ownership.
 
 Native runtime request classification supplies redacted, reason-specific
 diagnostics and next steps. Authorization source identifiers are not credential
-values; authorization assignments/headers and credential solicitations remain
-protected. After managed policy resolves, the native SDK may reject one eligible
+values. Explicit C# `bool` declarations assigned the literal `true` or `false`
+remain reviewable even when the identifier contains `authorization`; dynamic or
+string assignments, authorization headers and credential solicitations remain
+protected. This classification change grants no permission or replay.
+After managed policy resolves, the native SDK may reject one eligible
 unreviewable operation with safe-recovery feedback automatically per executor.
 It creates no grant and never replays that operation. Human denials disable
 subsequent automatic recovery. Managed/sandbox restrictions, sensitive paths and

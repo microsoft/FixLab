@@ -1,5 +1,22 @@
 # FixLab commands
 
+## Security evidence readiness
+
+`fixlab security-evidence [repository]` reports optional
+`analysis.securityEvidence` configuration offline. Add `--check-access` for
+explicit read-only ADO project checks, or `--work-item <ADO-URL>` for bounded
+discovery in the configured project allowlist. These flags are mutually
+exclusive. `fixlab onboard --check-security-access --yes` also requests the
+project checks after setup review; onboarding without approval never connects.
+No scanner helper, binary attachment or dashboard is executed/downloaded.
+Credential-bearing text fields, comments and attachment names are omitted.
+A rejected token (HTTP 401) invalidates the shared token cache and stops further
+reads in that operation; no failed request is replayed. A later independent
+operation reacquires authentication without granting missing permissions.
+Missing optional security evidence is separate from application readiness.
+See [security evidence onboarding](repository-onboarding.md#optional-security-finding-evidence)
+for settings, limits, scanner-helper discovery and exit statuses.
+
 ## Dashboard ownership recovery
 
 `fixlab recover-sessions [repository]` previews obsolete dashboard registrations.
@@ -217,6 +234,70 @@ do not relabel them to bypass failures. This classification affects only
 eligible draft publication: all applicable gates keep their outcomes and
 remain required for full validation. Missing or stale local evidence blocks
 the draft, and profile/source changes require fresh verification.
+
+### Synthetic checks before DEV business writes
+
+In **Repository settings**, enable staged live validation and choose two
+existing npm scripts from the configured browser package. Review the profile
+change before applying it. Enabling these phases does not create test journeys,
+grant DEV writes, authenticate, or start a job. Both scripts must assert the requested behavior,
+not merely start an application, sign in, or capture a screenshot.
+
+The equivalent optional browser profile configuration is:
+
+```json
+{
+  "browserAutomation": {
+    "workingDirectory": "frontend",
+    "validationPhases": {
+      "syntheticScript": "test:synthetic",
+      "businessWriteScript": "test:business",
+      "timeoutSeconds": 600
+    }
+  }
+}
+```
+
+Define those npm scripts in the browser package first. Each may select a focused
+Playwright journey. This configuration adds two required, non-reusable
+dashboard-owned gates, including in Playwright-only mode:
+
+1. `live-synthetic` runs the synthetic script with
+   `FIXLAB_LIVE_TEST_PHASE=synthetic` and DEV mutation/selection modes set to
+   `intercepted`. Its reviewed fixture must intercept mutations; the guarded
+   real-write browser helper rejects this mode. This is not a network sandbox.
+2. `live-business-write` runs the business script only after a successful
+   synthetic command for the same source, profile and authentication-helper
+   revision. It requires an explicitly selected DEV environment, normal
+   authentication and separately reviewed persistent
+   `browserAutomation.dataSafety.devWrite.allowAll=true` access. Read-only or
+   intercepted job selections still prohibit this phase.
+
+Live staged jobs must submit DEV explicitly, even for DEV-only profiles.
+The ordinary single-environment fallback cannot authorize these phases.
+Explicitly deferred draft code-work jobs retain their existing contract.
+
+Both use the existing `fixlab gate` command supplied by the owning dashboard.
+The business journey must write approved test records, capture their safe
+references, independently read back the expected business state, and retain
+actual assertions, request correlations, screenshots and permitted cleanup
+outcomes. Runner success proves only its implemented assertions; a synthetic
+pass or HTTP 200 never proves a real write persisted.
+
+Failed, cancelled, changed or recovered synthetic evidence cannot unlock writes.
+After a business command has been attempted, FixLab refuses to replay it in the
+same job, including after recovery. Its attempt is saved before launch; missing
+execution history or a persistence error blocks dispatch. Reconcile record state
+and any uncertain submission before starting a new reviewed job. Never automatically retry a
+non-idempotent submission. These phases do not enable SIT/PPE or production
+writes, waive managed permissions, or replace human sign-in.
+
+The new-job composer shows the configured commands and DEV access status before
+execution. Its separate **Auto-approve eligible native tools**
+choice uses the existing explicitly confirmed per-executor permission policy;
+it does not grant business writes, managed approvals or authentication. Existing
+jobs and their permissions are not changed. Direct `run`/`validate` cannot
+replace these dashboard-owned phases; use `fixlab dashboard` or `fixlab chat`.
 
 ### API-only validation
 
@@ -923,6 +1004,13 @@ section with the pinned target, deployed revision or explicit unknown, and evide
 The executor reports these separately; missing evidence remains unknown.
 A proposed cause is not promoted to a confirmed cause, planned work is not completed
 work, and skipped or unreported checks are not passed.
+
+A rejected final report gets at most one correction, using retained evidence
+only, when the executor can enforce tool-free reporting. Native SDK correction
+disables all tools and rejects tool permissions; it does not inherit broad
+approval. Agency and text-only Copilot CLI executors do not currently guarantee
+that restriction, so they keep the rejected outcome blocked without launching
+another command, editing files or repeating publication.
 
 #### Approve a dedicated migration
 

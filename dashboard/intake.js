@@ -377,35 +377,68 @@ function workItemText(value, maximumLength) {
   return sanitizeAzureDevOpsHtml(value).slice(0, maximumLength);
 }
 
-function defaultTokenProvider() {
-  const result = spawnSync(
-    "az",
-    [
-      "account",
-      "get-access-token",
-      "--resource",
-      azureDevOpsResource,
-      "--query",
-      "accessToken",
-      "--output",
-      "tsv"
-    ],
-    {
-      encoding: "utf8",
-      shell: process.platform === "win32",
-      windowsHide: true
+export function createAzureDevOpsTokenProvider({ run = spawnSync, now = Date.now } = {}) {
+  let cached;
+  const failure = (message, code) => Object.assign(new Error(message), { code });
+  return Object.assign(() => {
+    if (cached && now() < cached.until) { return cached.token; }
+    cached = null;
+    let result;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      result = run("az", [
+        "account", "get-access-token", "--resource", azureDevOpsResource, "--output", "json"
+      ], {
+        encoding: "utf8", shell: process.platform === "win32", windowsHide: true,
+        timeout: 30000, maxBuffer: 65536
+      });
+      if (result.error?.code !== "ETIMEDOUT") { break; }
     }
-  );
-  const token = result.status === 0 ? result.stdout.trim() : "";
-  if (!token) {
-    throw new Error(
-      "Azure CLI authentication is unavailable. Install Azure CLI and run az login with access to the requested Azure DevOps organization."
-    );
-  }
-  return token;
+    if (result.error?.code === "ETIMEDOUT") {
+      throw failure("Azure CLI token acquisition timed out twice after 30 seconds; sign-in validity was not determined.",
+        "FIXLAB_ADO_TOKEN_TIMEOUT");
+    }
+    if (result.error || result.status !== 0) {
+      const codes = [...new Set(String(result.stderr ?? "").match(/\bAADSTS\d{5,12}\b/gu) ?? [])].slice(0, 3);
+      throw failure(`Azure CLI could not obtain an Azure DevOps token (exit ${Number.isInteger(result.status) ? result.status : "unavailable"}${codes.length ? `; ${codes.join(", ")}` : ""}). Verify Azure CLI installation, sign-in and organization access.`,
+        "FIXLAB_ADO_TOKEN_UNAVAILABLE");
+    }
+    let value;
+    try { value = JSON.parse(result.stdout); } catch {
+      throw failure("Azure CLI returned invalid token JSON; no credentials were recorded.", "FIXLAB_ADO_TOKEN_RESPONSE");
+    }
+    if (typeof value?.accessToken !== "string" || !value.accessToken.trim() || /\s/u.test(value.accessToken)) {
+      throw failure("Azure CLI returned no valid access token.", "FIXLAB_ADO_TOKEN_RESPONSE");
+    }
+    const expires = typeof value.expires_on === "number" && Number.isSafeInteger(value.expires_on)
+      ? value.expires_on * 1000 : null;
+    const current = now();
+    if (expires !== null && expires <= current) {
+      throw failure("Azure CLI returned an expired access token.", "FIXLAB_ADO_TOKEN_RESPONSE");
+    }
+    if (expires !== null && expires - current > 120000) {
+      cached = { token: value.accessToken, until: Math.min(expires - 120000, current + 300000) };
+    }
+    return value.accessToken;
+  }, { invalidate() { cached = null; } });
 }
 
-function defaultRequestJson(url, token, { method = "GET", body, contentType = "application/json" } = {}) {
+export const azureDevOpsToken = createAzureDevOpsTokenProvider();
+
+function azureDevOpsFailure(error, token, tokenProvider) {
+  if (error?.httpStatus === 401 && typeof tokenProvider.invalidate === "function") {
+    tokenProvider.invalidate();
+  }
+  const message = String(error?.message ?? error);
+  return Object.assign(new Error((token ? message.split(token).join("[REDACTED]") : message)
+    .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]")), {
+    ...(["FIXLAB_ADO_TOKEN_TIMEOUT", "FIXLAB_ADO_TOKEN_UNAVAILABLE", "FIXLAB_ADO_TOKEN_RESPONSE"].includes(error?.code)
+      ? { code: error.code } : {}),
+    ...(Number.isInteger(error?.httpStatus) && error.httpStatus >= 400 && error.httpStatus <= 599
+      ? { httpStatus: error.httpStatus } : {})
+  });
+}
+
+export function azureDevOpsRequestJson(url, token, { method = "GET", body, contentType = "application/json" } = {}) {
   return new Promise((resolveRequest, reject) => {
     const payload = body === undefined ? undefined :
       Buffer.isBuffer(body) && contentType === "application/octet-stream" ? body : JSON.stringify(body);
@@ -440,9 +473,9 @@ function defaultRequestJson(url, token, { method = "GET", body, contentType = "a
           const text = Buffer.concat(chunks).toString("utf8");
           if (response.statusCode < 200 || response.statusCode >= 300) {
             reject(
-              new Error(
+              Object.assign(new Error(
                 `Azure DevOps returned HTTP ${response.statusCode}. Verify the work item and your access.`
-              )
+              ), { httpStatus: response.statusCode })
             );
             return;
           }
@@ -607,8 +640,8 @@ function downloadedImageName(workItemId, candidate, mimeType, index) {
 }
 
 export function createAzureDevOpsLoader({
-  tokenProvider = defaultTokenProvider,
-  requestJson = defaultRequestJson,
+  tokenProvider = azureDevOpsToken,
+  requestJson = azureDevOpsRequestJson,
   requestBuffer = defaultRequestBuffer
 } = {}) {
   async function loadTarget(target, token) {
@@ -633,15 +666,9 @@ export function createAzureDevOpsLoader({
     ]);
     const commentResponse = commentResult.response;
     const fields = item?.fields ?? {};
-    const fallbackWebUrl =
+    const webUrl =
       `https://dev.azure.com/${encodeURIComponent(target.organization)}/` +
       `${encodeURIComponent(target.project)}/_workitems/edit/${target.id}`;
-    const linkedWebUrl = item?._links?.html?.href;
-    const webUrl =
-      typeof linkedWebUrl === "string" &&
-      /^https:\/\/dev\.azure\.com\//i.test(linkedWebUrl)
-        ? linkedWebUrl
-        : fallbackWebUrl;
     return {
       id: Number(fields["System.Id"] ?? item.id ?? target.id),
       revision: Number.isSafeInteger(item.rev) && item.rev > 0 ? item.rev : null,
@@ -753,11 +780,7 @@ export function createAzureDevOpsLoader({
       }
       return items;
     } catch (error) {
-      const message = String(error?.message ?? error);
-      if (token && message.includes(token)) {
-        throw new Error(message.split(token).join("[REDACTED]"));
-      }
-      throw new Error(message.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]"));
+      throw azureDevOpsFailure(error, token, tokenProvider);
     } finally {
       token = null;
     }
@@ -788,7 +811,7 @@ export function loadRepositoryProfile(repository) {
 }
 
 export function createAzureDevOpsTicketClient({
-  profile, tokenProvider = defaultTokenProvider, requestJson = defaultRequestJson
+  profile, tokenProvider = azureDevOpsToken, requestJson = azureDevOpsRequestJson
 }) {
   const target = parseAzureDevOpsWorkItem("1", profile);
   const base = `https://dev.azure.com/${encodeURIComponent(target.organization)}/${encodeURIComponent(target.project)}/_apis`;
@@ -799,9 +822,7 @@ export function createAzureDevOpsTicketClient({
       token = await tokenProvider();
       return await requestJson(`${base}/${path}`, token, options);
     } catch (error) {
-      const message = String(error?.message ?? error);
-      throw new Error((token ? message.split(token).join("[REDACTED]") : message)
-        .replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]"));
+      throw azureDevOpsFailure(error, token, tokenProvider);
     } finally {
       token = null;
     }
@@ -981,6 +1002,9 @@ export function createAzureDevOpsTicketClient({
         }
         results.push({
           id, status: pr.status, isDraft: pr.isDraft === true,
+          title: workItemText(pr.title ?? "", 200),
+          targetBranch: typeof pr.targetRefName === "string" && /^refs\/heads\/[A-Za-z0-9._/-]{1,200}$/u.test(pr.targetRefName)
+            ? pr.targetRefName.slice("refs/heads/".length) : null,
           webUrl: `https://dev.azure.com/${encodeURIComponent(target.organization)}/${encodeURIComponent(target.project)}/_git/${encodeURIComponent(repository)}/pullrequest/${id}`
         });
       }
