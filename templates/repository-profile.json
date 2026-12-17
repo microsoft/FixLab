@@ -33,6 +33,9 @@
       "backendTest": "dotnet test",
       "backendBuild": "dotnet build"
     },
+    "testing": {
+      "runners": []
+    },
     "productionBuildTimeoutMinutes": 15,
     "agentIdleTimeoutMinutes": 20,
     "blockerPolicy": "continue-on-owned-process-timeout"

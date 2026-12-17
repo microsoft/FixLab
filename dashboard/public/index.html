@@ -7,17 +7,64 @@
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
-    <main>
+    <div class="app-shell">
+      <aside class="repository-sidebar" aria-label="Repository navigation">
+        <div class="sidebar-top">
+          <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span>FixLab</a>
+          <button id="navigation-toggle" type="button" class="secondary" aria-controls="repository-navigation" aria-expanded="false">Menu</button>
+        </div>
+        <div id="repository-navigation">
+          <button id="new-conversation" class="new-conversation" type="button">+ New conversation</button>
+          <h2 class="sidebar-heading">Repository</h2>
+          <p id="sidebar-repository" class="repository-link" aria-current="page">Connecting…</p>
+          <nav class="workspace-navigation" aria-label="Workspace sections">
+            <button type="button" data-open="chat-view" aria-current="page">Chat</button>
+            <button type="button" data-open="jobs-view">Jobs</button>
+            <button type="button" data-open="details-view">Run details</button>
+            <button type="button" data-open="connections-view">Connections</button>
+            <button type="button" data-open="settings-view">Settings &amp; usage</button>
+          </nav>
+          <h2 class="sidebar-heading">Conversations</h2>
+          <div id="sidebar-conversations"></div>
+          <p class="sidebar-note">Runs locally on your machine.</p>
+        </div>
+      </aside>
+    <main class="workspace">
       <header>
         <div>
-          <p class="eyebrow">Local repository workflow</p>
-          <h1>FixLab Dashboard</h1>
-          <p class="summary">Describe the bug or required enhancement. FixLab uses the repository profile to own diagnosis, implementation, local validation, live testing, evidence, and the gated pull-request outcome.</p>
+          <h1>FixLab</h1>
+          <p id="workspace-repository" class="summary">Connecting to your local repository</p>
         </div>
         <div id="readiness" class="readiness">Checking repository…</div>
       </header>
 
-      <section class="panel connection-panel">
+      <div class="conversation-column" id="chat-view" tabindex="-1">
+        <section class="chat-welcome" id="chat-welcome">
+          <h2>What are we working on?</h2>
+          <p>Describe a bug, change, or browser check.</p>
+        </section>
+        <section id="conversation-state" class="conversation-state" aria-live="polite" hidden>
+          <span id="job-status" class="badge">Not started</span>
+          <h2 id="conversation-state-title">Ready when you are</h2>
+          <p id="conversation-state-detail"></p>
+        </section>
+        <section id="chat-thread" class="chat-thread" aria-label="Conversation"></section>
+        <div id="chat-panels"></div>
+      </div>
+      <aside id="workspace-tools" class="inspector" aria-label="Workflow details" hidden>
+        <div class="section-heading">
+          <h2 id="workspace-tools-title">Run details</h2>
+          <button id="close-workspace-tools" type="button" class="secondary">Back to chat</button>
+        </div>
+        <div id="jobs-view" hidden>
+          <p id="jobs-empty" class="guidance">No conversations yet. Start one from Chat.</p>
+        </div>
+        <div id="details-view" hidden></div>
+        <div id="connections-view" hidden></div>
+        <div id="settings-view" hidden></div>
+      </aside>
+
+      <section class="panel connection-panel" data-area="connections-view">
         <div class="section-heading">
           <h2>Playwright authentication</h2>
           <span id="playwright-status" class="badge">Checking…</span>
@@ -29,7 +76,7 @@
         </div>
       </section>
 
-      <section class="panel">
+      <section class="panel" data-area="settings-view">
         <div class="section-heading">
           <h2>Repository onboarding</h2>
           <span id="onboarding-status" class="badge">Checking…</span>
@@ -51,8 +98,17 @@
         <p id="onboarding-message" class="guidance" role="status" aria-live="polite"></p>
       </section>
 
-      <section class="panel">
+      <section class="panel composer-panel" data-area="chat-panels">
         <form id="job-form">
+          <div class="composer-heading">
+            <h2>Message FixLab</h2>
+            <span>Issue first. Review and test guidance only when needed.</span>
+          </div>
+          <label for="request">Bug or required enhancement</label>
+          <textarea id="request" name="request" rows="3" maxlength="10000" required
+            placeholder="Describe what you want to fix, change, or test…"></textarea>
+          <details class="run-options">
+            <summary>Intake options</summary>
           <fieldset>
             <legend>Intake</legend>
             <label><input type="radio" name="intakeSource" value="manual" checked> Enter manually</label>
@@ -71,15 +127,50 @@
               <ul id="work-item-list" class="work-item-list"></ul>
             </div>
           </div>
-          <label for="request">Bug or required enhancement</label>
-          <textarea id="request" name="request" rows="6" maxlength="10000" required
-            placeholder="Describe what is wrong or what small enhancement is required. Repository-defined validation context is loaded automatically."></textarea>
-          <label for="screenshots">Screenshots (optional)</label>
+          <p class="guidance">Repository-defined validation context is loaded automatically. Intake needs only the issue and expected outcome. Never submit credentials or private records.</p>
+          </details>
+          <details class="run-options">
+            <summary>Review instructions (optional)</summary>
+            <label for="review-instructions">Review focus</label>
+            <textarea id="review-instructions" name="reviewInstructions" rows="3" maxlength="4000"
+              placeholder="Areas or acceptance criteria to check during diff review. Loaded only at review."></textarea>
+          </details>
+          <details class="run-options">
+            <summary>Test instructions and reusable files (optional)</summary>
+            <label for="testing-instructions">Testing guidance</label>
+            <textarea id="testing-instructions" name="testingInstructions" rows="3" maxlength="4000"
+              placeholder="Scenarios, assertions, or synthetic fixture guidance. Loaded only when testing."></textarea>
+            <label for="ado-test-source">ADO test-case ID or test-suite link (optional)</label>
+            <input id="ado-test-source" type="text" maxlength="2000"
+              placeholder="Test Case ID, work-item URL, or Azure Test Plans suite URL">
+            <label><input id="ado-test-children" type="checkbox" checked> Include child suites</label>
+            <div class="button-row">
+              <button id="ado-test-load" type="button">Read ADO test cases</button>
+              <button id="ado-test-clear" type="button" class="secondary">Clear ADO cases</button>
+            </div>
+            <p class="guidance">Uses your existing Azure CLI sign-in. Both dev.azure.com and organization.visualstudio.com links are supported. Read and select up to 20 cases; larger suites require a smaller child suite. A provided source is read before submission. Imported specifications count as one test file (64 KiB maximum), stay local to the job, and are loaded only for testing. Reading cases never runs tests, changes environments, or publishes ADO results.</p>
+            <p id="ado-test-message" class="guidance" role="status" aria-live="polite"></p>
+            <ul id="ado-test-cases" class="work-item-list"></ul>
+            <label for="testing-runner">Repository test runner</label>
+            <select id="testing-runner" name="testingRunner"><option value="">Select from relevant repository tests</option></select>
+            <label for="test-paths">Existing test or fixture paths (one per line, repository-relative)</label>
+            <textarea id="test-paths" name="testPaths" rows="2" maxlength="2500"></textarea>
+            <label for="test-files">Test-case documents, scripts, or synthetic fixtures</label>
+            <input id="test-files" type="file" multiple
+              accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.cs,.java,.kt,.go,.rs,.feature,.md,.txt,.json,.csv,.yaml,.yml">
+            <p class="guidance">Up to five files and repository references combined; 64 KiB per file. Scripts are inspected before execution, not run on upload. Existing tests are reused before generating missing coverage. Uploaded inputs remain local and are not saved in job history; resubmit them after a restart. Generated browser scripts stay temporary unless permanent coverage is requested.</p>
+          </details>
+          <details class="run-options">
+          <summary>Screenshots (optional)</summary>
+          <label for="screenshots">Attach screenshots</label>
           <input id="screenshots" name="screenshots" type="file"
             accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple>
           <p class="guidance">Copy an image and press Ctrl+V anywhere on this page, or select up to 5 PNG, JPEG, or WebP files; 2 MiB each and 8 MiB total. Other clipboard image formats are converted to PNG. Files remain local and are removed when replaced or when the dashboard stops.</p>
           <ul id="screenshot-list" class="file-list"></ul>
           <p id="screenshot-message" class="guidance" role="status" aria-live="polite"></p>
+          </details>
+          <details class="run-options">
+          <summary>Run options</summary>
           <fieldset>
             <legend>Request type</legend>
             <label><input type="radio" name="requestType" value="bug-fix" checked> Bug fix</label>
@@ -96,6 +187,12 @@
             <option value="">Profile default</option>
           </select>
           <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back.</p>
+          <label for="browser-target">Application to test</label>
+          <select id="browser-target" name="browserTarget">
+            <option value="">Match supplied test URL (otherwise local)</option>
+            <option value="local">Local frontend</option>
+          </select>
+          <p class="guidance">Live sites come from the repository profile, not arbitrary URLs. Selecting a live site uses Playwright validation only and separate sign-in state. It tests the deployed site read-only, not unpublished local changes. If a supplied scenario requires another site, FixLab must block rather than silently test localhost.</p>
           <fieldset>
             <legend>Batch completion</legend>
             <label><input type="checkbox" name="separatePullRequests"> Create a separate PR per bug</label>
@@ -107,38 +204,42 @@
           <p class="guidance">When manual local testing is selected, FixLab keeps its local frontend running after Playwright and pauses before PR creation until you provide the manual result.</p>
           <p class="guidance">Video evidence records only the application journey and remains local under repository-owned Playwright artifact directories. Screenshots are still required for lightweight review evidence.</p>
           <p class="guidance">Playwright validation only skips source diagnosis, implementation, review, and pull-request work. It performs required profile setup, reuses browser authentication, starts required applications, and runs the focused browser journey.</p>
+          </details>
           <button id="start-button" type="submit">Start job</button>
           <p class="guidance">FixLab proceeds autonomously. It asks for human input only for authentication, unsafe-data approval, deployment or PR approval, or a genuine blocker.</p>
           <p id="form-error" class="error" role="alert"></p>
         </form>
       </section>
 
-      <section class="panel">
+      <section class="panel" data-area="details-view">
         <div class="section-heading">
           <h2>Job</h2>
-          <span id="job-status" class="badge">Not started</span>
+          <span>Stages &amp; evidence</span>
         </div>
         <div id="test-evidence" class="test-evidence" hidden>
           <div>
             <span class="eyebrow">Test synthesis</span>
             <strong id="test-evidence-scenario">Waiting for a job</strong>
           </div>
+          <p id="job-usage" class="guidance" role="status" aria-live="polite"></p>
+          <p id="job-application-target" class="guidance"></p>
           <div class="test-evidence-facts">
             <span id="test-data-source" class="badge">Profile-defined data</span>
             <span id="test-mutation-mode" class="badge">Profile-defined mutations</span>
           </div>
         </div>
         <div id="stages" class="stages"></div>
-        <div id="queue-panel" class="queue-panel" hidden>
+      </section>
+
+      <section id="queue-panel" class="panel queue-panel" data-area="jobs-view" hidden>
           <div class="section-heading">
             <h3>Running queue</h3>
             <span id="queue-count"></span>
           </div>
           <ol id="queue-list"></ol>
-        </div>
       </section>
 
-      <section class="panel">
+      <section class="panel" data-area="settings-view">
         <div class="section-heading">
           <h2>Workflow statistics</h2>
           <label class="period-label" for="metrics-period">
@@ -158,10 +259,10 @@
           <article><span>Input reused</span><strong id="metric-cache-reuse">—</strong></article>
         </div>
         <p id="metric-statuses" class="guidance"></p>
-        <p class="guidance">Exact token totals remain in the private local metrics record when Copilot emits them. The dashboard shows only input cache reuse, calculated as cached input divided by total input; it is not presented as exact token or cost savings without a comparable baseline.</p>
+        <p class="guidance">These aggregate statistics show input cache reuse, calculated as cached input divided by total input. The selected job shows runtime-reported token totals when available. Totals also remain in the private local metrics record; cache reuse is not exact token or cost savings without a comparable baseline.</p>
       </section>
 
-      <section id="bug-results-panel" class="panel" hidden>
+      <section id="bug-results-panel" class="panel" data-area="details-view" hidden>
         <div class="section-heading">
           <h2>Azure DevOps bug outcomes</h2>
           <span>One combined workflow</span>
@@ -182,7 +283,7 @@
         </div>
       </section>
 
-      <section id="job-input-panel" class="panel intervention" hidden>
+      <section id="job-input-panel" class="panel intervention" data-area="chat-panels" hidden>
         <div class="section-heading">
           <h2 id="job-input-title">Continue this job</h2>
           <span id="job-input-count"></span>
@@ -202,7 +303,7 @@
         <p id="job-input-message" class="guidance" aria-live="polite"></p>
       </section>
 
-      <section id="agent-activity-panel" class="panel" hidden>
+      <section id="agent-activity-panel" class="panel" data-area="details-view" hidden>
         <div class="section-heading">
           <h2>Agent analysis</h2>
           <span>Evidence and next actions</span>
@@ -211,7 +312,7 @@
         <ol id="agent-activity" class="activity-list" aria-live="polite"></ol>
       </section>
 
-      <section class="panel">
+      <section class="panel" data-area="details-view">
         <div class="section-heading">
           <h2>Raw logs</h2>
           <span>Polled locally</span>
@@ -219,6 +320,7 @@
         <pre id="logs" aria-live="polite">No job output yet.</pre>
       </section>
     </main>
+    </div>
     <script type="module" src="/app.js"></script>
   </body>
 </html>

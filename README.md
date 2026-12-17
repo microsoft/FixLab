@@ -20,6 +20,56 @@ in a small repository-owned profile, so FixLab remains product-neutral.
 FixLab runs through **Agency Copilot** or directly through
 **GitHub Copilot CLI**. It does not bundle or fork either runtime.
 
+## Reusable test automation
+
+The dashboard uses a light, chat-first workspace with a repository sidebar and
+selectable conversations. Connections, run details, job history and usage stay
+behind navigation; intake, review and testing options expand only when needed.
+Opening a new conversation does not stop or change an existing job.
+
+The dashboard separates the issue from optional review and testing guidance.
+Supply existing repository test paths or upload up to five small UTF-8 test-case
+documents, scripts, or synthetic fixtures. FixLab loads those inputs at the
+relevant stage, inspects scripts before execution, and reuses equivalent tests
+before generating missing coverage. Generated browser scripts stay temporary
+unless permanent coverage is explicitly requested. Never submit credentials,
+browser state, customer records, or other private data.
+
+For Azure DevOps test specifications, optionally provide a Test Case ID/link or
+Test Plans suite link in the testing section. The existing ADO sign-in reads
+steps, expected results, shared steps and parameter data; select the relevant
+cases before submitting. Reading specifications does not execute tests or
+publish results. See [ADO test specifications](docs/commands.md#ado-test-specifications-optional).
+
+The job view shows runtime-reported input, output, and cached-input tokens, plus
+initial prompt bytes (not estimated tokens). Missing usage is displayed as
+unavailable, not zero. Stage loading reduces initial context; actual total token
+savings require comparing equivalent jobs and depend on runtime caching and
+tool use.
+
+Repository-owned `testing.runners` provide language-independent execution:
+
+```shell
+fixlab test --runner unit --test-file tests/example.test.js
+fixlab test --runner unit --test-file tests/example.test.js --yes
+fixlab run --review-file review.md --test-instructions-file scenarios.md --test-file tests/example.test.js -- "Validate this change"
+```
+
+The first command only plans; `--yes` runs the configured executable directly,
+without an AI session, dependency installation, or shell expansion. Paths are
+repository-relative. Existing profiles remain compatible. For a Python-only
+repository, adapt [the pytest profile](examples/python-repository-profile.json)
+and install Python/pytest through your repository's normal setup:
+
+```shell
+fixlab test --runner python --yes
+```
+
+Python-only profiles explicitly disable browser automation; browser gates are
+skipped, never reported as passed. Runner exit codes determine the structured
+result; framework-specific report parsing, mobile runners, CI merge gates, and
+Microsoft 365 distribution are not part of this foundation.
+
 ## At a glance
 
 | | |

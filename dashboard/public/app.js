@@ -1,3 +1,5 @@
+import { buildAdoTestFile } from "./test-specifications.js";
+
 const stageNames = [
   "intake",
   "diagnosis",
@@ -9,12 +11,141 @@ const stageNames = [
   "pr"
 ];
 
+for (const panel of document.querySelectorAll("[data-area]")) {
+  const target = document.getElementById(panel.dataset.area);
+  if (panel.id === "job-input-panel") {
+    target.prepend(panel);
+  } else {
+    target.append(panel);
+  }
+}
+
+const chatView = document.querySelector("#chat-view");
+const workspaceTools = document.querySelector("#workspace-tools");
+const chatThread = document.querySelector("#chat-thread");
+const chatWelcome = document.querySelector("#chat-welcome");
+const conversationState = document.querySelector("#conversation-state");
+const conversationTitle = document.querySelector("#conversation-state-title");
+const conversationDetail = document.querySelector("#conversation-state-detail");
+const sidebarConversations = document.querySelector("#sidebar-conversations");
+const workspaceNavigation = [...document.querySelectorAll(".workspace-navigation button")];
+let composingNewConversation = false;
+let conversationSignature = "";
+let sidebarSignature = "";
+
+function openWorkspaceView(viewId) {
+  const chat = viewId === "chat-view";
+  chatView.hidden = !chat;
+  workspaceTools.hidden = chat;
+  for (const button of workspaceNavigation) {
+    const selected = button.dataset.open === viewId;
+    if (selected) {
+      button.setAttribute("aria-current", "page");
+      document.querySelector("#workspace-tools-title").textContent = button.textContent;
+    } else {
+      button.removeAttribute("aria-current");
+    }
+    if (button.dataset.open !== "chat-view") {
+      document.getElementById(button.dataset.open).hidden = button.dataset.open !== viewId;
+    }
+  }
+  document.querySelector(".repository-sidebar").classList.remove("navigation-open");
+  document.querySelector("#navigation-toggle").setAttribute("aria-expanded", "false");
+}
+
+for (const button of workspaceNavigation) {
+  button.addEventListener("click", () => openWorkspaceView(button.dataset.open));
+}
+document.querySelector("#close-workspace-tools").addEventListener("click", () => openWorkspaceView("chat-view"));
+document.querySelector("#navigation-toggle").addEventListener("click", (event) => {
+  const expanded = document.querySelector(".repository-sidebar").classList.toggle("navigation-open");
+  event.currentTarget.setAttribute("aria-expanded", String(expanded));
+});
+document.querySelector("#new-conversation").addEventListener("click", () => {
+  composingNewConversation = true;
+  jobInputPanel.hidden = true;
+  formError.textContent = "";
+  renderConversation(null);
+  openWorkspaceView("chat-view");
+  requestInput.focus();
+});
+
+function renderConversation(job) {
+  const entries = [];
+  if (job) {
+    entries.push({ role: "You", message: job.request });
+    for (const entry of (job.activity ?? []).slice(-40)) {
+      entries.push({ role: "FixLab", message: entry.message });
+    }
+    if (!(job.activity?.length)) {
+      for (const [stage, result] of Object.entries(job.stages ?? {})) {
+        if (result.message && result.status !== "pending") {
+          entries.push({ role: "FixLab", message: `${stage}: ${result.message}` });
+        }
+      }
+    }
+    if (job.error) {
+      entries.push({ role: "FixLab", message: job.error });
+    }
+  }
+  const signature = JSON.stringify([job?.id, job?.status, entries, job?.canResume, job?.canComment]);
+  if (signature === conversationSignature) {
+    return;
+  }
+  conversationSignature = signature;
+  chatWelcome.hidden = Boolean(job);
+  conversationState.hidden = !job;
+  conversationState.classList.toggle("waiting", Boolean(job?.canResume));
+  conversationTitle.textContent = !job
+    ? "Ready when you are"
+    : job.canResume
+      ? "Your response is needed"
+      : job.status === "running"
+        ? "FixLab is working"
+        : job.status === "passed"
+          ? "Run completed"
+          : `Run ${job.status}`;
+  conversationDetail.textContent = !job
+    ? ""
+    : job.canResume
+      ? "Review the message and use the response controls below to continue this job."
+      : job.canComment
+        ? "Progress appears here. You can add a comment to the current session below."
+        : "Open Run details for stage results, browser evidence and logs.";
+  chatThread.replaceChildren();
+  for (const entry of entries) {
+    const article = document.createElement("article");
+    article.className = `chat-message ${entry.role === "You" ? "user-message" : "assistant-message"}`;
+    const label = document.createElement("strong");
+    label.textContent = entry.role;
+    const message = document.createElement("p");
+    message.textContent = entry.message;
+    article.append(label, message);
+    chatThread.append(article);
+  }
+}
+
 const form = document.querySelector("#job-form");
 const startButton = document.querySelector("#start-button");
 const formError = document.querySelector("#form-error");
 const readinessElement = document.querySelector("#readiness");
 const stagesElement = document.querySelector("#stages");
 const jobStatusElement = document.querySelector("#job-status");
+const jobUsageElement = document.querySelector("#job-usage");
+const testingRunnerSelect = document.querySelector("#testing-runner");
+const testFileInput = document.querySelector("#test-files");
+const adoTestSource = document.querySelector("#ado-test-source");
+const adoTestChildren = document.querySelector("#ado-test-children");
+const adoTestLoad = document.querySelector("#ado-test-load");
+const adoTestClear = document.querySelector("#ado-test-clear");
+const adoTestMessage = document.querySelector("#ado-test-message");
+const adoTestList = document.querySelector("#ado-test-cases");
+let importedTestCases = [];
+let importedTestReferences = [];
+let selectedTestCaseIds = new Set();
+let loadedTestSource = "";
+let importingTestCases = false;
+let submittingJob = false;
 const testEvidenceElement = document.querySelector("#test-evidence");
 const testEvidenceScenario = document.querySelector(
   "#test-evidence-scenario"
@@ -42,6 +173,17 @@ const screenshotMessage = document.querySelector("#screenshot-message");
 const targetEnvironmentSelect = document.querySelector(
   "#target-environment"
 );
+const browserTargetSelect = document.querySelector("#browser-target");
+let browserTargets = [];
+
+browserTargetSelect.addEventListener("change", () => {
+  const target = browserTargets.find((entry) => entry.id === browserTargetSelect.value);
+  if (target) {
+    targetEnvironmentSelect.value = target.environment;
+    document.querySelector('input[name="mode"][value="playwright-only"]').checked = true;
+  }
+  void refreshPlaywrightStatus();
+});
 const jobInputPanel = document.querySelector("#job-input-panel");
 const jobInputTitle = document.querySelector("#job-input-title");
 const jobInputCount = document.querySelector("#job-input-count");
@@ -157,12 +299,16 @@ function formatDuration(milliseconds) {
 }
 
 function renderReadiness(readiness) {
+  document.querySelector("#workspace-repository").textContent = readiness.repository;
+  const sidebarRepository = document.querySelector("#sidebar-repository");
+  sidebarRepository.textContent = readiness.profileName || readiness.repository;
+  sidebarRepository.title = readiness.repository;
   const ready = readiness.repositoryReady && readiness.profileReady;
   readinessElement.className = `readiness ${ready ? "ready" : "blocked"}`;
   readinessElement.textContent = ready
     ? `Ready: ${readiness.profileName || readiness.repository}`
     : `Not ready: ${readiness.error}`;
-  startButton.disabled = !ready;
+  startButton.disabled = !ready || submittingJob || importingTestCases;
   const selectedEnvironment = targetEnvironmentSelect.value;
   const environments = Array.isArray(readiness.environments)
     ? readiness.environments
@@ -181,6 +327,22 @@ function renderReadiness(readiness) {
   ) {
     targetEnvironmentSelect.value = selectedEnvironment;
   }
+  const selectedTarget = browserTargetSelect.value;
+  browserTargets = readiness.browserTargets ?? [];
+  browserTargetSelect.replaceChildren(
+    new Option("Match supplied test URL (otherwise local)", ""),
+    new Option("Local frontend", "local"),
+    ...browserTargets.map((target) => new Option(
+      `${target.environment.toUpperCase()} live site (${new URL(target.url).hostname})`, target.id
+    ))
+  );
+  if (selectedTarget && selectedTarget !== "local" &&
+      !browserTargets.some((target) => target.id === selectedTarget)) {
+    const unavailable = new Option("Previously selected live site is no longer configured", selectedTarget);
+    unavailable.disabled = true;
+    browserTargetSelect.add(unavailable);
+  }
+  browserTargetSelect.value = selectedTarget;
 }
 
 function labelTestEvidence(value) {
@@ -230,12 +392,13 @@ function inferActiveStageFromLogs(logs = []) {
 }
 
 function renderJob(job, currentActiveJob = job) {
+  renderConversation(composingNewConversation ? null : job);
   const running = job?.status === "running";
   const isActive = Boolean(job?.id && job.id === currentActiveJob?.id);
   const activeNeedsQueue =
     currentActiveJob &&
     ["running", "blocked", "failed"].includes(currentActiveJob.status);
-  startButton.disabled = readinessElement.classList.contains("blocked");
+  startButton.disabled = readinessElement.classList.contains("blocked") || submittingJob || importingTestCases;
   startButton.textContent =
     activeNeedsQueue
       ? "Add to queue"
@@ -254,6 +417,15 @@ function renderJob(job, currentActiveJob = job) {
       }`
     : "Not started";
   jobStatusElement.className = `badge ${job?.status ?? ""}`;
+  document.querySelector("#job-application-target").textContent = job
+    ? `Application: ${job.browserTarget && job.browserTarget !== "local"
+      ? `${job.browserTarget} (deployed site; not localhost)` : "Local frontend"}.`
+    : "";
+  jobUsageElement.textContent = !job
+    ? ""
+    : `${job.usage?.reported
+      ? `Runtime-reported tokens: ${job.usage.inputTokens.toLocaleString()} input, ${job.usage.outputTokens.toLocaleString()} output; ${job.usage.cachedInputTokens.toLocaleString()} cached input.`
+      : "Token usage unavailable until the runtime reports it; not zero."} Initial job prompt: ${job.promptBytes?.toLocaleString() ?? "unknown"} bytes (not a token estimate). Supplied test files: ${job.testingSummary?.fileCount ?? 0}.`;
   const testEvidence = job?.testEvidence;
   testEvidenceElement.hidden = !job;
   testEvidenceElement.classList.toggle(
@@ -262,7 +434,11 @@ function renderJob(job, currentActiveJob = job) {
   );
   testEvidenceScenario.textContent =
     testEvidence?.scenario ||
-    "FixLab will synthesize the smallest focused Playwright scenario from the expected behavior.";
+    (testEvidence?.enabled === false
+      ? "Browser automation is disabled. Repository test runner results appear in stage evidence."
+      : "FixLab will reuse an equivalent test or generate only the missing focused Playwright coverage.");
+  testDataSource.hidden = testEvidence?.enabled === false;
+  testMutationMode.hidden = testEvidence?.enabled === false;
   testDataSource.textContent =
     `Data: ${labelTestEvidence(testEvidence?.source)}`;
   testMutationMode.textContent =
@@ -392,7 +568,7 @@ function renderJob(job, currentActiveJob = job) {
   logsElement.textContent =
     logLines?.length > 0 ? logLines.join("\n") : "No job output yet.";
   logsElement.scrollTop = logsElement.scrollHeight;
-  formError.textContent = job?.error ?? "";
+  formError.textContent = composingNewConversation ? "" : job?.error ?? "";
 
   const canResume = isActive && Boolean(job?.canResume);
   const canComment = isActive && Boolean(job?.canComment);
@@ -406,7 +582,7 @@ function renderJob(job, currentActiveJob = job) {
     job?.pullRequestReadiness?.status === "approval-required";
   const canDismissFailedJob =
     canResume && job?.status === "failed";
-  jobInputPanel.hidden = !(canResume || canComment);
+  jobInputPanel.hidden = composingNewConversation || !(canResume || canComment);
   jobInputSubmit.disabled = !(canResume || canComment);
   retryLiveTestButton.hidden = !canRetryLiveTest;
   retryLiveTestButton.disabled = !canRetryLiveTest;
@@ -479,9 +655,20 @@ function renderPlaywrightStatus(status) {
     "Add browserAutomation.authentication to the repository profile.";
 }
 
+function browserSelectionQuery() {
+  const id = browserTargetSelect.value ||
+    (!composingNewConversation ? activeJob?.browserTarget : "") || "local";
+  const target = browserTargets.find((entry) => entry.id === id);
+  return `?${new URLSearchParams({
+    browserTarget: id,
+    targetEnvironment: targetEnvironmentSelect.value || target?.environment ||
+      (!composingNewConversation ? activeJob?.targetEnvironment : "") || ""
+  })}`;
+}
+
 async function refreshPlaywrightStatus() {
   try {
-    renderPlaywrightStatus(await fetchJson("/api/playwright/status"));
+    renderPlaywrightStatus(await fetchJson(`/api/playwright/status${browserSelectionQuery()}`));
   } catch (error) {
     playwrightGuidance.textContent = error.message;
   }
@@ -576,6 +763,7 @@ function rememberJob(job) {
 }
 
 function selectJob(jobId) {
+  composingNewConversation = false;
   selectedJobId = jobId;
   const selectedJob = observedJobs.get(jobId);
   if (selectedJob) {
@@ -624,7 +812,32 @@ function renderQueue(currentJob, queue = [], history = []) {
     ...recentJobs.map((job) => ({ job, label: "Recent" }))
   ];
 
-  queuePanel.hidden = entries.length < 2;
+  queuePanel.hidden = entries.length === 0;
+  document.querySelector("#jobs-empty").hidden = entries.length > 0;
+  const nextSidebarSignature = JSON.stringify([
+    composingNewConversation ? null : selectedJobId,
+    entries.map(({ job }) => [job.id, job.request, job.status])
+  ]);
+  if (nextSidebarSignature !== sidebarSignature) {
+    sidebarSignature = nextSidebarSignature;
+    sidebarConversations.replaceChildren();
+    for (const { job } of entries) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "recent-conversation";
+      button.textContent = job.request;
+      button.title = `${job.status} · ${job.request}`;
+      if (!composingNewConversation && job.id === selectedJobId) {
+        button.setAttribute("aria-current", "page");
+      }
+      button.addEventListener("click", () => {
+        selectJob(job.id);
+        openWorkspaceView("chat-view");
+        renderQueue(currentJob, queue, history);
+      });
+      sidebarConversations.append(button);
+    }
+  }
   queuePanel.querySelector("h3").textContent = "Jobs";
   queueCount.textContent =
     `${queue.length} waiting · ${recentJobs.length} recent`;
@@ -779,6 +992,99 @@ function workItemInputs(value) {
     )
   ];
 }
+
+function testSourceKey() {
+  return JSON.stringify([adoTestSource.value.trim(), adoTestChildren.checked]);
+}
+
+function clearAdoTestCases() {
+  importedTestCases = [];
+  importedTestReferences = [];
+  selectedTestCaseIds = new Set();
+  loadedTestSource = "";
+  adoTestList.replaceChildren();
+  adoTestMessage.textContent = "";
+  adoTestMessage.className = "guidance";
+}
+
+async function readAdoTestCases() {
+  if (importingTestCases) {
+    throw new Error("Wait for the current ADO test-case import to finish.");
+  }
+  const source = adoTestSource.value.trim();
+  if (!source) {
+    throw new Error("Enter an ADO test-case ID or test-suite link.");
+  }
+  clearAdoTestCases();
+  importingTestCases = true;
+  adoTestLoad.disabled = true;
+  adoTestClear.disabled = true;
+  adoTestSource.disabled = true;
+  adoTestChildren.disabled = true;
+  startButton.disabled = true;
+  adoTestMessage.textContent = "Reading test specifications using your existing ADO sign-in…";
+  try {
+    const body = await fetchJson("/api/azure-devops/test-cases", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, includeChildSuites: adoTestChildren.checked })
+    });
+    importedTestCases = body.cases;
+    importedTestReferences = body.references ?? [];
+    selectedTestCaseIds = new Set(importedTestCases.map((item) => item.id));
+    loadedTestSource = testSourceKey();
+    const updateSummary = () => {
+      adoTestMessage.textContent =
+        `${importedTestCases.length} case(s) read; ${selectedTestCaseIds.size} selected for the testing stage. No tests executed. ${(body.warnings ?? []).join(" ")}`;
+    };
+    for (const item of importedTestCases) {
+      const row = document.createElement("li");
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = true;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          selectedTestCaseIds.add(item.id);
+        } else {
+          selectedTestCaseIds.delete(item.id);
+        }
+        updateSummary();
+      });
+      label.append(checkbox, ` #${item.id} ${item.title}`);
+      row.append(label);
+      adoTestList.append(row);
+    }
+    updateSummary();
+  } catch (error) {
+    clearAdoTestCases();
+    adoTestMessage.textContent = error.message;
+    adoTestMessage.className = "error";
+    throw error;
+  } finally {
+    importingTestCases = false;
+    adoTestLoad.disabled = false;
+    adoTestClear.disabled = false;
+    adoTestSource.disabled = false;
+    adoTestChildren.disabled = false;
+    startButton.disabled = readinessElement.classList.contains("blocked") || submittingJob;
+  }
+}
+
+adoTestLoad.addEventListener("click", async () => {
+  formError.textContent = "";
+  try {
+    await readAdoTestCases();
+  } catch (error) {
+    formError.textContent = error.message;
+  }
+});
+adoTestClear.addEventListener("click", () => {
+  adoTestSource.value = "";
+  clearAdoTestCases();
+});
+adoTestSource.addEventListener("input", clearAdoTestCases);
+adoTestChildren.addEventListener("change", clearAdoTestCases);
 
 function validateSelectedScreenshots() {
   const files = selectedScreenshots;
@@ -1019,6 +1325,16 @@ async function refresh() {
       selectedJobId = activeJob?.id ?? null;
     }
     renderReadiness(body.readiness);
+    const runnerValue = testingRunnerSelect.value;
+    const runnerOptions = body.readiness.testRunners ?? [];
+    if (JSON.stringify(runnerOptions) !== testingRunnerSelect.dataset.runners) {
+      testingRunnerSelect.replaceChildren(new Option("Select from relevant repository tests", ""));
+      for (const runner of runnerOptions) {
+        testingRunnerSelect.add(new Option(`${runner.id} (${runner.framework})`, runner.id));
+      }
+      testingRunnerSelect.value = runnerValue;
+      testingRunnerSelect.dataset.runners = JSON.stringify(runnerOptions);
+    }
     renderJob(observedJobs.get(selectedJobId) ?? activeJob, activeJob);
     renderQueue(activeJob, body.queue, body.history);
   } catch (error) {
@@ -1041,6 +1357,10 @@ metricsPeriod.addEventListener("change", refreshMetrics);
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (submittingJob || importingTestCases) {
+    return;
+  }
+  submittingJob = true;
   formError.textContent = "";
   startButton.disabled = true;
   try {
@@ -1049,9 +1369,33 @@ form.addEventListener("submit", async (event) => {
     if (intakeSource === "azure-devops" && loadedWorkItems.length === 0) {
       throw new Error("Load one or more Azure DevOps bugs before starting.");
     }
+    if (adoTestSource.value.trim() && loadedTestSource !== testSourceKey()) {
+      await readAdoTestCases();
+    }
+    const selectedCases = importedTestCases.filter((item) => selectedTestCaseIds.has(item.id));
+    if (adoTestSource.value.trim() && !selectedCases.length) {
+      throw new Error("Select at least one ADO test case or clear the optional ADO test source.");
+    }
     const screenshots = await Promise.all(
       validateSelectedScreenshots().map(fileBase64)
     );
+    const paths = String(data.get("testPaths") ?? "").split(/\r?\n/u).map((path) => path.trim()).filter(Boolean);
+    const uploads = [...testFileInput.files];
+    if (paths.length + uploads.length + (selectedCases.length ? 1 : 0) > 5) {
+      throw new Error("Select at most five test files and repository references combined, including imported ADO cases.");
+    }
+    const files = await Promise.all(uploads.map(async (file) => {
+      if (file.size > 64 * 1024) {
+        throw new Error("Each test file must be at most 64 KiB.");
+      }
+      return {
+        name: file.name,
+        content: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
+      };
+    }));
+    if (selectedCases.length) {
+      files.push(buildAdoTestFile(selectedCases, importedTestReferences));
+    }
     const body = await fetchJson("/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1064,29 +1408,46 @@ form.addEventListener("submit", async (event) => {
           : "common",
         runAllUiScenarios: data.get("runAllUiScenarios") === "on",
         targetEnvironment: data.get("targetEnvironment"),
+        browserTarget: data.get("browserTarget"),
         recordPlaywrightVideo:
           data.get("recordPlaywrightVideo") === "on",
         holdForManualLiveTest:
           data.get("holdForManualLiveTest") === "on",
         intakeSource,
         workItems: intakeSource === "azure-devops" ? loadedWorkItems : [],
+        testing: {
+          review: data.get("reviewInstructions"),
+          instructions: data.get("testingInstructions"),
+          runnerId: data.get("testingRunner"),
+          files: [...paths.map((path) => ({ path })), ...files]
+        },
         screenshots
       })
     });
     requestInput.value = "";
+    for (const name of ["reviewInstructions", "testingInstructions", "testPaths"]) {
+      form.elements.namedItem(name).value = "";
+    }
+    testFileInput.value = "";
+    adoTestSource.value = "";
+    clearAdoTestCases();
     requestInput.focus();
     selectedScreenshots = [];
     renderScreenshots();
     showScreenshotResult("");
+    composingNewConversation = false;
     activeJob = body.job;
     selectedJobId = body.job?.id ?? null;
     rememberJob(body.job);
     renderJob(body.job, activeJob);
     renderQueue(activeJob, body.queue, body.history);
+    openWorkspaceView("chat-view");
     await refreshMetrics();
   } catch (error) {
     formError.textContent = error.message;
-    startButton.disabled = false;
+  } finally {
+    submittingJob = false;
+    startButton.disabled = readinessElement.classList.contains("blocked");
   }
 });
 
@@ -1164,8 +1525,12 @@ retryLiveTestButton.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "retry",
+        ...(browserTargetSelect.value ? {
+          browserTarget: browserTargetSelect.value,
+          targetEnvironment: targetEnvironmentSelect.value
+        } : {}),
         details:
-          "Reuse the repository-profile-defined browser authentication and all completed diagnosis, fix, review, and local validation evidence. Rerun only the blocked Playwright live-test gate using the profile-defined browser and test command, save at least one non-sensitive screenshot under the profile-defined working directory's test-results folder, emit the terminal live-test result, and continue to pull-request creation. Do not skip the live-test or PR stage."
+          "Reuse completed work that is valid for the selected application target. Rerun only required browser prerequisites and the focused Playwright live-test gate using the profile-defined browser and test command, save at least one non-sensitive screenshot under the profile-defined working directory's test-results folder, and report the exact result. Keep the browser open for the authentication helper's full bounded sign-in window; do not repeat an unchanged authentication failure. Do not skip the required browser gate or claim blocked authentication passed. Browser-only jobs must not perform implementation or PR work."
       })
     });
     jobInputMessage.textContent =
@@ -1244,7 +1609,7 @@ playwrightConnect.addEventListener("click", async () => {
   playwrightConnect.disabled = true;
   try {
     renderPlaywrightStatus(
-      await fetchJson("/api/playwright/connect", { method: "POST" })
+      await fetchJson(`/api/playwright/connect${browserSelectionQuery()}`, { method: "POST" })
     );
   } catch (error) {
     formError.textContent = error.message;

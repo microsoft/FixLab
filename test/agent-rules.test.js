@@ -103,6 +103,10 @@ test("cross-runtime validation guidance stays aligned", () => {
 
   for (const entryPoint of agentEntryPoints) {
     const content = readFileSync(join(root, entryPoint), "utf8");
+    assert.match(content, /Load stage-specific review and testing\s+inputs only when entering those stages/);
+    assert.match(content, /Reuse supplied or repository-owned\s+equivalent tests before generating missing coverage/);
+    assert.match(content, /`testing\.runners` commands/);
+    assert.match(content, /`browserAutomation\.enabled` is false, skip browser startup/);
     assert.match(
       content,
       /profile selects `non-production-read-only`[\s\S]{0,160}selects any profile-approved non-production environment[\s\S]{0,220}primary business-data source/,

@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync
 } from "node:fs";
 import { createServer } from "node:net";
@@ -27,11 +28,26 @@ import {
   MAX_CACHE_ENTRIES,
   MAX_JOB_LOG_ENTRIES
 } from "../dashboard/server.js";
+import {
+  configuredTestRunners,
+  normalizeTestingInput
+} from "../dashboard/testing.js";
+import { storeScreenshots } from "../dashboard/intake.js";
+import { configuredBrowserTargets } from "../dashboard/browser-targets.js";
 
 const packageRoot = new URL("..", import.meta.url).pathname.replace(
   /^\/([A-Za-z]:)/,
   "$1"
 );
+
+function stagePrompt(prompt) {
+  return [
+    prompt,
+    ...[...prompt.matchAll(/^(?:review|testing|pr): (".*")$/gmu)].map(
+      (match) => readFileSync(JSON.parse(match[1]), "utf8")
+    )
+  ].join("\n");
+}
 
 test("Agency executor keeps long prompts out of process arguments", () => {
   const prompt = `Fix this batch:\n${"x".repeat(40000)}`;
@@ -383,6 +399,9 @@ test("dashboard reports readiness and serves only known static assets", async ()
     assert.equal(page.status, 200);
     const pageText = await page.text();
     assert.match(pageText, /FixLab Dashboard/);
+    assert.match(pageText, /id="chat-thread"/);
+    assert.match(pageText, /id="new-conversation"/);
+    assert.match(pageText, /Message FixLab/);
     assert.match(pageText, /Bug or required enhancement/);
     assert.match(pageText, /Enter manually/);
     assert.match(pageText, /Load from Azure DevOps/);
@@ -659,6 +678,7 @@ test("loads and starts one Azure DevOps multi-bug batch", async () => {
       "http://127.0.0.1:3000"
     );
     assert.equal("description" in started.body.job.workItems[0], false);
+    receivedPrompt = stagePrompt(receivedPrompt);
     assert.match(receivedPrompt, /Pull request strategy: per-bug/);
     assert.match(receivedPrompt, /isolated delivery unit/);
     assert.match(receivedPrompt, /every repository-defined Playwright\/UI scenario/);
@@ -764,6 +784,7 @@ test("dashboard parses complete stage markers and passes a job", async () => {
         summary: "Generation status displays the generated object type."
       }
     ]);
+    receivedPrompt = stagePrompt(receivedPrompt);
     assert.match(receivedPrompt, /Read \.github\/fixlab\/repository-profile\.json/i);
     assert.match(receivedPrompt, /smallest complete change/i);
     assert.match(receivedPrompt, /Make no code change/i);
@@ -795,7 +816,7 @@ test("dashboard parses complete stage markers and passes a job", async () => {
     assert.match(receivedPrompt, /intercept every mutating request/);
     assert.match(
       receivedPrompt,
-      /save at least one non-sensitive screenshot/i
+      /Save a non-sensitive screenshot for every browser journey/i
     );
     assert.match(
       receivedPrompt,
@@ -811,12 +832,12 @@ test("dashboard parses complete stage markers and passes a job", async () => {
     );
     assert.match(
       receivedPrompt,
-      /do not broaden the pull request to repair unrelated or stale browser journeys/
+      /Do not modify unrelated or stale browser journeys/
     );
     assert.match(receivedPrompt, /Do not invent or hardcode environment choices/i);
     assert.match(
       receivedPrompt,
-      /create or update a draft pull request before remaining independent validation completes/i
+      /create or update an authorized draft PR while independent validation continues/i
     );
     assert.match(
       receivedPrompt,
@@ -1288,6 +1309,7 @@ test("dashboard checks and starts repository-owned Playwright authentication", a
       Buffer.from(await partialRecording.arrayBuffer()),
       video.subarray(0, 4)
     );
+    receivedPrompt = stagePrompt(receivedPrompt);
     assert.match(receivedPrompt, /Record Playwright video evidence: yes/);
     assert.match(receivedPrompt, /Save the recording as WebM or MP4/);
   } finally {
@@ -2117,4 +2139,472 @@ test("small-enhancement prompt uses the risk-scaled fast path", () => {
   assert.match(prompt, /Skip broad test suites and full builds/);
   assert.match(prompt, /review, live-test, and pull-request evidence/);
   assert.match(prompt, /make no unrelated changes/);
+});
+
+test("ADO test imports are optional read-only specifications stored only as private testing-stage inputs", async () => {
+  const repository = createGitRepository();
+  const source = "https://example.visualstudio.com/Project/_testPlans/define?planId=10&suiteId=20";
+  let prompt;
+  let imports = 0;
+  const loader = async () => assert.fail("test cases must not be loaded through bug intake");
+  loader.loadTestCases = async (input) => {
+    imports += 1;
+    assert.equal(input.source, source);
+    assert.equal(input.includeChildSuites, false);
+    return {
+      source,
+      cases: [{ id: 42, title: "Test boundary", webUrl: "https://dev.azure.com/example/Project/_workitems/edit/42",
+        content: "ADO specification sentinel: Action: Submit synthetic product. Expected: Validation message." }],
+      warnings: []
+    };
+  };
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompt = input.prompt;
+    return { completion: new Promise(() => {}), terminate() {} };
+  }, loader);
+  try {
+    const loaded = await jsonRequest(url, "/api/azure-devops/test-cases", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, includeChildSuites: false })
+    });
+    assert.equal(loaded.response.status, 200);
+    assert.equal(imports, 1);
+    assert.equal(prompt, undefined, "reading cases must not start an agent");
+    const status = await jsonRequest(url, "/api/status");
+    assert.equal(status.body.job, null);
+    const result = await jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        request: "Validate the selected boundary.", mode: "validate-only",
+        testing: { files: [{ name: "ado-test-cases.md", content: loaded.body.cases[0].content }] }
+      })
+    });
+    assert.equal(result.response.status, 202);
+    assert.doesNotMatch(prompt, /ADO specification sentinel|Submit synthetic product/);
+    assert.equal(result.body.job.testingSummary.fileCount, 1);
+    const testingPath = JSON.parse(prompt.match(/^testing: (".*")$/mu)[1]);
+    const testing = readFileSync(testingPath, "utf8");
+    const files = JSON.parse(testing.split("Supplied test files (read only those relevant to the acceptance criteria):\n")[1]);
+    assert.match(readFileSync(files[0].path, "utf8"), /ADO specification sentinel/);
+    const historyPath = join(dirname(createCacheContext(repository).cachePath), "dashboard-jobs.json");
+    assert.doesNotMatch(readFileSync(historyPath, "utf8"), /ADO specification sentinel|Submit synthetic product|ado-test-cases/);
+    loader.loadTestCases = async () => { throw new Error("ADO returned HTTP 403. Verify test access."); };
+    const denied = await jsonRequest(url, "/api/azure-devops/test-cases", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source })
+    });
+    assert.equal(denied.response.status, 400);
+    assert.match(denied.body.error, /HTTP 403/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("live-site specifications select an approved target and keep authentication and retries target-bound", async () => {
+  const repository = createGitRepository();
+  const profile = validProfile();
+  profile.browserAutomation.targets = {
+    "hosted-dev": { environment: "dev", url: "https://app.dev.example.test", statusPaths: [".auth/hosted-dev/state.json"] },
+    "hosted-sit": { environment: "sit", url: "https://app.sit.example.test", statusPaths: [".auth/hosted-sit/state.json"] }
+  };
+  profile.browserAutomation.authentication = {
+    required: true,
+    command: `node -e "const fs=require('node:fs');const p='.auth/'+process.env.FIXLAB_BROWSER_TARGET;fs.mkdirSync(p,{recursive:true});fs.writeFileSync(p+'/state.json',process.env.FIXLAB_TARGET_ENVIRONMENT);"`,
+    statusPaths: [".auth/local/state.json"]
+  };
+  writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
+  const executions = [];
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    executions.push(input);
+    for (const stage of FIXLAB_STAGES) {
+      input.onOutput("stdout", `FIXLAB_STAGE|${stage}|${stage === "live-test" ? "blocked" : "skipped"}|Synthetic prerequisite result.\n`);
+    }
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  });
+  const submit = (body) => jsonRequest(url, "/api/jobs", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ request: "Validate the supplied scenario.", mode: "playwright-only", ...body })
+  });
+  try {
+    const readiness = inspectRepository(repository);
+    assert.equal(readiness.profileReady, true, readiness.error);
+    assert.deepEqual(readiness.browserTargets.map((target) => target.id), ["hosted-dev", "hosted-sit"]);
+    for (const body of [
+      { browserTarget: "https://unapproved.example.test", targetEnvironment: "dev" },
+      { browserTarget: "hosted-sit", targetEnvironment: "dev" },
+      { browserTarget: "hosted-dev", targetEnvironment: "dev", mode: "fix-and-validate" },
+      { browserTarget: "hosted-dev", targetEnvironment: "dev", holdForManualLiveTest: true },
+      { testing: { instructions: "Open https://app.dev.example.test and https://app.sit.example.test" } },
+      { testing: { instructions: "Open https://user:password@app.dev.example.test" } }
+    ]) {
+      const rejected = await submit(body);
+      assert.equal(rejected.response.status, 400, JSON.stringify(body));
+    }
+    assert.equal(executions.length, 0);
+    const accepted = await submit({
+      testing: { files: [{ name: "cases.md", content: "Private case sentinel. Open https://app.dev.example.test/search. Expect the deployed search page." }] }
+    });
+    assert.equal(accepted.response.status, 202);
+    assert.equal(accepted.body.job.browserTarget, "hosted-dev");
+    assert.equal(accepted.body.job.targetEnvironment, "dev");
+    assert.equal(accepted.body.job.testEvidence.mutationMode, "none");
+    assert.equal(executions[0].environment.FIXLAB_BROWSER_TARGET, "hosted-dev");
+    assert.equal(executions[0].environment.FIXLAB_TARGET_ENVIRONMENT, "dev");
+    assert.match(executions[0].prompt, /Current application target: https:\/\/app.dev.example.test/);
+    assert.doesNotMatch(executions[0].prompt, /Private case sentinel|Expect the deployed search page/);
+    assert.match(stagePrompt(executions[0].prompt), /Do not start local applications, use localhost/);
+    assert.match(stagePrompt(executions[0].prompt), /full bounded sign-in window/);
+    const before = await jsonRequest(url, "/api/playwright/status");
+    assert.equal(before.body.ready, false);
+    assert.equal(before.body.paths[0].path, ".auth/hosted-dev/state.json");
+    const connected = await jsonRequest(url, "/api/playwright/connect", { method: "POST" });
+    assert.equal(connected.response.status, 202);
+    let status;
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      status = await jsonRequest(url, "/api/playwright/status");
+      if (!status.body.running) { break; }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(status.body.ready, true);
+    assert.equal(readFileSync(join(repository, ".auth", "hosted-dev", "state.json"), "utf8"), "dev");
+    const local = await jsonRequest(url, "/api/playwright/status?browserTarget=local&targetEnvironment=dev");
+    assert.equal(local.body.ready, false, "hosted authentication must not make localhost ready");
+    const resumed = await jsonRequest(url, "/api/job/input", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "retry", details: "Use the selected approved site.", browserTarget: "hosted-sit", targetEnvironment: "sit" })
+    });
+    assert.equal(resumed.response.status, 202);
+    assert.equal(resumed.body.job.id, accepted.body.job.id);
+    assert.equal(resumed.body.job.browserTarget, "hosted-sit");
+    assert.equal(executions[1].resume, true);
+    assert.equal(executions[1].environment.FIXLAB_BROWSER_TARGET, "hosted-sit");
+    assert.match(executions[1].prompt, /Earlier local browser evidence is not proof/);
+    const nextTarget = await jsonRequest(url, "/api/playwright/status");
+    assert.equal(nextTarget.body.ready, false, "one live site's authentication cannot satisfy another");
+    assert.equal(nextTarget.body.paths[0].path, ".auth/hosted-sit/state.json");
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("restarting a live-site job regenerates target-correct stage policies without localhost fallback", async () => {
+  const repository = createGitRepository();
+  const profile = validProfile();
+  profile.browserAutomation.targets = {
+    "hosted-dev": { environment: "dev", url: "https://app.dev.example.test", statusPaths: [".auth/hosted-dev/state.json"] }
+  };
+  writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
+  let current = await startDashboard(repository, ({ onOutput }) => {
+    onOutput("stdout", "FIXLAB_STAGE|intake|passed|Scoped the deployed scenario.\n");
+    return { completion: new Promise(() => {}), terminate() {} };
+  });
+  let resumed;
+  try {
+    const submitted = await jsonRequest(current.url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Validate the deployed page.", mode: "playwright-only", browserTarget: "hosted-dev" })
+    });
+    assert.equal(submitted.response.status, 202);
+    await current.dashboard.close();
+    current = await startDashboard(repository, (input) => {
+      resumed = input;
+      return { completion: new Promise(() => {}), terminate() {} };
+    });
+    const retried = await jsonRequest(current.url, "/api/job/input", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "retry", details: "Resume the same deployed-site validation." })
+    });
+    assert.equal(retried.response.status, 202);
+    assert.equal(retried.body.job.browserTarget, "hosted-dev");
+    assert.equal(resumed.environment.FIXLAB_BROWSER_TARGET, "hosted-dev");
+    assert.match(stagePrompt(resumed.prompt), /Application target: https:\/\/app.dev.example.test/);
+    assert.doesNotMatch(stagePrompt(resumed.prompt), /FIXLAB_BROWSER_TARGET=undefined|Application target: undefined/);
+  } finally {
+    await current.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("live-site configuration rejects unsafe origins and overlapping or escaping authentication state", () => {
+  const repository = createRepository();
+  const profile = validProfile();
+  profile.browserAutomation.authentication.statusPaths = [".auth/local/state.json"];
+  try {
+    for (const target of [
+      { environment: "prod", url: "https://app.example.test", statusPaths: [".auth/live/state.json"] },
+      { environment: "dev", url: "http://app.example.test", statusPaths: [".auth/live/state.json"] },
+      { environment: "dev", url: "https://user:password@app.example.test", statusPaths: [".auth/live/state.json"] },
+      { environment: "dev", url: "https://app.example.test/path", statusPaths: [".auth/live/state.json"] },
+      { environment: "dev", url: "https://app.example.test", statusPaths: ["../state.json"] },
+      { environment: "dev", url: "https://app.example.test", statusPaths: [".auth/local/state.json"] }
+    ]) {
+      profile.browserAutomation.targets = { hosted: target };
+      assert.throws(() => configuredBrowserTargets(profile, repository));
+    }
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("stage inputs stay out of intake, history and cache while reported usage remains visible", async () => {
+  const repository = createGitRepository();
+  let prompt;
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompt = input.prompt;
+    return { completion: new Promise(() => {}), terminate() {} };
+  });
+  let testingPath;
+  try {
+    writeFileSync(join(repository, "test_existing.py"), "def test_existing():\n    assert True\n");
+    const result = await jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        request: "Validate the acceptance criteria.", mode: "validate-only",
+        testing: {
+          review: "Review-only sentinel: boundary correctness.",
+          instructions: "Testing-only sentinel: include the empty state.",
+          files: [
+            { path: "test_existing.py" },
+            { name: "cases.feature", content: "Scenario: empty state\nThen no rows are shown\n" }
+          ]
+        }
+      })
+    });
+    assert.equal(result.response.status, 202);
+    assert.doesNotMatch(prompt, /Review-only sentinel|Testing-only sentinel|Scenario: empty state|def test_existing/);
+    assert.ok(Buffer.byteLength(prompt) < Buffer.byteLength(buildJobPrompt({
+      request: "Validate the acceptance criteria.", mode: "validate-only"
+    })) * 0.6, "initial staged prompt should be materially smaller than the legacy whole-lifecycle prompt");
+    assert.equal(result.body.job.usage.reported, false);
+    assert.equal(result.body.job.promptBytes, Buffer.byteLength(prompt));
+    assert.equal(result.body.job.testingSummary.fileCount, 2);
+    const reviewPath = JSON.parse(prompt.match(/^review: (".*")$/mu)[1]);
+    testingPath = JSON.parse(prompt.match(/^testing: (".*")$/mu)[1]);
+    assert.match(readFileSync(reviewPath, "utf8"), /Review-only sentinel/);
+    const testing = readFileSync(testingPath, "utf8");
+    assert.match(testing, /Testing-only sentinel/);
+    assert.match(testing, /Reuse a supplied or existing equivalent test/);
+    assert.match(testing, /"source":"repository"/);
+    assert.match(testing, /"source":"uploaded"/);
+    const uploaded = JSON.parse(testing.split("Supplied test files (read only those relevant to the acceptance criteria):\n")[1])[1];
+    assert.equal(readFileSync(uploaded.path, "utf8"), "Scenario: empty state\nThen no rows are shown\n");
+    assert.doesNotMatch(testing, /Review-only sentinel/);
+    const historyPath = join(dirname(createCacheContext(repository).cachePath), "dashboard-jobs.json");
+    assert.doesNotMatch(readFileSync(historyPath, "utf8"), /sentinel|cases\.feature|test_existing|testing-input|review-input/);
+  } finally {
+    await dashboard.close();
+    assert.equal(existsSync(testingPath), false);
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("testing inputs reject oversized, unsafe and escaping files without launching", async () => {
+  const repository = createRepository();
+  const outside = mkdtempSync(join(tmpdir(), "fixlab-outside-tests-"));
+  const profile = validProfile();
+  try {
+    writeFileSync(join(outside, "test_external.py"), "assert True\n");
+    mkdirSync(join(repository, ".auth"));
+    writeFileSync(join(repository, ".auth", "user.json"), "{}");
+    symlinkSync(outside, join(repository, "linked"), process.platform === "win32" ? "junction" : "dir");
+    for (const files of [
+      [{ path: "..\\test_escape.py" }],
+      [{ path: "linked/test_external.py" }],
+      [{ path: ".auth/user.json" }],
+      [{ name: "fixture.json", content: "x".repeat(65537) }],
+      [{ name: "storage-state.json", content: "{}" }],
+      [{ name: "cases.txt", content: "Bearer abcdefghijklmnopqrstuvwxyz" }],
+      [{ name: "script.exe", content: "not text" }],
+      Array.from({ length: 6 }, () => ({ name: "cases.txt", content: "case" }))
+    ]) {
+      assert.throws(() => normalizeTestingInput({ files }, repository, profile));
+    }
+    const { dashboard, url } = await startDashboard(repository, () => {
+      assert.fail("invalid inputs must not launch the executor");
+    });
+    try {
+      const invalid = await jsonRequest(url, "/api/jobs", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ request: "Validate.", mode: "validate-only", testing: { runnerId: "unknown" } })
+      });
+      assert.equal(invalid.response.status, 400);
+      assert.match(invalid.body.error, /runnerId/);
+    } finally {
+      await dashboard.close();
+    }
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("pytest profiles allow non-browser jobs and reject incompatible browser options", async () => {
+  const repository = createRepository();
+  const profile = JSON.parse(readFileSync(new URL("../examples/python-repository-profile.json", import.meta.url), "utf8"));
+  writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
+  let prompt;
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompt = input.prompt;
+    return { completion: new Promise(() => {}), terminate() {} };
+  });
+  try {
+    assert.equal(inspectRepository(repository).profileReady, true);
+    assert.equal(configuredTestRunners(profile, repository)[0].framework, "pytest");
+    const rejected = await jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Validate.", mode: "playwright-only" })
+    });
+    assert.equal(rejected.response.status, 400);
+    const accepted = await jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Validate.", mode: "validate-only", testing: { runnerId: "python" } })
+    });
+    assert.equal(accepted.response.status, 202);
+    assert.equal(accepted.body.job.testEvidence.enabled, false);
+    assert.match(stagePrompt(prompt), /Do not start a frontend, install Playwright/);
+    assert.throws(() => configuredTestRunners({
+      testing: { runners: [...profile.testing.runners, ...profile.testing.runners] }
+    }, repository), /unique/);
+    assert.throws(() => configuredTestRunners({
+      testing: { runners: [{ ...profile.testing.runners[0], command: { executable: "python & echo", args: [] } }] }
+    }, repository), /command executable/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("private stage inputs cannot be silently lost on restart", async () => {
+  const repository = createGitRepository();
+  const first = await startDashboard(repository, ({ onOutput }) => {
+    for (const stage of FIXLAB_STAGES) {
+      const status = stage === "live-test" ? "blocked" : stage === "pr" ? "skipped" : "passed";
+      onOutput("stdout", `FIXLAB_STAGE|${stage}|${status}|Manual confirmation is pending.\n`);
+    }
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  });
+  try {
+    await jsonRequest(first.url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        request: "Validate.", mode: "validate-only",
+        testing: { instructions: "Private stage instructions must be resubmitted." }
+      })
+    });
+
+    test("stage storage rejects a linked artifact parent and read-only policies prohibit publication", () => {
+      const repository = createGitRepository();
+      const outside = mkdtempSync(join(tmpdir(), "fixlab-artifact-link-"));
+      try {
+        symlinkSync(outside, join(repository, ".git", "fixlab"), process.platform === "win32" ? "junction" : "dir");
+        assert.throws(() => storeScreenshots({
+          repository, jobId: "linked-job", createDirectory: true
+        }), /symbolic links/);
+        assert.equal(existsSync(join(outside, "dashboard-artifacts")), false);
+        const policy = buildJobPrompt({ request: "Validate.", mode: "validate-only", stage: "pr" });
+        assert.match(policy, /do not create or update pull requests/i);
+        assert.doesNotMatch(policy, /create or update an authorized draft/i);
+      } finally {
+        rmSync(repository, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    test("restart regenerates default stage policies before resuming the same job", async () => {
+      const repository = createGitRepository();
+      const first = await startDashboard(repository, ({ onOutput }) => {
+        onOutput("stdout", "FIXLAB_STAGE|intake|passed|Scoped the acceptance criteria.\n");
+        return { completion: new Promise(() => {}), terminate() {} };
+      });
+
+      test("preview namespaces isolate cache, history and metrics from an existing dashboard build", async () => {
+        const repository = createGitRepository();
+        const directory = dirname(createCacheContext(repository).cachePath);
+        mkdirSync(directory, { recursive: true });
+        const originals = new Map([
+          ["dashboard-jobs.json", '{"version":99,"jobs":[],"preserve":"existing history"}\n'],
+          ["dashboard-metrics.json", '{"version":99,"jobs":[],"preserve":"existing metrics"}\n'],
+          ["dashboard-cache.json", '{"version":99,"entries":[],"preserve":"existing cache"}\n']
+        ]);
+        for (const [name, content] of originals) {
+          writeFileSync(join(directory, name), content);
+        }
+        const { dashboard, url } = await startDashboard(repository, ({ onOutput }) => {
+          for (const stage of FIXLAB_STAGES) {
+            onOutput("stdout", `FIXLAB_STAGE|${stage}|passed|Verified.\n`);
+          }
+          return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+        }, undefined, { stateNamespace: "test-automatation" });
+        try {
+          const result = await jsonRequest(url, "/api/jobs", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ request: "Validate the preview.", mode: "validate-only" })
+          });
+          assert.equal(result.response.status, 202);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          const namespace = dirname(createCacheContext(repository, "test-automatation").cachePath);
+          for (const name of originals.keys()) {
+            assert.equal(existsSync(join(namespace, name)), true, `${name} belongs in the namespace`);
+          }
+          assert.throws(() => createCacheContext(repository, "..\\escape"), /state namespace/);
+        } finally {
+          await dashboard.close();
+          for (const [name, content] of originals) {
+            assert.equal(readFileSync(join(directory, name), "utf8"), content);
+          }
+          rmSync(repository, { recursive: true, force: true });
+        }
+      });
+      try {
+        const submitted = await jsonRequest(first.url, "/api/jobs", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ request: "Validate.", mode: "validate-only" })
+        });
+        await first.dashboard.close();
+        let resumedPrompt;
+        const second = await startDashboard(repository, ({ prompt }) => {
+          resumedPrompt = prompt;
+          return { completion: new Promise(() => {}), terminate() {} };
+        });
+        try {
+          const resumed = await jsonRequest(second.url, "/api/job/input", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: "retry", details: "Continue the interrupted check." })
+          });
+          assert.equal(resumed.response.status, 202);
+          assert.equal(resumed.body.job.id, submitted.body.job.id);
+          assert.match(resumedPrompt, /regenerated policy references/);
+          const testingPath = JSON.parse(resumedPrompt.match(/^testing: (".*")$/mu)[1]);
+          assert.equal(existsSync(testingPath), true);
+        } finally {
+          await second.dashboard.close();
+        }
+      } finally {
+        await first.dashboard.close();
+        rmSync(repository, { recursive: true, force: true });
+      }
+    });
+    await first.dashboard.close();
+    const second = await startDashboard(repository, () => assert.fail("missing inputs must not run"));
+    try {
+      const status = await jsonRequest(second.url, "/api/status");
+      assert.equal(status.body.job.status, "failed");
+      assert.match(status.body.job.error, /inputs expired/);
+      const resumed = await jsonRequest(second.url, "/api/job/input", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "retry", details: "Continue validation." })
+      });
+      assert.equal(resumed.response.status, 409);
+      assert.match(resumed.body.error, /supply those inputs again/);
+      const dismissed = await jsonRequest(second.url, "/api/job/dismiss", { method: "POST" });
+      assert.equal(dismissed.response.status, 202);
+    } finally {
+      await second.dashboard.close();
+    }
+  } finally {
+    await first.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
 });

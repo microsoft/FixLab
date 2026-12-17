@@ -68,6 +68,18 @@ const workItemLoader = async () => ({
   ]
 });
 workItemLoader.loadMany = async () => [await workItemLoader()];
+workItemLoader.loadTestCases = async () => ({
+  source: "https://dev.azure.com/example/Example/_testPlans/define?planId=10&suiteId=20",
+  cases: [
+    { id: 42, title: "Selected create scenario", content: "ADO case 42\nAction: Create a synthetic product.\nExpected: The confirmation is shown.", referenceIds: [88] },
+    { id: 43, title: "Unrelated scenario", content: "ADO case 43\nAction: Unrelated action.\nExpected: Unrelated result.", referenceIds: [99] }
+  ],
+  references: [
+    { id: 88, content: "Selected shared parameter definition." },
+    { id: 99, content: "Unrelated shared parameter definition." }
+  ],
+  warnings: []
+});
 
 test.beforeAll(async () => {
   repository = mkdtempSync(join(tmpdir(), "fixlab-e2e-"));
@@ -86,6 +98,13 @@ test.beforeAll(async () => {
         }
       },
       browserAutomation: {
+        targets: {
+          "hosted-dev": {
+            environment: "dev",
+            url: "https://app.dev.example.test",
+            statusPaths: [".auth/hosted-dev/state.json"]
+          }
+        },
         workingDirectory: ".",
         package: "@playwright/test",
         browser: "chromium",
@@ -129,6 +148,66 @@ test.afterAll(async () => {
   rmSync(repository, { recursive: true, force: true });
 });
 
+test("live-site selection sends the same application and environment to testing and sign-in", async ({ page }) => {
+  let submitted;
+  let connection;
+  await page.route("**/api/jobs", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({ status: 400, json: { error: "Captured target; no live test started." } });
+  });
+  await page.route("**/api/playwright/status?**", async (route) => {
+    await route.fulfill({ json: { configured: true, ready: false, running: false, paths: [], error: "", lastResult: null } });
+  });
+  await page.route("**/api/playwright/connect?**", async (route) => {
+    connection = new URL(route.request().url()).searchParams;
+    await route.fulfill({ json: { configured: true, ready: false, running: true, paths: [], error: "", lastResult: null } });
+  });
+  await page.goto(baseUrl);
+  await page.getByText("Run options", { exact: true }).click();
+  await page.getByLabel("Application to test", { exact: true }).selectOption("hosted-dev");
+  await expect(page.getByLabel("Validation environment", { exact: true })).toHaveValue("dev");
+  await expect(page.getByLabel("Playwright validation only", { exact: true })).toBeChecked();
+  await page.getByLabel("Bug or required enhancement").fill("Validate the deployed search page.");
+  await page.getByRole("button", { name: /Start job|Add to queue/ }).click();
+  await expect(page.locator("#form-error")).toHaveText("Captured target; no live test started.");
+  expect(submitted.browserTarget).toBe("hosted-dev");
+  expect(submitted.targetEnvironment).toBe("dev");
+  expect(submitted.mode).toBe("playwright-only");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.locator("#playwright-connect").click();
+  await expect.poll(() => connection?.get("browserTarget")).toBe("hosted-dev");
+  expect(connection.get("targetEnvironment")).toBe("dev");
+});
+
+test("dashboard opens a light chat workspace and preserves drafts across navigation on desktop and mobile", async ({ page }) => {
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto(baseUrl);
+  await expect(page.locator("#sidebar-repository")).toHaveText("E2E repository");
+  await expect(page.getByRole("heading", { name: "What are we working on?" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Message FixLab" })).toBeVisible();
+  expect(await page.locator("html").evaluate((element) => getComputedStyle(element).colorScheme)).toBe("light");
+  await expect(page.locator("#workspace-tools")).toBeHidden();
+  await expect(page.getByLabel("Review focus")).toBeHidden();
+  await expect(page.getByLabel("Testing guidance")).toBeHidden();
+  const draft = page.getByLabel("Bug or required enhancement");
+  await draft.fill("Keep this draft when inspecting repository settings.");
+  await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Repository onboarding" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to chat" }).click();
+  await expect(draft).toHaveValue("Keep this draft when inspecting repository settings.");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole("button", { name: "Menu", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Settings & usage", exact: true })).toBeHidden();
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Playwright authentication" })).toBeVisible();
+  await page.getByRole("button", { name: "Back to chat" }).click();
+  await expect(draft).toHaveValue("Keep this draft when inspecting repository settings.");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("dashboard exposes repository readiness through the running server", async ({
   page,
   request
@@ -149,6 +228,7 @@ test("dashboard exposes repository readiness through the running server", async 
     "DEV",
     "SIT"
   ]);
+  await page.getByText("Run options", { exact: true }).click();
   await expect(
     page.locator('input[name="recordPlaywrightVideo"]')
   ).toBeVisible();
@@ -159,9 +239,17 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
 }) => {
   await page.goto(baseUrl);
 
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Playwright authentication" })
   ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Check status" })
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Connect Playwright" })
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Repository onboarding" })
   ).toBeVisible();
@@ -175,12 +263,8 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(page.locator("#onboarding-message")).toContainText(
     "Numeric bug loading is ready"
   );
-  await expect(
-    page.getByRole("button", { name: "Check status" })
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Connect Playwright" })
-  ).toBeDisabled();
+  await expect(page.getByText("Workflow statistics")).toBeVisible();
+  await page.getByRole("button", { name: "Run details", exact: true }).click();
   await expect(
     page.getByRole("heading", {
       name: /Playwright evidence/
@@ -189,6 +273,8 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(
     page.getByRole("button", { name: "Refresh evidence" })
   ).toBeVisible();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.getByText("Run options", { exact: true }).click();
   await expect(
     page.getByLabel("Playwright validation only")
   ).toBeVisible();
@@ -199,6 +285,7 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(
     page.getByLabel("Hold after Playwright for manual local testing")
   ).not.toBeChecked();
+  await page.getByText("Intake options", { exact: true }).click();
   await page.getByLabel("Load from Azure DevOps").check();
   await expect(page.getByText("Load bugs")).toBeVisible();
   await expect(
@@ -208,10 +295,10 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
     .getByPlaceholder("123, 456, or one URL/ID per line")
     .fill("123");
   await page.getByRole("button", { name: "Load bugs" }).click();
+  await page.getByText("Screenshots (optional)", { exact: true }).click();
   await expect(page.locator("#screenshot-list")).toContainText("123-bug.png");
   await expect(page.getByText("1 image(s)")).toBeVisible();
   await expect(page.getByText("Continue this job")).toBeHidden();
-  await expect(page.getByText("Workflow statistics")).toBeVisible();
 });
 
 test("dashboard accepts pasted images and records exact usage metrics", async ({
@@ -219,6 +306,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   request
 }) => {
   await page.goto(baseUrl);
+  await page.getByText("Screenshots (optional)", { exact: true }).click();
   const requestField = page.getByLabel("Bug or required enhancement");
   const textPastePrevented = await requestField.evaluate((element) => {
     const transfer = new DataTransfer();
@@ -231,6 +319,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
       })
     );
   });
+
   expect(textPastePrevented).toBe(false);
 
   const imagePastePrevented = await page.locator("body").evaluate((element) => {
@@ -262,6 +351,8 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
 
   await requestField.fill("Validate pasted screenshot");
   await page.getByRole("button", { name: "Start job" }).click();
+  await expect(page.locator("#chat-thread .user-message")).toContainText("Validate pasted screenshot");
+  await page.getByRole("button", { name: "Run details", exact: true }).click();
   await expect(page.locator(".stage.inferred strong")).toHaveText("diagnosis");
   await expect(page.locator(".stage.inferred")).toContainText("active now");
   await expect(page.locator("#job-status")).toContainText(
@@ -282,6 +373,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   const job = (await jobResponse.json()).job;
   expect(job.screenshots).toHaveLength(1);
   expect(job.usage).toEqual({
+    reported: true,
     inputTokens: 2_400_000,
     cachedInputTokens: 1_900_000,
     cacheWriteTokens: 367_400,
@@ -301,8 +393,87 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   expect(metrics.totalCacheWriteTokens).toBe(367_400);
   expect(metrics.totalOutputTokens).toBe(14_800);
   expect(metrics.cacheReusePercent).toBe(79.2);
+  await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
   await expect(page.getByText("79.2%")).toBeVisible();
-  await expect(page.getByText("2,400,000")).toBeHidden();
+  await expect(page.locator(".metrics").getByText("2,400,000")).toBeHidden();
+  await expect(page.locator("#job-usage")).toContainText("2,400,000 input");
+});
+
+test("dashboard keeps review and testing files separate and displays reported token usage", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.getByLabel("Bug or required enhancement").fill("Validate the empty state using supplied scenarios.");
+  await page.getByText("Review instructions (optional)", { exact: true }).click();
+  await page.getByLabel("Review focus").fill("Review the empty-state boundary.");
+  await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
+  await page.getByLabel("Testing guidance").fill("Assert that no rows are shown.");
+  await page.locator("#test-files").setInputFiles({
+    name: "cases.feature", mimeType: "text/plain",
+    buffer: Buffer.from("Scenario: empty state\nThen no rows are shown\n")
+  });
+  const submitted = page.waitForRequest((request) =>
+    request.method() === "POST" && request.url().endsWith("/api/jobs")
+  );
+  await page.getByRole("button", { name: "Start job", exact: true }).click();
+  const payload = (await submitted).postDataJSON();
+  expect(payload.request).not.toContain("Review the empty-state boundary.");
+  expect(payload.testing.review).toBe("Review the empty-state boundary.");
+  expect(payload.testing.files).toHaveLength(1);
+  expect(payload.testing.files[0].content).toContain("Scenario: empty state");
+  await expect(page.locator("#job-usage")).toContainText("Runtime-reported tokens: 2,400,000 input");
+  await expect(page.locator("#job-usage")).toContainText("Supplied test files: 1");
+  await expect(page.locator("#review-instructions")).toHaveValue("");
+  await expect(page.locator("#testing-instructions")).toHaveValue("");
+  await expect(page.locator("#form-error")).toBeEmpty();
+});
+
+test("dashboard reads optional ADO cases, submits only selected specifications and blocks failed automatic imports", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
+  const source = page.getByLabel("ADO test-case ID or test-suite link (optional)");
+  await source.fill("https://example.visualstudio.com/Example/_testPlans/define?planId=10&suiteId=20");
+  await page.getByRole("button", { name: "Read ADO test cases", exact: true }).click();
+  await expect(page.locator("#ado-test-message")).toContainText("2 case(s) read; 2 selected");
+  await page.getByLabel("#43 Unrelated scenario", { exact: true }).uncheck();
+  await expect(page.locator("#ado-test-message")).toContainText("1 selected");
+  await page.getByLabel("Bug or required enhancement").fill("Validate the create confirmation.");
+  const posted = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/jobs"));
+  await page.locator("#start-button").click();
+  const payload = (await posted).postDataJSON();
+  expect(payload.request).toBe("Validate the create confirmation.");
+  expect(payload.testing.files).toHaveLength(1);
+  expect(payload.testing.files[0].name).toBe("ado-test-cases.md");
+  expect(payload.testing.files[0].content).toContain("ADO case 42");
+  expect(payload.testing.files[0].content).not.toContain("ADO case 43");
+  expect(payload.testing.files[0].content).toContain("Selected shared parameter definition.");
+  expect(payload.testing.files[0].content).not.toContain("Unrelated shared parameter definition.");
+  await expect(source).toHaveValue("");
+  await expect(page.locator("#ado-test-cases")).toBeEmpty();
+
+  let newJobs = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/jobs")) {
+      newJobs += 1;
+    }
+  });
+  await page.route("**/api/azure-devops/test-cases", (route) => route.fulfill({
+    status: 400, contentType: "application/json",
+    body: JSON.stringify({ error: "ADO returned HTTP 403. Verify test access." })
+  }));
+  await source.fill("https://example.visualstudio.com/Example/_workitems/edit/99");
+  await page.getByLabel("Bug or required enhancement").fill("Do not start if required specifications cannot be read.");
+  await page.locator("#start-button").click();
+  await expect(page.locator("#ado-test-message")).toContainText("HTTP 403");
+  await expect(page.locator("#form-error")).toContainText("HTTP 403");
+  expect(newJobs).toBe(0);
+  await page.getByRole("button", { name: "Clear ADO cases", exact: true }).click();
+  await expect(source).toHaveValue("");
+  await page.unroute("**/api/azure-devops/test-cases");
+  await source.fill("https://example.visualstudio.com/Example/_workitems/edit/42");
+  const automatic = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/jobs"));
+  await page.locator("#start-button").click();
+  const automaticPayload = (await automatic).postDataJSON();
+  expect(automaticPayload.testing.files[0].content).toContain("ADO case 42");
+  await expect(source).toHaveValue("");
 });
 
 test("dashboard lets users select active and queued job roadmaps", async ({
@@ -411,6 +582,8 @@ test("dashboard lets users select active and queued job roadmaps", async ({
   });
 
   await page.goto(baseUrl);
+  await expect(page.locator("#chat-thread .user-message")).toContainText("Active bug");
+  await page.getByRole("button", { name: "Jobs", exact: true }).click();
   const queuedText = page.locator(".job-row").filter({
     has: page.getByRole("button", { name: /Waiting #1/ })
   });
@@ -428,6 +601,16 @@ test("dashboard lets users select active and queued job roadmaps", async ({
   await page.getByRole("button", { name: /Recent · passed/ }).click();
   await expect(page.locator("#job-status")).toContainText("passed · bug-fix");
   await expect(page.locator(".stage.passed")).toHaveCount(8);
+  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "What are we working on?" })).toBeVisible();
+  await expect(page.locator("#chat-thread")).toBeEmpty();
+  await expect(page.locator("#job-input-panel")).toBeHidden();
+  await page.waitForResponse((response) => response.url().endsWith("/api/status"));
+  await expect(page.locator("#chat-thread")).toBeEmpty();
+  await expect(page.locator("#job-input-panel")).toBeHidden();
+  await page.getByRole("button", { name: "Active bug", exact: true }).click();
+  await expect(page.locator("#chat-thread .user-message")).toHaveText("YouActive bug");
+  await expect(page.getByRole("heading", { name: "Add comment to current job" })).toBeVisible();
 });
 
 test("dashboard clears the bug input after adding a job to the queue", async ({
@@ -599,6 +782,12 @@ test("dashboard explains how to resume a failed job and release the queue", asyn
     "dismiss it as failed"
   );
   await expect(page.getByRole("button", { name: "Resume FixLab" })).toBeVisible();
+  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await expect(page.locator("#form-error")).toBeEmpty();
+  await page.waitForResponse((response) => response.url().endsWith("/api/status"));
+  await expect(page.locator("#form-error")).toBeEmpty();
+  await page.getByRole("button", { name: "Validate the current pull request.", exact: true }).click();
+  await expect(page.locator("#form-error")).toContainText("The runtime prerequisite is unavailable.");
   const dismissButton = page.getByRole("button", {
     name: "Dismiss failed job and continue queue"
   });

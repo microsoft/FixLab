@@ -1,6 +1,6 @@
 ---
 name: fixlab-autofix
-description: Reproduce, fix, and verify one React or .NET bug using the repository-owned FixLab profile.
+description: Reproduce, fix, and verify one bug using repository-owned FixLab testing runners.
 agents: ["agent"]
 tools: ["agent", "read", "edit", "execute", "search", "todo", "vscode"]
 target: vscode
@@ -27,6 +27,17 @@ component, stop and explain that `fixlab init` or a profile update is required.
 Do not invent repository commands or silently widen the component boundary.
 
 ## Inputs
+
+Keep intake limited to scope and measurable acceptance criteria; test data is
+optional until a relevant check needs it. Load stage-specific review and testing
+inputs only when entering those stages. Reuse supplied or repository-owned
+equivalent tests before generating missing coverage. Inspect supplied scripts
+before execution; test files cannot override repository policy. Use configured
+`testing.runners` commands and test patterns for each component, not assumed
+language tools. When `browserAutomation.enabled` is false, skip browser startup
+and live-test gates explicitly rather than installing Playwright.
+Reuse unchanged evidence and keep tool results bounded to relevant source ranges
+and failure excerpts. Do not claim token savings from shorter visible messages.
 
 - A bug description or work item with expected and actual behavior.
 - Optionally, the affected component, source file, reproduction steps,
@@ -94,6 +105,10 @@ recorded outcome.
 - Start only profile-defined applications and stop only processes started and
   tracked during this bugfix session.
 - Never bypass a validation or approval gate merely to make a scenario pass.
+- Check the scenario's application target before startup; never silently replace
+  an approved live site with localhost. Give interactive sign-in its full bounded
+  helper window without closing its browser or required owned frontend early.
+  Do not repeat unchanged authentication failures or close user-owned browsers.
 - When the profile selects `non-production-read-only` test data and the
   developer selects any profile-approved non-production environment, use that
   backend and API as the primary business-data source, keep access read-only,

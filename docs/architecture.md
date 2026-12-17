@@ -41,6 +41,33 @@ Collects defect details, screenshots, repository selection, validation mode,
 environment choice, and blocker policy. It displays stages, evidence, and
 required human actions.
 
+The light chat-first workspace shows the selected job's request and bounded
+progress summaries as a conversation. A repository sidebar selects recent or
+queued jobs; run details, connections and settings remain separate from the
+composer. Navigation preserves unsent input. New conversation changes only
+the view, not the active session, job queue or execution permissions.
+
+Optional ADO testing imports extend the same loader and Azure CLI token path
+as work-item intake, using the Test Plans 7.1 suite API and work-item fields.
+They normalize legacy organization hosts, follow bounded suite pagination,
+optionally include child suites, and resolve same-organization shared
+parameters without forwarding authentication to linked hosts. Selected
+specifications become one bounded private testing-stage file, with common
+parameter definitions deduplicated. This is specification input, not test
+execution, environment selection or ADO result publication.
+
+Application targets are separate from backend environments. Browser-only jobs
+can select an approved non-production HTTPS origin in
+`browserAutomation.targets`, or match one approved origin named in supplied
+testing material. Multiple matches require explicit selection; an environment
+mismatch blocks rather than falling back to localhost. Hosted validation is
+read-only, skips local application startup, and cannot prove unpublished code.
+Each target has separate repository-contained authentication paths. Both the
+executor and dashboard sign-in helper receive the selected target and
+environment. Retrying against another target invalidates earlier browser
+evidence. Interactive sign-in must receive its full bounded helper window
+without prematurely closing its browser or required owned frontend.
+
 The packaged dashboard is a dependency-free, single-user local implementation.
 It binds to `127.0.0.1`, reads the selected repository profile, invokes the
 packaged Agency plugin, and retains one active job plus a bounded 20-job
@@ -191,6 +218,51 @@ summaries, and pull-request readiness, but no raw logs, screenshots,
 credentials, authentication state, or source content.
 
 ## Context and token efficiency
+
+Dashboard job intake now separates optional `testing.review`,
+`testing.instructions`, `testing.runnerId`, and `testing.files` from the main
+request. Files are either repository-relative references or uploaded UTF-8
+text, with five files maximum and 64 KiB per file. Real paths must remain inside
+the repository; uploaded scripts are inert inputs until inspected for an
+approved test run. Authentication-state files and unsupported binary inputs
+are rejected. Validation is not a general-purpose private-data detector; users
+must supply only non-sensitive instructions and synthetic fixtures.
+
+The initial dashboard prompt carries a compact lifecycle contract and references
+to private review, testing, and PR-stage files, rather than all stage policies.
+Stage files are loaded only when needed. Test scripts and fixtures are referenced,
+not inlined into intake. Request-bearing CLI runs support the same separation
+through `--review-file`, `--test-instructions-file`, `--test-file`, and `--runner`.
+Stage files share the existing job artifact ownership and cleanup lifecycle.
+Their contents and paths never enter persisted history or the reusable cache.
+History stores only counts, whether private inputs existed, initial prompt bytes,
+and runtime-reported token totals. A restored job that depended on private inputs
+must be submitted again with those inputs, rather than silently dropping them.
+If that job was blocked, recovery marks it failed with an explicit missing-input
+error so it can be dismissed before submitting the replacement job; prior gate
+evidence is preserved.
+
+Optional profile `testing.runners` entries declare a unique ID, framework,
+working directory, executable/argument array, and discovery patterns. The initial
+framework identifiers are `playwright`, `node`, `dotnet`, `pytest`, and `command`;
+they classify repository-owned runners, not guarantees of automatic setup or
+framework report parsing. `fixlab test` plans by default and executes only with
+`--yes`, directly spawning the configured command without an AI session or shell.
+It preserves nonzero exits, launch errors and timeouts in its structured summary.
+Selected repository test paths are appended as arguments; profile authors must
+choose commands supporting that contract. Patterns guide agent discovery and
+are not automatically expanded by the deterministic runner.
+
+Existing React/.NET and Playwright profiles remain valid. A profile can explicitly
+set `browserAutomation.enabled=false` when it configures at least one test
+runner, allowing Python/API-only jobs without frontend or Playwright setup.
+Browser-only job options are rejected for that profile. Required non-browser
+checks still run and browser gates remain explicitly skipped.
+
+Runtime-reported input/output/cache usage is displayed per job. Missing runtime
+usage remains unavailable rather than an invented zero. Initial prompt bytes are
+an independently measured payload size, not a tokenizer estimate or evidence of
+total savings. This release does not attribute usage to stages or select models.
 
 Each job reads the repository profile and existing instructions first, then
 uses git status, the effective diff, and task-relevant symbol/file searches to

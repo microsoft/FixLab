@@ -8,7 +8,7 @@ import {
   mkdirSync,
   readFileSync
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildAgencyInvocation,
@@ -18,10 +18,20 @@ import {
   DEFAULT_DASHBOARD_PORT,
   FIXLAB_RUNTIMES,
   inspectRepository,
+  storeJobStageInputs,
   validateTargetEnvironment,
   validateLiveTestProfile,
+  validateStateNamespace,
   validatePort
 } from "../dashboard/server.js";
+import { removeArtifactDirectory, storeScreenshots } from "../dashboard/intake.js";
+import {
+  configuredTestRunners,
+  normalizeTestingInput,
+  readTestingText,
+  repositoryTestFile,
+  testingStageGuidance
+} from "../dashboard/testing.js";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profileRelativePath = join(
@@ -70,8 +80,9 @@ Usage:
   fixlab setup-playwright [repository] [--yes]
   fixlab authenticate [repository] [--yes]
   fixlab run [repository] [--runtime <agency|copilot>] [--environment <name>] [--] [request...]
+  fixlab test [repository] --runner <id> [--test-file <relative-path>] [--yes]
   fixlab validate [repository] --pr <number> [--runtime <agency|copilot>]
-  fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>]
+  fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>] [--state-namespace <id>]
   fixlab --help
 
 Commands:
@@ -83,6 +94,7 @@ Commands:
   authenticate
             Plan or run the repository-owned browser authentication command.
   run       Launch the FixLab agent for a request.
+  test      Plan or execute a repository testing runner without an AI session.
   validate  Launch validation-only mode for a pull request.
   dashboard Start the local FixLab dashboard (127.0.0.1:${DEFAULT_DASHBOARD_PORT}).
 
@@ -92,6 +104,8 @@ Runtime:
 
 Set FIXLAB_RUNTIME or pass --runtime to select the runtime.
 Run with --environment to select an allowed non-production environment from the repository profile.
+Run also accepts --review-file <path>, --test-instructions-file <path>,
+--test-file <path> (repeatable), and --runner <id>. Paths are repository-relative.
 
 Troubleshooting:
   ${troubleshootingUrl}`);
@@ -493,9 +507,11 @@ function doctor(repository, runtime) {
     ok: findExecutable(command),
     detail: command
   }));
-  checks.splice(2, 0, checkDotnetSdk(repository));
-
   const { profilePath, profile, error } = loadProfile(repository);
+  if (profile?.browserAutomation?.enabled !== false ||
+      profile?.testing?.runners?.some((runner) => runner.framework === "dotnet")) {
+    checks.splice(2, 0, checkDotnetSdk(repository));
+  }
   checks.push({
     name: "Repository profile",
     ok: Boolean(profile),
@@ -525,8 +541,21 @@ function doctor(repository, runtime) {
     ok: existsSync(join(repository, ".git")),
     detail: repository
   });
-  const playwright = checkPlaywright(repository, profile);
-  checks.push(playwright.packageCheck, playwright.browserCheck);
+  if (profile?.browserAutomation?.enabled !== false) {
+    const playwright = checkPlaywright(repository, profile);
+    checks.push(playwright.packageCheck, playwright.browserCheck);
+  }
+  try {
+    for (const runner of configuredTestRunners(profile, repository)) {
+      checks.push({
+        name: `Testing runner ${runner.id}`,
+        ok: findExecutable(runner.command.executable),
+        detail: runner.command.executable
+      });
+    }
+  } catch (runnerError) {
+    checks.push({ name: "Testing runners", ok: false, detail: runnerError.message });
+  }
 
   for (const check of checks) {
     console.log(`${check.ok ? "PASS" : "FAIL"}  ${check.name} (${check.detail})`);
@@ -864,7 +893,7 @@ function authenticate(repository, approved) {
   return 0;
 }
 
-function launch(repository, request, runtime, targetEnvironment = "") {
+function launch(repository, request, runtime, targetEnvironment = "", testing = {}, mode = "fix-and-validate") {
   const { profile, error } = loadProfile(repository);
   if (error) {
     console.error(
@@ -874,11 +903,18 @@ function launch(repository, request, runtime, targetEnvironment = "") {
   }
 
   let selectedEnvironment;
+  let testingInput;
   try {
     selectedEnvironment = validateTargetEnvironment(
       targetEnvironment,
       configuredValidationEnvironments(profile)
     );
+    testingInput = normalizeTestingInput({
+      review: testing.reviewFile ? readTestingText(repository, testing.reviewFile) : "",
+      instructions: testing.instructionsFile ? readTestingText(repository, testing.instructionsFile) : "",
+      runnerId: testing.runnerId ?? "",
+      files: (testing.files ?? []).map((path) => ({ path }))
+    }, repository, profile);
   } catch (validationError) {
     console.error(validationError.message);
     return 1;
@@ -891,7 +927,42 @@ function launch(repository, request, runtime, targetEnvironment = "") {
     return 1;
   }
 
+  const stored = storeScreenshots({ repository, jobId: randomUUID(), createDirectory: true });
+  try {
+    return launchPrepared({
+      repository, request, runtime, selectedEnvironment, testing, testingInput,
+      profile, mode, directory: stored.directory
+    });
+  } finally {
+    removeArtifactDirectory(stored.directory);
+  }
+}
+
+function launchPrepared({
+  repository, request, runtime, selectedEnvironment, testing, testingInput,
+  profile, mode, directory
+}) {
+  const options = {
+    request: request || "Work interactively with the user to establish a measurable task.",
+    mode,
+    targetEnvironment: selectedEnvironment,
+    browserEnabled: profile.browserAutomation?.enabled !== false,
+    testEvidence: {
+      enabled: profile.browserAutomation?.enabled !== false,
+      source: profile.browserAutomation?.testSynthesis?.defaultDataSource ?? "profile-defined",
+      mutationMode: profile.browserAutomation?.testSynthesis?.mutationMode ?? "profile-defined",
+      requireScenarioEvidence: true
+    }
+  };
+  const stageInputs = storeJobStageInputs(directory, testingInput, options);
   const guidance = [
+    mode === "validate-only"
+      ? "Read-only validation: do not modify source, create commits, push, create or update pull requests."
+      : "",
+    testingStageGuidance(stageInputs).replace(/\r?\n/gu, " "),
+    profile.browserAutomation?.enabled === false
+      ? "Browser automation is explicitly disabled. Use configured test runners; do not install Playwright. Mark browser gates skipped, never passed."
+      : "",
     "Treat runtime-synthesized Playwright scenarios as transient validation artifacts by default. Remove their source files and validation-only configuration edits before review, commit, push, or pull-request creation. Do not add newly generated authenticated tests such as *.auth.spec.ts unless the user explicitly requests permanent browser-test coverage or repository instructions require that exact persisted test.",
     ...(selectedEnvironment
       ? [
@@ -910,7 +981,7 @@ function launch(repository, request, runtime, targetEnvironment = "") {
       : [])
   ].join(" ");
   const prompt =
-    request || selectedEnvironment
+    request || selectedEnvironment || testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
       ? `${guidance}${request ? ` Request: ${request}` : ""}`
       : "";
   const invocation = request
@@ -950,11 +1021,25 @@ function parseRunArguments(args) {
   let repositoryArgument;
   let targetEnvironment = "";
   const request = [];
+  const testing = { reviewFile: "", instructionsFile: "", runnerId: "", files: [] };
   let afterSeparator = false;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     if (argument === "--") {
       afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && ["--review-file", "--test-instructions-file", "--test-file", "--runner"].includes(argument)) {
+      const value = args[index + 1];
+      if (!value || value.startsWith("--")) {
+        return { error: `run requires a value after ${argument}` };
+      }
+      if (argument === "--test-file") {
+        testing.files.push(value);
+      } else {
+        testing[{ "--review-file": "reviewFile", "--test-instructions-file": "instructionsFile", "--runner": "runnerId" }[argument]] = value;
+      }
+      index += 1;
       continue;
     }
     if (!afterSeparator && argument === "--environment") {
@@ -981,8 +1066,71 @@ function parseRunArguments(args) {
   return {
     repository: resolveRepository(repositoryArgument),
     request: request.join(" ").trim(),
-    targetEnvironment
+    targetEnvironment,
+    testing
   };
+}
+
+function executeTests(args) {
+  let repositoryArgument;
+  let runnerId;
+  let approved = false;
+  const files = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const value = args[index];
+    if (value === "--yes") {
+      approved = true;
+    } else if (value === "--runner" || value === "--test-file") {
+      const next = args[++index];
+      if (!next || next.startsWith("--")) {
+        throw new Error(`${value} requires a value`);
+      }
+      if (value === "--runner") {
+        runnerId = next;
+      } else {
+        files.push(next);
+      }
+    } else if (value.startsWith("-") || repositoryArgument) {
+      throw new Error(`unexpected test argument: ${value}`);
+    } else {
+      repositoryArgument = value;
+    }
+  }
+  const repository = resolveRepository(repositoryArgument);
+  const { profile, error } = loadProfile(repository);
+  if (error) {
+    throw new Error(error);
+  }
+  const input = normalizeTestingInput({ runnerId: runnerId ?? "", files: files.map((path) => ({ path })) }, repository, profile);
+  const runner = input.runners.find((candidate) => candidate.id === runnerId);
+  if (!runner) {
+    throw new Error("test requires --runner selecting a repository-configured runner");
+  }
+  const cwd = resolve(repository, runner.workingDirectory);
+  const selections = files.map((path) =>
+    `.${process.platform === "win32" ? "\\" : "/"}${relative(cwd, resolve(repository, repositoryTestFile(repository, path)))}`
+  );
+  const commandArgs = [...runner.command.args, ...selections];
+  console.log(`Testing runner: ${runner.id} (${runner.framework})`);
+  console.log(`Working directory: ${cwd}`);
+  console.log(`Command: ${redactCommandForDisplay(JSON.stringify([runner.command.executable, ...commandArgs]))}`);
+  if (!approved) {
+    console.log("No tests executed. Inspect the repository-owned command and supplied scripts, then rerun with --yes.");
+    return 0;
+  }
+  const startedAt = new Date().toISOString();
+  const result = spawnSync(runner.command.executable, commandArgs, {
+    cwd, stdio: "inherit", shell: false, timeout: 15 * 60 * 1000, windowsHide: true
+  });
+  console.log(JSON.stringify({
+    runnerId: runner.id, framework: runner.framework,
+    status: result.error?.code === "ETIMEDOUT" ? "timed-out" : result.status === 0 ? "passed" : "failed",
+    exitCode: result.status, signal: result.signal, startedAt, finishedAt: new Date().toISOString()
+  }));
+  if (result.error) {
+    console.error(`Testing runner could not complete: ${result.error.message}`);
+  }
+  return result.status ?? 1;
 }
 
 function parseValidateArguments(args) {
@@ -1004,8 +1152,20 @@ function parseDashboardArguments(args) {
   let repositoryArgument;
   let port = DEFAULT_DASHBOARD_PORT;
   let open = true;
+  let stateNamespace = "";
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    if (argument === "--state-namespace") {
+      if (!args[index + 1] || args[index + 1].startsWith("--")) {
+        return { error: "dashboard requires a value after --state-namespace" };
+      }
+      try {
+        stateNamespace = validateStateNamespace(args[++index]);
+      } catch (error) {
+        return { error: error.message };
+      }
+      continue;
+    }
     if (argument === "--no-open") {
       open = false;
       continue;
@@ -1033,7 +1193,8 @@ function parseDashboardArguments(args) {
   return {
     repository: resolveRepository(repositoryArgument),
     port,
-    open
+    open,
+    stateNamespace
   };
 }
 
@@ -1061,7 +1222,7 @@ function openBrowser(url) {
   child.unref();
 }
 
-async function dashboard(repository, port, shouldOpen, runtime) {
+async function dashboard(repository, port, shouldOpen, runtime, stateNamespace = "") {
   const readiness = inspectRepository(repository);
   if (!readiness.repositoryReady) {
     console.error(`Cannot start FixLab dashboard: ${readiness.error}`);
@@ -1070,7 +1231,8 @@ async function dashboard(repository, port, shouldOpen, runtime) {
   const dashboardServer = createDashboardServer({
     repository,
     packageRoot,
-    runtime
+    runtime,
+    stateNamespace
   });
   let address;
   try {
@@ -1083,6 +1245,9 @@ async function dashboard(repository, port, shouldOpen, runtime) {
   console.log(`FixLab dashboard: ${address.url}`);
   console.log(`Repository: ${repository}`);
   console.log(`Runtime: ${runtime}`);
+  if (stateNamespace) {
+    console.log(`Dashboard state namespace: ${stateNamespace}`);
+  }
   console.log("Press Ctrl+C to stop the local dashboard.");
   if (shouldOpen) {
     openBrowser(address.url);
@@ -1160,8 +1325,13 @@ async function main(args) {
       runArguments.repository,
       runArguments.request,
       parsed.runtime,
-      runArguments.targetEnvironment
+      runArguments.targetEnvironment,
+      runArguments.testing
     );
+  }
+
+  if (command === "test") {
+    return executeTests(rest);
   }
 
   if (command === "validate") {
@@ -1178,7 +1348,10 @@ async function main(args) {
     return launch(
       parsed.repository,
       `Validate pull request ${parsed.pullRequest} without modifying source code or the pull request.`,
-      runtimeArguments.runtime
+      runtimeArguments.runtime,
+      "",
+      {},
+      "validate-only"
     );
   }
 
@@ -1197,7 +1370,8 @@ async function main(args) {
       parsed.repository,
       parsed.port,
       parsed.open,
-      runtimeArguments.runtime
+      runtimeArguments.runtime,
+      parsed.stateNamespace
     );
   }
 

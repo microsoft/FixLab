@@ -684,7 +684,7 @@ test("run launches the Agency-resolved FixLab agent", () => {
     );
 
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /ARGS:copilot --plugin-dir .*FixLab --agent fixlab:fixlab/);
+    assert.ok(result.stdout.includes(`ARGS:copilot --plugin-dir ${fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/u, "")} --agent fixlab:fixlab`));
     assert.doesNotMatch(result.stdout, /--interactive/);
     assert.match(result.stdout, /Use development as the user-selected validation environment/);
     assert.match(result.stdout, /Do not silently fall back/);
@@ -812,7 +812,7 @@ test("run launches the FixLab plugin directly through Copilot", () => {
     );
 
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /--plugin-dir .*FixLab --agent fixlab:fixlab/);
+    assert.ok(result.stdout.includes(`--plugin-dir ${fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/u, "")} --agent fixlab:fixlab`));
     assert.match(result.stdout, /--autopilot/);
     assert.match(result.stdout, /transient validation artifacts/);
     assert.match(result.stdout, /\*\.auth\.spec\.ts/);
@@ -854,7 +854,7 @@ test("run without a request preserves interactive Agency mode", () => {
     );
 
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /--plugin-dir .*FixLab --agent fixlab:fixlab/);
+    assert.ok(result.stdout.includes(`--plugin-dir ${fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/u, "")} --agent fixlab:fixlab`));
     assert.doesNotMatch(result.stdout, /--interactive/);
     assert.match(result.stdout, /interactive input/);
   } finally {
@@ -976,5 +976,88 @@ test("run rejects an environment outside the repository profile", () => {
     assert.match(result.stderr, /non-production environment/);
   } finally {
     rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("test runner plans without execution and propagates real Node test results", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-testing-"));
+  try {
+    const profileDirectory = join(repository, ".github", "fixlab");
+    mkdirSync(profileDirectory, { recursive: true });
+    writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
+      browserAutomation: { enabled: false },
+      testing: { runners: [{
+        id: "unit", framework: "node", workingDirectory: ".",
+        command: { executable: "node", args: ["--test"] },
+        testPatterns: ["*.test.cjs"]
+      }] }
+    }));
+    writeFileSync(join(repository, "passing.test.cjs"), [
+      'const { test } = require("node:test");',
+      'test("acceptance", () => require("node:assert/strict").equal(2 + 2, 4));'
+    ].join("\n"));
+    writeFileSync(join(repository, "failing.test.cjs"), [
+      'const { test } = require("node:test");',
+      'test("regression", () => require("node:assert/strict").equal(2 + 2, 5));'
+    ].join("\n"));
+    const selected = ["test", repository, "--runner", "unit", "--test-file", "passing.test.cjs"];
+    const isolatedEnvironment = { NODE_TEST_CONTEXT: undefined };
+    const planned = run(selected, repository, isolatedEnvironment);
+    assert.equal(planned.status, 0, planned.stderr);
+    assert.match(planned.stdout, /No tests executed/);
+    assert.doesNotMatch(planned.stdout, /"status":"passed"/);
+    const passed = run([...selected, "--yes"], repository, isolatedEnvironment);
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.match(passed.stdout, /"status":"passed"/);
+    assert.doesNotMatch(passed.stdout, /regression/);
+    const failed = run(["test", repository, "--runner", "unit", "--test-file", "failing.test.cjs", "--yes"], repository, isolatedEnvironment);
+    assert.equal(failed.status, 1, `${failed.stdout}\n${failed.stderr}`);
+    assert.match(failed.stdout, /"status":"failed"/);
+    const unknown = run(["test", repository, "--runner", "missing", "--yes"], repository);
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /runnerId/);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("run passes separate stage references without embedding test inputs", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-testing-"));
+  try {
+    assert.equal(run(["init", repository], repository).status, 0);
+    writeFileSync(join(repository, "review.md"), "Review-only boundary sentinel.\n");
+    writeFileSync(join(repository, "testing.md"), "Testing-only scenario sentinel.\n");
+    writeFileSync(join(repository, "test_existing.py"), "def test_existing():\n    assert True\n");
+    const executableDirectory = join(repository, "bin");
+    mkdirSync(executableDirectory);
+    const executable = join(executableDirectory, process.platform === "win32" ? "copilot.cmd" : "copilot");
+    writeFileSync(executable, process.platform === "win32" ? "@echo off\r\nmore\r\n" : "#!/bin/sh\ncat\n");
+    if (process.platform !== "win32") {
+      chmodSync(executable, 0o755);
+    }
+    const result = run([
+      "run", repository, "--runtime", "copilot",
+      "--review-file", "review.md", "--test-instructions-file", "testing.md",
+      "--test-file", "test_existing.py", "--", "Validate the change"
+    ], repository, { PATH: `${executableDirectory}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /review-input\.txt|testing-input\.txt/);
+    assert.doesNotMatch(result.stdout, /Review-only boundary sentinel|Testing-only scenario sentinel|def test_existing/);
+    const invalid = run(["run", repository, "--test-file"], repository);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /requires a value/);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("dashboard rejects invalid or missing state namespaces before startup", () => {
+  for (const args of [
+    ["dashboard", "--state-namespace"],
+    ["dashboard", "--state-namespace", "..\\escape"]
+  ]) {
+    const result = run(args, process.cwd());
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /state.namespace/);
   }
 });
