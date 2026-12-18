@@ -35,7 +35,7 @@ import {
   configuredTestRunners,
   normalizeTestingInput
 } from "../dashboard/testing.js";
-import { resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
+import { removeArtifactDirectory, resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
 import { configuredBrowserTargets, configuredBrowserWriteScopes, updateBrowserSettings } from "../dashboard/browser-targets.js";
 import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
 
@@ -1839,6 +1839,58 @@ test("job-owned captures exclude intake and other jobs and remain viewable after
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("evidence retention failures keep jobs and queues intact during automatic and direct transitions", async () => {
+  for (const queued of [true, false]) {
+    const repository = createRepository();
+    const { runs, execute } = controlledExecutor();
+    const { dashboard, url } = await startDashboard(repository, execute);
+    const root = resolveArtifactRoot(repository);
+    try {
+      const started = await postJson(url, "/api/jobs", {
+        request: "Keep the original job until its evidence is retained", mode: "validate-only"
+      });
+      const id = started.body.job.id;
+      writeFileSync(join(root, id, "capture.png"), Buffer.from("synthetic capture"));
+      mkdirSync(join(root, "evidence"));
+      const blocked = join(root, "evidence", id);
+      writeFileSync(blocked, "A file blocks the evidence directory.");
+      if (queued) {
+        await postJson(url, "/api/jobs", { request: "Waiting job", mode: "validate-only" });
+      }
+      for (const stage of FIXLAB_STAGES) {
+        runs[0].onOutput("stdout", `FIXLAB_STAGE|${stage}|passed|completed\n`);
+      }
+      runs[0].complete({ code: 0 });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (!queued) {
+        const next = await postJson(url, "/api/jobs", { request: "Replacement job", mode: "validate-only" });
+        assert.equal(next.response.status, 500);
+      }
+      let state = await jsonRequest(url, "/api/status");
+      assert.equal(state.body.job.id, id);
+      assert.equal(state.body.job.status, "failed");
+      assert.equal(state.body.queue.length, queued ? 1 : 0);
+      assert.equal(runs.length, 1);
+      const dismissal = await postJson(url, "/api/job/dismiss", {});
+      assert.equal(dismissal.response.status, 500);
+      assert.match(dismissal.body.error, /cleanup failed/);
+      assert.equal((await jsonRequest(url, "/api/status")).body.job.id, id);
+      rmSync(blocked);
+      const ended = await postJson(url, "/api/job/stop", { jobId: id });
+      assert.equal(ended.response.status, 202);
+      state = await jsonRequest(url, "/api/status");
+      assert.equal(state.body.history.find((job) => job.id === id).status, "failed");
+      assert.equal(runs.length, queued ? 2 : 1);
+      const evidence = await jsonRequest(url, `/api/playwright/artifacts?jobId=${id}`);
+      assert.deepEqual(evidence.body.artifacts.map((item) => item.name), ["capture.png"]);
+    } finally {
+      await dashboard.close();
+      removeArtifactDirectory(root);
+      rmSync(repository, { recursive: true, force: true });
+    }
   }
 });
 

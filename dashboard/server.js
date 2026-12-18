@@ -2509,6 +2509,11 @@ export function createDashboardServer({
     archiveJob(job);
   }
 
+  function tryRetireJob(job) {
+    try { retireJob(job); return true; }
+    catch (error) { recordLifecycleFailure(job, error); return false; }
+  }
+
   function preserveJobEvidence(job) {
     const artifacts = listPlaywrightArtifacts(resolvedRepository, {
       jobId: job.id, since: job.startedAt ?? job.createdAt,
@@ -2752,7 +2757,7 @@ export function createDashboardServer({
     ) {
       return;
     }
-    if (currentJob) { retireJob(currentJob); }
+    if (currentJob && !tryRetireJob(currentJob)) { return; }
     currentJob = queuedJobs.shift();
     currentJob.status = "running";
     currentJob.startedAt ??= new Date().toISOString();
@@ -3155,6 +3160,10 @@ export function createDashboardServer({
       }
 
       const dismissedJob = currentJob;
+      if (!tryRetireJob(dismissedJob)) {
+        sendJson(response, 500, { error: dismissedJob.error });
+        return;
+      }
       pushLog(dismissedJob, {
         index: dismissedJob.nextLogIndex,
         timestamp: new Date().toISOString(),
@@ -3162,12 +3171,6 @@ export function createDashboardServer({
         message:
           "Failed job dismissed by the user; its failed outcome remains in dashboard history."
       });
-      if (dismissedJob.artifactDirectory) {
-        preserveJobEvidence(dismissedJob);
-        removeArtifactDirectory(dismissedJob.artifactDirectory);
-        artifactDirectories.delete(dismissedJob.artifactDirectory);
-      }
-      archiveJob(dismissedJob);
       currentJob = null;
       startNextJob();
       persistDashboardState();
@@ -3709,17 +3712,23 @@ export function createDashboardServer({
       });
       job.promptBytes = Buffer.byteLength(job.initialPrompt);
       job.pendingPrompt = job.initialPrompt;
-      recordJobMetric(job);
-
-      if (restartSource && currentJob === restartSource) {
-        retireJob(currentJob);
+      const retiringJob = restartSource === currentJob || !shouldQueue ? currentJob : null;
+      if (retiringJob) {
+        if (!tryRetireJob(retiringJob)) {
+          try {
+            removeArtifactDirectory(job.artifactDirectory);
+            artifactDirectories.delete(job.artifactDirectory);
+          } catch (error) { recordLifecycleFailure(retiringJob, error); }
+          sendJson(response, 500, { error: retiringJob.error });
+          return;
+        }
         currentJob = null;
       }
+      recordJobMetric(job);
       if (shouldQueue) {
         queuedJobs.push(job);
         startNextJob();
       } else {
-        if (currentJob) { retireJob(currentJob); }
         currentJob = job;
         try {
           startJob(currentJob, currentJob.pendingPrompt);
