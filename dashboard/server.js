@@ -145,15 +145,15 @@ export function validatePort(value) {
   return port;
 }
 
-export function validateLiveTestProfile(profile, repository) {
-  if (profile?.browserAutomation?.enabled === false) {
+export function validateLiveTestProfile(profile, repository, { skipLiveTest = false } = {}) {
+  if (skipLiveTest || profile?.browserAutomation?.enabled === false) {
     try {
       const idleTimeout = profile?.validation?.agentIdleTimeoutMinutes;
       if (idleTimeout !== undefined &&
           (!Number.isInteger(idleTimeout) || idleTimeout < 1 || idleTimeout > 120)) {
         throw new Error("validation.agentIdleTimeoutMinutes must be an integer from 1 to 120");
       }
-      if (configuredTestRunners(profile, repository).length === 0) {
+      if (configuredTestRunners(profile, repository).length === 0 && !skipLiveTest) {
         throw new Error("at least one testing runner is required when browser automation is disabled");
       }
       return { ok: true, detail: "repository testing runners configured; browser automation explicitly disabled" };
@@ -324,6 +324,7 @@ function publicQueue(jobs) {
     requestType: job.requestType,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -367,6 +368,7 @@ function dashboardSnapshot(job, placement = "history") {
     requestType: job.requestType,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -464,7 +466,7 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
     workItems: restored.workItems,
     screenshotPaths: [],
     cacheSummary: loadCacheSummary(restored.cacheContext, restored),
-    browserEnabled: profile.browserAutomation?.enabled !== false
+    browserEnabled: !restored.skipLiveTest && profile.browserAutomation?.enabled !== false
   };
   if (restored.testingInputsMissing && ["blocked", "held", "queued"].includes(restored.status)) {
     restored.status = "failed";
@@ -475,9 +477,13 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
       repository, jobId: randomUUID(), createDirectory: true
     });
     try {
+      const testingInput = normalizeTestingInput({}, repository, profile);
+      if (restored.skipLiveTest) {
+        testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
+      }
       restored.stageInputs = storeJobStageInputs(
         stored.directory,
-        normalizeTestingInput({}, repository, profile),
+        testingInput,
         promptOptions
       );
       restored.artifactDirectory = stored.directory;
@@ -599,7 +605,7 @@ function getPullRequestReadiness(job) {
   };
 }
 
-export function inspectRepository(repository) {
+export function inspectRepository(repository, { skipLiveTest = false } = {}) {
   const resolvedRepository = resolve(repository);
   pruneArtifactDirectories(resolvedRepository);
   if (
@@ -634,7 +640,7 @@ export function inspectRepository(repository) {
       throw new Error("profile root must be a JSON object");
     }
     const runners = configuredTestRunners(profile, resolvedRepository);
-    const liveTestProfile = validateLiveTestProfile(profile, resolvedRepository);
+    const liveTestProfile = validateLiveTestProfile(profile, resolvedRepository, { skipLiveTest });
     if (!liveTestProfile.ok) {
       return {
         repository: resolvedRepository,
@@ -739,12 +745,17 @@ export function buildJobPrompt({
       ? `- Process each selected bug as an isolated delivery unit. Keep its code changes, focused validation, browser evidence, commit, and pull-request outcome separate from every other bug.
 - After one bug's scoped fix and smallest focused regression pass, remove transient validation artifacts, self-review its diff, and create or update its authorized draft PR before running remaining independent validation. Keep that PR draft until every required gate for that bug is terminal. Never combine unrelated bug changes in one PR.`
       : `- Treat all selected bugs as one common-PR batch. Diagnose and implement every required fix, then run the smallest focused regression checks that protect the combined change.
-- After those focused checks pass, remove transient validation artifacts, self-review the combined diff, and create or update one authorized draft PR. Continue shared tests, builds, application startup, and browser scenarios while that draft is open.`;
-  const uiScenarioGuidance = runAllUiScenarios
+- After those focused checks pass, remove transient validation artifacts, self-review the combined diff, and create or update one authorized draft PR. ${browserEnabled ? "Continue shared tests, builds, application startup, and browser scenarios while that draft is open." : "Continue required local tests and builds while that draft is open; live application validation is explicitly skipped."}`;
+  const disabledBrowserGuidance = "Live application validation is explicitly skipped. Do not generate or execute live-test/browser scripts, start applications for live validation, sign in, discover live test data, or capture new live screenshots. Run focused local unit and regression checks to reproduce the issue and verify the fix, plus required type-checks/builds. Mark local-stack and live-test skipped, never passed, and report the unverified live-app risk.";
+  const uiScenarioGuidance = !browserEnabled
+    ? disabledBrowserGuidance
+    : runAllUiScenarios
     ? `- After implementation and non-browser validation are complete, run every repository-defined Playwright/UI scenario at the end, not only the focused defect journey.
 - Start the required applications once when safe, preserve each scenario result, and attach non-sensitive screenshot evidence for the complete UI run.`
     : "- Run the smallest repository-defined Playwright journey that proves the selected behavior.";
-  const environmentGuidance = targetEnvironment
+  const environmentGuidance = !browserEnabled
+    ? "- No live environment is being validated. Keep focused unit/regression checks, type-checks and builds local."
+    : targetEnvironment
     ? `- The user selected ${targetEnvironment} as the validation environment. Use exactly that repository-approved environment for profile-defined application startup and Playwright live testing.
 - Do not silently fall back to local or another environment. If ${targetEnvironment} is unavailable, unauthenticated, or cannot be used safely, block the affected stage with the exact prerequisite.
 - Focused tests, type-checks, and builds still run locally unless the repository profile explicitly defines otherwise.`
@@ -801,7 +812,7 @@ ${uiScenarioGuidance}\n${environmentGuidance}\n${applicationGuidance}\n${browser
 - Save a non-sensitive screenshot for every browser journey and preserve exact results and blockers.
 - Do not modify unrelated or stale browser journeys to make a broad suite pass.
 - Emit FIXLAB_TEST|source|mutation-mode|scenario when selected and whenever actual data behavior changes. source: ${[...testDataSources].join(", ")}; mutation-mode: ${[...mutationModes].join(", ")}.`
-      : `Browser automation is explicitly disabled. Use the selected repository testing runner and relevant testPatterns. Do not start a frontend, install Playwright, or invent browser checks. Mark local-stack and live-test skipped with the reason; record runner results in reproduce/fix as applicable. Never claim browser validation passed.`;
+      : `Browser automation is explicitly disabled. Use the selected repository testing runner and relevant testPatterns. Do not start a frontend, install Playwright, or invent browser checks. ${disabledBrowserGuidance} Record runner results in reproduce/fix as applicable.`;
   }
   if (stage === "review") {
     return "Self-review the effective diff for correctness, acceptance criteria, bounded scope and sensitive content. Preserve unrelated edits. Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation unless permanent coverage is explicitly requested. Do not add a newly generated authenticated test such as `*.auth.spec.ts` without that authorization. Do not delete supplied or existing tests.";
@@ -816,12 +827,12 @@ ${uiScenarioGuidance}\n${environmentGuidance}\n${applicationGuidance}\n${browser
 - Do not create an empty pull request or duplicate PR. External/no-change/expected/duplicate/already-fixed outcomes do not justify source edits or an empty PR. Use external with owner upstream-system when the application correctly surfaces an upstream error.
 - Preserve validation evidence, skipped gates, blockers and risks. Publication remains subject to repository approval policy.`;
   }
-  if (stageInputs) {
+  if (stageInputs || !browserEnabled) {
     return `Run a FixLab ${mode} job.
 Request type: ${requestType}
 Pull request strategy: ${pullRequestStrategy}
 Selected validation environment: ${targetEnvironment || "profile-defined"}
-Selected application target: ${browserTarget?.id ?? "local"}
+Selected application target: ${browserEnabled ? browserTarget?.id ?? "local" : "not used (live validation skipped)"}
 ${pullRequestStrategy === "per-bug" && !readOnly ? "Process each bug as an isolated delivery unit from diagnosis through fix, tests and PR; never combine unrelated changes." : ""}
 Browser automation: ${browserEnabled ? "enabled" : "disabled"}
 Test synthesis: ${testEvidence.enabled ? "enabled" : "disabled"}
@@ -835,6 +846,7 @@ ${requestGuidance}
 ${readOnly ? "Do not edit files, create commits, push branches, create pull requests, or update pull requests." : "Make the smallest complete change. Make no code change when evidence shows none is required."}
 ${playwrightOnly ? "Skip diagnosis, reproduce, fix, review and pr; perform only profile-required browser setup and testing." : "Run the smallest relevant tests, type-checks, and builds required by repository policy and affected risk."}
 ${environmentGuidance}
+${browserEnabled ? "" : disabledBrowserGuidance}
 ${branchNamingGuidance}
 ${readOnly ? "Report validation without creating or updating a pull request; mark fix and pr skipped." : "After focused regression checks and diff review, publish an authorized draft PR before remaining independent validation; consult PR-stage policy at that checkpoint, not only after every test completes."}
 ${testingStageGuidance(stageInputs)}
@@ -1605,6 +1617,7 @@ function publicJob(job) {
     requestType: job.requestType,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -1898,6 +1911,13 @@ function appendLine(job, stream, line) {
     /^FIXLAB_TEST\|([^|]+)\|([^|]+)\|(.*)$/
   );
   if (testMarker) {
+    if (job.skipLiveTest) {
+      pushLog(job, {
+        index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+        message: "Ignored browser evidence while live validation is explicitly skipped."
+      });
+      return;
+    }
     const [, source, mutationMode, scenario] = testMarker;
     if (!testDataSources.has(source) || !mutationModes.has(mutationMode)) {
       pushLog(job, {
@@ -1931,6 +1951,15 @@ function appendLine(job, stream, line) {
       timestamp: new Date().toISOString(),
       stream: "dashboard",
       message: `Ignored invalid stage marker: ${line}`
+    });
+    return;
+  }
+  if (job.skipLiveTest && ["local-stack", "live-test"].includes(stage)) {
+    pushLog(job, {
+      index: job.nextLogIndex,
+      timestamp: new Date().toISOString(),
+      stream: "dashboard",
+      message: `Retained ${stage} as skipped by the dashboard live-validation setting; ignored runtime status ${status}.`
     });
     return;
   }
@@ -2030,7 +2059,9 @@ function buildResumePrompt(job, { action, details }) {
 User action: ${action}
 User input:
 ${details}
-${job.browserTarget && job.browserTarget !== "local"
+${job.skipLiveTest
+  ? "Live validation remains explicitly skipped. Do not generate or run live-test/browser scripts, start live applications, sign in, or discover live test data. Continue focused local unit/regression checks and required type-checks/builds. Preserve local-stack and live-test as skipped with the unverified live-app risk."
+  : job.browserTarget && job.browserTarget !== "local"
   ? `Application target: ${job.browserTarget}. Use only its profile-approved deployed origin with FIXLAB_BROWSER_TARGET=${job.browserTarget} and FIXLAB_TARGET_ENVIRONMENT=${job.targetEnvironment}. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use the current profile's explicit update scope, not stale mutation guidance.`
   : "Application target: the profile-defined local frontend (FIXLAB_BROWSER_TARGET=local)."}
 ${job.stageInputsRefreshed ? `Previous stage input paths expired. Use these regenerated policy references instead:\n${testingStageGuidance(job.stageInputs)}` : ""}
@@ -2040,7 +2071,7 @@ Resume requirements:
 - Re-read repository instructions and the effective diff only when the new input changes them.
 - Continue from the blocked or failed stage, or treat this as a focused addition to the completed job.
 - Do not repeat completed investigation, dependency installation, broad tests, or builds without new risk evidence.
-${browserRecoveryGuidance}
+${job.skipLiveTest ? "" : browserRecoveryGuidance}
 - If the user selected skip, mark only the affected gate skipped, preserve the risk, and continue safe remaining work.
 - Emit one updated FIXLAB_BUG line for every expected bug before finishing. Expected IDs: ${expectedBugs || "none"}.
 - Emit terminal FIXLAB_STAGE lines for every stage before finishing.
@@ -2062,7 +2093,8 @@ ${details}`;
 function requiresFreshRetry(job, action) {
   return (
     action === "retry" &&
-    FIXLAB_STAGES.every((stage) => job.stages[stage].status === "pending") &&
+    FIXLAB_STAGES.every((stage) => job.stages[stage].status === "pending" ||
+      (job.skipLiveTest && ["local-stack", "live-test"].includes(stage) && job.stages[stage].status === "skipped")) &&
     job.usage.inputTokens === 0 &&
     job.usage.outputTokens === 0
   );
@@ -2357,6 +2389,7 @@ function resetJobForResume(job) {
 export function createDashboardServer({
   repository,
   stateNamespace = "",
+  skipLiveTest = false,
   packageRoot,
   runtime = "agency",
   publicDirectory = join(packageRoot, "dashboard", "public"),
@@ -2786,7 +2819,8 @@ export function createDashboardServer({
     if (request.method === "GET" && requestUrl.pathname === "/api/status") {
       persistDashboardState();
       sendJson(response, 200, {
-        readiness: inspectRepository(resolvedRepository),
+        readiness: inspectRepository(resolvedRepository, { skipLiveTest }),
+        skipLiveTest,
         job: publicJob(currentJob),
         queue: publicQueue(queuedJobs),
         held: heldJobs.map(publicJob),
@@ -3454,9 +3488,15 @@ export function createDashboardServer({
       let testingInput;
       try {
         testingInput = normalizeTestingInput(body.testing, resolvedRepository, repositoryProfile);
-        if (repositoryProfile.browserAutomation?.enabled === false &&
+        if ((skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) &&
             (body.mode === "playwright-only" || body.recordPlaywrightVideo || body.holdForManualLiveTest || body.runAllUiScenarios)) {
-          throw new Error("browser-only options require browser automation to be enabled");
+          throw new Error("browser-only options require browser automation to be enabled; this dashboard may skip live validation");
+        }
+        if (skipLiveTest) {
+          if (testingInput.runners.some((runner) => runner.id === testingInput.runnerId && runner.framework === "playwright")) {
+            throw new Error("A browser runner cannot be selected while live validation is skipped.");
+          }
+          testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
         }
       } catch (error) {
         sendJson(response, 400, { error: error.message });
@@ -3500,7 +3540,9 @@ export function createDashboardServer({
       }
       const manualLiveTestUrl =
         repositoryProfile.applications?.frontend?.healthUrl ?? "";
-      const testEvidence = hostedTarget
+      const testEvidence = skipLiveTest
+        ? { enabled: false, source: "profile-defined", mutationMode: "profile-defined", requireScenarioEvidence: false }
+        : hostedTarget
         ? targetTestEvidence(repositoryProfile, hostedTarget)
         : configuredTestSynthesis(repositoryProfile);
       const configuredBranchNaming =
@@ -3578,7 +3620,7 @@ export function createDashboardServer({
         return;
       }
 
-      const readiness = inspectRepository(resolvedRepository);
+      const readiness = inspectRepository(resolvedRepository, { skipLiveTest });
       if (!readiness.repositoryReady || !readiness.profileReady) {
         sendJson(response, 400, { error: readiness.error, readiness });
         return;
@@ -3619,6 +3661,7 @@ export function createDashboardServer({
         requestType,
         pullRequestStrategy,
         runAllUiScenarios,
+        skipLiveTest,
         targetEnvironment,
         browserTarget: hostedTarget?.id ?? "local",
         recordPlaywrightVideo,
@@ -3650,7 +3693,9 @@ export function createDashboardServer({
         stages: Object.fromEntries(
           FIXLAB_STAGES.map((stage) => [
             stage,
-            { status: "pending", message: "" }
+            skipLiveTest && ["local-stack", "live-test"].includes(stage)
+              ? { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." }
+              : { status: "pending", message: "" }
           ])
         ),
         bugs: extractBugResults(requestText, workItems),
@@ -3679,7 +3724,7 @@ export function createDashboardServer({
         workItems,
         screenshotPaths: storedScreenshots.files.map((file) => file.path),
         cacheSummary: loadCacheSummary(job.cacheContext, job),
-        browserEnabled: repositoryProfile.browserAutomation?.enabled !== false
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false
       };
       let stageInputs;
       try {
@@ -3708,7 +3753,7 @@ export function createDashboardServer({
       };
       job.initialPrompt = buildJobPrompt({
         ...promptOptions, stageInputs,
-        browserEnabled: repositoryProfile.browserAutomation?.enabled !== false
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false
       });
       job.promptBytes = Buffer.byteLength(job.initialPrompt);
       job.pendingPrompt = job.initialPrompt;

@@ -1606,8 +1606,9 @@ async function refresh() {
       selectedJobId = activeJob?.id ?? null;
     }
     renderReadiness(body.readiness);
+    document.querySelector("#live-validation-policy").hidden = !body.skipLiveTest;
     const runnerValue = testingRunnerSelect.value;
-    const runnerOptions = body.readiness.testRunners ?? [];
+    const runnerOptions = (body.readiness.testRunners ?? []).filter((runner) => !body.skipLiveTest || runner.framework !== "playwright");
     if (JSON.stringify(runnerOptions) !== testingRunnerSelect.dataset.runners) {
       testingRunnerSelect.replaceChildren(new Option("Select from relevant repository tests", ""));
       for (const runner of runnerOptions) {

@@ -82,7 +82,7 @@ Usage:
   fixlab run [repository] [--runtime <agency|copilot>] [--environment <name>] [--] [request...]
   fixlab test [repository] --runner <id> [--test-file <relative-path>] [--yes]
   fixlab validate [repository] --pr <number> [--runtime <agency|copilot>]
-  fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>] [--state-namespace <id>]
+  fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>] [--state-namespace <id>] [--skip-live-test]
   fixlab --help
 
 Commands:
@@ -1153,8 +1153,13 @@ function parseDashboardArguments(args) {
   let port = DEFAULT_DASHBOARD_PORT;
   let open = true;
   let stateNamespace = "";
+  let skipLiveTest = false;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    if (argument === "--skip-live-test") {
+      skipLiveTest = true;
+      continue;
+    }
     if (argument === "--state-namespace") {
       if (!args[index + 1] || args[index + 1].startsWith("--")) {
         return { error: "dashboard requires a value after --state-namespace" };
@@ -1194,7 +1199,8 @@ function parseDashboardArguments(args) {
     repository: resolveRepository(repositoryArgument),
     port,
     open,
-    stateNamespace
+    stateNamespace,
+    skipLiveTest
   };
 }
 
@@ -1222,8 +1228,8 @@ function openBrowser(url) {
   child.unref();
 }
 
-async function dashboard(repository, port, shouldOpen, runtime, stateNamespace = "") {
-  const readiness = inspectRepository(repository);
+async function dashboard(repository, port, shouldOpen, runtime, stateNamespace = "", skipLiveTest = false) {
+  const readiness = inspectRepository(repository, { skipLiveTest });
   if (!readiness.repositoryReady) {
     console.error(`Cannot start FixLab dashboard: ${readiness.error}`);
     return 1;
@@ -1232,7 +1238,8 @@ async function dashboard(repository, port, shouldOpen, runtime, stateNamespace =
     repository,
     packageRoot,
     runtime,
-    stateNamespace
+    stateNamespace,
+    skipLiveTest
   });
   let address;
   try {
@@ -1247,6 +1254,9 @@ async function dashboard(repository, port, shouldOpen, runtime, stateNamespace =
   console.log(`Runtime: ${runtime}`);
   if (stateNamespace) {
     console.log(`Dashboard state namespace: ${stateNamespace}`);
+  }
+  if (skipLiveTest) {
+    console.log("Live validation skipped for new jobs; focused unit/regression checks remain required.");
   }
   console.log("Press Ctrl+C to stop the local dashboard.");
   if (shouldOpen) {
@@ -1371,7 +1381,8 @@ async function main(args) {
       parsed.port,
       parsed.open,
       runtimeArguments.runtime,
-      parsed.stateNamespace
+      parsed.stateNamespace,
+      parsed.skipLiveTest
     );
   }
 

@@ -160,6 +160,22 @@ function summaryJob(id, request) {
   };
 }
 
+test("live-validation opt-out is visible and excludes browser runner choices", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  await page.route("**/api/status", (route) => route.fulfill({ json: {
+    ...baseline, skipLiveTest: true, job: null, queue: [], held: [], history: [],
+    readiness: { ...baseline.readiness, testRunners: [
+      { id: "unit", framework: "node" }, { id: "browser", framework: "playwright" }
+    ] }
+  } }));
+  await page.goto(baseUrl);
+  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await expect(page.locator("#live-validation-policy")).toBeVisible();
+  await expect(page.locator("#live-validation-policy")).toContainText("unit/regression checks still run");
+  await expect(page.locator('#testing-runner option[value="unit"]')).toHaveCount(1);
+  await expect(page.locator('#testing-runner option[value="browser"]')).toHaveCount(0);
+});
+
 test("job summary refreshes pinned evidence without job actions and masks sensitive log text", async ({ page, request }) => {
   const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
   const state = { ...baseline, job: null, queue: [], history: [] };

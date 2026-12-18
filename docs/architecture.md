@@ -138,6 +138,17 @@ the profile or user-visible/risk evidence requires them. Unlike a general
 coding agent, FixLab retains explicit review, live-test, pull-request, and
 skipped-stage evidence while prohibiting unrelated changes.
 
+`fixlab dashboard --skip-live-test` opts new jobs in that dashboard process out
+of live application validation without changing the repository profile or other
+dashboards. Diagnosis, focused unit/regression checks, required type-checks and
+builds, review and authorized PR work remain enabled. Browser script generation,
+live-data discovery, sign-in, application startup and browser execution are
+excluded. Browser-only options and Playwright runner selections are rejected.
+The composer displays the policy; local-stack/live-test remain explicitly
+skipped with an unverified-live-app risk even if runtime output claims a pass.
+Jobs retain this policy across holds and recovery. Remove the startup option
+to enable live validation for new jobs; existing results are not rewritten.
+
 Playwright-validation-only mode provides a narrower read-only path for fixes
 that are already implemented. It skips source diagnosis, separate
 reproduction, implementation, effective-diff review, non-browser validation,

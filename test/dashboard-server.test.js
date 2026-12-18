@@ -3143,6 +3143,83 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
   }
 });
 
+test("dashboard live-test opt-out keeps local checks and persists explicit skipped gates", async () => {
+  const repository = createGitRepository();
+  const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+  const profile = validProfile({
+    testing: { runners: [
+      { id: "unit", framework: "node", workingDirectory: ".", command: { executable: "node", args: ["--test"] }, testPatterns: ["*.test.cjs"] },
+      { id: "browser", framework: "playwright", workingDirectory: ".", command: { executable: "node", args: ["browser.mjs"] }, testPatterns: ["browser.mjs"] }
+    ] }
+  });
+  delete profile.browserAutomation.testCommand;
+  writeFileSync(profilePath, JSON.stringify(profile));
+  let prompt;
+  let launches = 0;
+  const first = await startDashboard(repository, (input) => {
+    launches += 1;
+    prompt = stagePrompt(input.prompt);
+    for (const stage of FIXLAB_STAGES) {
+      input.onOutput("stdout", `FIXLAB_STAGE|${stage}|passed|Focused unit/regression checks passed.\n`);
+    }
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  }, null, { skipLiveTest: true });
+  try {
+    assert.equal(inspectRepository(repository).profileReady, false);
+    const status = await jsonRequest(first.url, "/api/status");
+    assert.equal(status.body.skipLiveTest, true);
+    assert.equal(status.body.readiness.profileReady, true);
+    for (const options of [
+      { mode: "playwright-only" }, { recordPlaywrightVideo: true },
+      { holdForManualLiveTest: true }, { runAllUiScenarios: true },
+      { testing: { runnerId: "browser" } }
+    ]) {
+      const rejected = await postJson(first.url, "/api/jobs", {
+        request: "Fix the calculation.", mode: "fix-and-validate", ...options
+      });
+      assert.equal(rejected.response.status, 400);
+    }
+    assert.equal(launches, 0);
+    const accepted = await postJson(first.url, "/api/jobs", {
+      request: "Fix the calculation.", mode: "fix-and-validate", testing: { runnerId: "unit" }
+    });
+    assert.equal(accepted.response.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const { body } = await jsonRequest(first.url, "/api/job");
+    assert.equal(launches, 1);
+    assert.equal(body.job.status, "passed");
+    assert.equal(body.job.skipLiveTest, true);
+    assert.equal(body.job.testEvidence.enabled, false);
+    assert.notEqual(body.job.testEvidence.reported, true);
+    assert.equal(body.job.stages.reproduce.status, "passed");
+    assert.equal(body.job.stages.fix.status, "passed");
+    for (const stage of ["local-stack", "live-test"]) {
+      assert.equal(body.job.stages[stage].status, "skipped");
+      assert.match(body.job.stages[stage].message, /unverified/);
+    }
+    assert.match(prompt, /Do not generate or execute live-test\/browser scripts/);
+    assert.match(prompt, /focused local unit and regression checks/);
+    assert.doesNotMatch(prompt, /run the repository-defined live test|Use exactly that repository-approved environment|"id":"browser"/);
+  } finally {
+    await first.dashboard.close();
+  }
+  const second = await startDashboard(repository, () => {
+    throw new Error("Restoring a completed job must not run it.");
+  });
+  try {
+    const { body } = await jsonRequest(second.url, "/api/status");
+    assert.equal(body.skipLiveTest, false);
+    assert.equal(body.job.skipLiveTest, true);
+    assert.equal(body.job.stages["live-test"].status, "skipped");
+    assert.match(stagePrompt(buildJobPrompt({
+      request: "Fix the calculation.", mode: "fix-and-validate", browserEnabled: false
+    })), /focused local unit and regression checks/);
+  } finally {
+    await second.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
 test("pytest profiles allow non-browser jobs and reject incompatible browser options", async () => {
   const repository = createRepository();
   const profile = JSON.parse(readFileSync(new URL("../examples/python-repository-profile.json", import.meta.url), "utf8"));
