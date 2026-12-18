@@ -34,6 +34,18 @@ let composingNewConversation = false;
 let conversationSignature = "";
 let sidebarSignature = "";
 const summaryButton = document.querySelector("#job-summary-open");
+const screenshotsButton = document.querySelector("#job-screenshots-open");
+const lifecyclePanel = document.querySelector("#job-lifecycle");
+const lifecycleMessage = document.querySelector("#lifecycle-message");
+const holdJobButton = document.querySelector("#hold-job");
+const resumeHeldJobButton = document.querySelector("#resume-held-job");
+const stopJobButton = document.querySelector("#stop-job");
+const restartJobButton = document.querySelector("#restart-job");
+let heldJobs = [];
+let queuedJobIds = new Set();
+let lifecycleBusy = false;
+let lifecycleMessageJobId = null;
+let pendingLifecycleJobId = null;
 const summaryDialog = document.querySelector("#job-summary-dialog");
 const summaryContent = document.querySelector("#job-summary-content");
 let dashboardRepository = null;
@@ -136,6 +148,8 @@ document.querySelector("#new-conversation").addEventListener("click", () => {
 
 function renderConversation(job) {
   summaryButton.disabled = !job?.id || !observedJobs.has(job.id);
+  screenshotsButton.disabled = summaryButton.disabled;
+  renderLifecycle(job);
   const entries = [];
   if (job) {
     entries.push({ role: "You", message: job.request });
@@ -189,6 +203,81 @@ function renderConversation(job) {
     chatThread.append(article);
   }
 }
+
+function renderLifecycle(job) {
+  if (lifecycleMessageJobId !== job?.id) {
+    lifecycleMessage.textContent = "";
+    lifecycleMessageJobId = job?.id;
+    pendingLifecycleJobId = null;
+  }
+  if (!lifecycleBusy && pendingLifecycleJobId === job?.id &&
+      !["holding", "stopping"].includes(job?.status)) {
+    lifecycleMessage.textContent = "Job action completed. Recorded findings remain available.";
+    pendingLifecycleJobId = null;
+  }
+  const active = Boolean(job && job.id === activeJob?.id);
+  const held = heldJobs.some((item) => item.id === job?.id);
+  const waiting = queuedJobIds.has(job?.id);
+  const actionable = active && ["running", "blocked", "failed"].includes(job?.status);
+  lifecyclePanel.hidden = !job || composingNewConversation;
+  document.querySelector("#lifecycle-selection").textContent = job ? `Selected job: ${job.request.slice(0, 160)}` : "";
+  holdJobButton.disabled = lifecycleBusy || !(actionable || waiting);
+  resumeHeldJobButton.disabled = lifecycleBusy || !held || job?.status !== "held";
+  stopJobButton.disabled = lifecycleBusy || !(actionable || waiting || held);
+  restartJobButton.disabled = lifecycleBusy || !["passed", "failed", "blocked", "cancelled"].includes(job?.status) || held || waiting;
+}
+
+for (const [button, endpoint, confirmation] of [
+  [holdJobButton, "/api/jobs/hold", "Hold this job? Its owned executor will stop before another job starts. Its session and available inputs will be kept for resuming."],
+  [resumeHeldJobButton, "/api/jobs/resume", "Resume this held job in the same session, or add it to the waiting queue? Any uncertain requests must be reconciled before retrying."],
+  [stopJobButton, "/api/job/stop", "End this job? Stop only its owned executor and keep the recorded outcome in history. This does not roll back requests already completed. Private inputs may need to be attached again for a new job."],
+  [restartJobButton, "/api/jobs/restart", "Start a new job and session from this job's retained intake? The original outcome stays in history. Do not replay uncertain business updates without checking their result."]
+]) {
+  button.addEventListener("click", async () => {
+    if (button.disabled || lifecycleBusy || composingNewConversation) { return; }
+    const jobId = selectedJobId;
+    const repository = dashboardRepository;
+    if (!jobId || !window.confirm(confirmation)) { return; }
+    lifecycleBusy = true;
+    lifecycleMessage.textContent = "Applying the selected job action...";
+    renderLifecycle(observedJobs.get(selectedJobId));
+    try {
+      const body = await fetchJson(endpoint, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jobId })
+      });
+      if (repository !== dashboardRepository) { return; }
+      activeJob = body.job;
+      renderQueue(activeJob, body.queue, body.history, body.held);
+      if (body.restartedJobId && selectedJobId === jobId && !composingNewConversation) {
+        selectedJobId = body.restartedJobId;
+      }
+      renderJob(observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+      if (selectedJobId === jobId || selectedJobId === body.restartedJobId) {
+        pendingLifecycleJobId = ["holding", "stopping"].includes(body.job?.status) ? jobId : null;
+        lifecycleMessage.textContent = pendingLifecycleJobId
+          ? "Stop requested. Waiting for the owned executor to exit before releasing the job."
+          : "Job action applied. Recorded findings remain available.";
+      }
+    } catch (error) {
+      if (repository === dashboardRepository && selectedJobId === jobId && !composingNewConversation) {
+        lifecycleMessage.textContent = error.message;
+      }
+    } finally {
+      lifecycleBusy = false;
+      renderLifecycle(composingNewConversation ? null : observedJobs.get(selectedJobId));
+    }
+  });
+}
+
+screenshotsButton.addEventListener("click", () => {
+  if (screenshotsButton.disabled || composingNewConversation) { return; }
+  openWorkspaceView("details-view");
+  playwrightEvidence.tabIndex = -1;
+  playwrightEvidence.scrollIntoView({ block: "start" });
+  playwrightEvidence.focus({ preventScroll: true });
+  void refreshPlaywrightEvidence();
+});
 
 const form = document.querySelector("#job-form");
 const startButton = document.querySelector("#start-button");
@@ -841,10 +930,15 @@ async function refreshPlaywrightStatus() {
   }
 }
 
+let evidenceRequest = 0;
 async function refreshPlaywrightEvidence() {
+  const sequence = ++evidenceRequest;
+  const jobId = composingNewConversation ? null : selectedJobId;
+  const repository = dashboardRepository;
+  const current = () => sequence === evidenceRequest && repository === dashboardRepository &&
+    jobId === (composingNewConversation ? null : selectedJobId);
   playwrightEvidenceRefresh.disabled = true;
   try {
-    const jobId = selectedJobId ?? activeJob?.id;
     if (!jobId) {
       playwrightEvidenceGuidance.textContent =
         "Select a job to view its browser evidence.";
@@ -854,6 +948,7 @@ async function refreshPlaywrightEvidence() {
     const body = await fetchJson(
       `/api/playwright/artifacts?jobId=${encodeURIComponent(jobId)}`
     );
+    if (!current()) { return; }
     playwrightEvidenceList.replaceChildren();
     playwrightEvidenceGuidance.textContent =
       body.artifacts.length > 0
@@ -889,9 +984,12 @@ async function refreshPlaywrightEvidence() {
       playwrightEvidenceList.append(item);
     }
   } catch (error) {
-    playwrightEvidenceGuidance.textContent = error.message;
+    if (current()) {
+      playwrightEvidenceList.replaceChildren();
+      playwrightEvidenceGuidance.textContent = error.message;
+    }
   } finally {
-    playwrightEvidenceRefresh.disabled = false;
+    if (sequence === evidenceRequest) { playwrightEvidenceRefresh.disabled = false; }
   }
 }
 
@@ -938,10 +1036,13 @@ function selectJob(jobId) {
   }
 }
 
-function renderQueue(currentJob, queue = [], history = []) {
+function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
+  heldJobs = held;
+  queuedJobIds = new Set(queue.map((job) => job.id));
   const visibleIds = new Set([
     currentJob?.id,
     ...queue.map((job) => job.id),
+    ...heldJobs.map((job) => job.id),
     ...history.map((job) => job.id)
   ]);
   for (const jobId of observedJobs.keys()) {
@@ -957,16 +1058,16 @@ function renderQueue(currentJob, queue = [], history = []) {
   for (const job of history) {
     rememberJob(job);
   }
+  for (const job of heldJobs) { rememberJob(job); }
   for (const job of queue) {
-    if (!observedJobs.has(job.id)) {
-      observedJobs.set(job.id, queuedJobView(job));
-    }
+    observedJobs.set(job.id, queuedJobView({ ...observedJobs.get(job.id), ...job }));
   }
   const queuedIds = new Set(queue.map((job) => job.id));
   const recentJobs = [...observedJobs.values()]
     .filter(
       (job) =>
         job.id !== currentJob?.id &&
+        !heldJobs.some((heldJob) => heldJob.id === job.id) &&
         !queuedIds.has(job.id)
     )
     .reverse();
@@ -976,6 +1077,7 @@ function renderQueue(currentJob, queue = [], history = []) {
       job: observedJobs.get(job.id),
       label: `Waiting #${job.position}`
     })),
+    ...heldJobs.map((job) => ({ job, label: "Held" })),
     ...recentJobs.map((job) => ({ job, label: "Recent" }))
   ];
 
@@ -1000,14 +1102,14 @@ function renderQueue(currentJob, queue = [], history = []) {
       button.addEventListener("click", () => {
         selectJob(job.id);
         openWorkspaceView("chat-view");
-        renderQueue(currentJob, queue, history);
+        renderQueue(currentJob, queue, history, heldJobs);
       });
       sidebarConversations.append(button);
     }
   }
   queuePanel.querySelector("h3").textContent = "Jobs";
   queueCount.textContent =
-    `${queue.length} waiting · ${recentJobs.length} recent`;
+    `${queue.length} waiting · ${heldJobs.length} held · ${recentJobs.length} recent`;
   queueList.replaceChildren();
   for (const { job, label } of entries) {
     const item = document.createElement("li");
@@ -1030,7 +1132,7 @@ function renderQueue(currentJob, queue = [], history = []) {
     button.append(summary, details);
     button.addEventListener("click", () => {
       selectJob(job.id);
-      renderQueue(currentJob, queue, history);
+      renderQueue(currentJob, queue, history, heldJobs);
     });
     item.append(button);
     if (job.request.length > 160) {
@@ -1477,6 +1579,11 @@ document.addEventListener("paste", async (event) => {
 async function refresh() {
   try {
     const body = await fetchJson("/api/status");
+    if (dashboardRepository && dashboardRepository !== body.readiness.repository) {
+      observedJobs.clear();
+      heldJobs = [];
+      selectedJobId = null;
+    }
     dashboardRepository = body.readiness.repository;
     activeJob = body.job;
     rememberJob(activeJob);
@@ -1504,8 +1611,8 @@ async function refresh() {
       testingRunnerSelect.value = runnerValue;
       testingRunnerSelect.dataset.runners = JSON.stringify(runnerOptions);
     }
+    renderQueue(activeJob, body.queue, body.history, body.held);
     renderJob(observedJobs.get(selectedJobId) ?? activeJob, activeJob);
-    renderQueue(activeJob, body.queue, body.history);
   } catch (error) {
     formError.textContent = error.message;
   }

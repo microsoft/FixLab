@@ -55,6 +55,32 @@ historical evidence as unavailable. Summary text omits sensitive details and
 URLs; raw retained logs remain under **Run details**. It does not reconstruct
 missing findings or claim agent-reported messages are independent runner proof.
 
+Selected-job controls provide **Hold**, **Resume held job**, **Stop / End**, and
+**Restart**. Holding a running job requests termination of only its owned
+executor and waits for exit before releasing the queue. A held job retains its
+session and available private inputs; resuming joins the waiting queue when
+another job is active. Stop/End preserves failed outcomes or records unfinished
+work as cancelled, never passed, and does not roll back completed business
+requests. Restart creates a new job/session through the normal intake
+validation path and retains the original outcome. Expired private inputs or
+incomplete retained intake require a fresh submission, not a partial replay.
+Every action names the selected job; stale selections and failed termination
+are rejected explicitly.
+
+The bounded state store distinguishes active, queued, held, and historical jobs
+so ended jobs do not return as active after reopening the dashboard. Up to 20
+held jobs and 20 waiting jobs are retained alongside the latest 20 historical
+summaries. Recovered queued work cannot execute with missing private inputs or
+incomplete original intake. Raw private inputs, including unsent queued
+comments, are not added to durable state; missing comments require resubmission.
+
+**View screenshots** opens the selected job's existing evidence gallery without
+starting tests or making an AI call. Images open at their original dimensions;
+missing evidence is explicit. Capture windows exclude other jobs' screenshots
+while a job is held. Late responses from a previously selected job or repository
+cannot replace the current gallery. Evidence still comes only from the existing
+repository-owned, allowlisted artifact roots.
+
 Optional ADO testing imports extend the same loader and Azure CLI token path
 as work-item intake, using the Test Plans 7.1 suite API and work-item fields.
 They normalize legacy organization hosts, follow bounded suite pagination,
@@ -94,7 +120,7 @@ guessing from arbitrary test data. Ambiguous or unconfigured targets block.
 The packaged dashboard is a dependency-free, single-user local implementation.
 It binds to `127.0.0.1`, reads the selected repository profile, invokes the
 packaged Agency plugin, and retains one active job plus a bounded 20-job
-pending queue. It also writes the latest 20 private job summaries to the shared
+pending queue plus held jobs. It also writes the latest 20 private historical job summaries to the shared
 Git directory so bug outcomes and pull-request readiness remain visible after
 a dashboard update or restart. It is not the durable, authenticated team broker
 described below.

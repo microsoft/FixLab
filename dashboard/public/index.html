@@ -36,8 +36,22 @@
           <p id="workspace-repository" class="summary">Connecting to your local repository</p>
         </div>
         <div id="readiness" class="readiness">Checking repository…</div>
-        <button id="job-summary-open" type="button" disabled>View summary</button>
+        <div class="button-row">
+          <button id="job-summary-open" type="button" disabled>View summary</button>
+          <button id="job-screenshots-open" type="button" disabled>View screenshots</button>
+        </div>
       </header>
+
+      <section id="job-lifecycle" class="panel lifecycle-panel" aria-label="Selected job controls" hidden>
+        <p id="lifecycle-selection"></p>
+        <div class="button-row">
+          <button id="hold-job" type="button">Hold job</button>
+          <button id="resume-held-job" type="button">Resume held job</button>
+          <button id="stop-job" type="button">Stop / End job</button>
+          <button id="restart-job" type="button">Restart job</button>
+        </div>
+        <p id="lifecycle-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
 
       <div class="conversation-column" id="chat-view" tabindex="-1">
         <section class="chat-welcome" id="chat-welcome">

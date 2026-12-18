@@ -49,6 +49,12 @@ and live-test gates explicitly rather than installing Playwright.
 Reuse unchanged evidence and keep tool results bounded to relevant source ranges
 and failure excerpts. Do not claim token savings from shorter visible messages.
 
+For browser validation, retain a non-sensitive full-page screenshot using
+`page.screenshot({ path, fullPage: true })` under the profile-owned test-results
+directory. Capture only the tested application, never sign-in screens or
+credentials. Report missing capture honestly; viewing screenshots must not
+rerun the test or create replacement evidence.
+
 1. Read repository instructions and inspect the effective source state.
 2. Identify the smallest affected component and relevant existing tests.
 3. For code changes, use an isolated worktree when the current workspace is not

@@ -13,7 +13,7 @@ export function jobSummarySections(job, stageNames) {
   };
   const evidence = job.testEvidence;
   return [
-    { heading: ["running", "queued"].includes(job.status) ? "Interim outcome" : "Recorded outcome", lines: [
+    { heading: ["running", "queued", "holding", "held", "stopping"].includes(job.status) ? "Interim outcome" : "Recorded outcome", lines: [
       `Job: ${summaryText(job.id)} | Status: ${summaryText(job.status)}`,
       `Request: ${summaryText(job.request)}`,
       `Environment: ${summaryText(job.targetEnvironment)} | Application: ${summaryText(job.browserTarget)} | Mode: ${summaryText(job.mode)}`

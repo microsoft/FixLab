@@ -879,11 +879,16 @@ pre {
 }
 
 .workspace > header,
+.lifecycle-panel,
 .conversation-column,
 .inspector {
   width: min(100%, 960px);
   min-width: 0;
   justify-self: center;
+}
+
+#lifecycle-selection {
+  overflow-wrap: anywhere;
 }
 
 .workspace h1 {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { spawnSync } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -21,6 +21,8 @@ import {
   createCacheContext,
   createDashboardServer,
   createProcessCompletion,
+  terminateOwnedExecutor,
+  recoverInterruptedDashboardJob,
   FIXLAB_STAGES,
   inspectRepository,
   MAX_JOB_ACTIVITY_ENTRIES,
@@ -155,6 +157,36 @@ test("direct Copilot executor preserves stdin sessions and resume", () => {
     resumed.args.at(-1),
     "--resume=22222222-2222-4222-8222-222222222222"
   );
+});
+
+test("owned executor termination stops its real child process tree", async () => {
+  const child = spawn(process.execPath, ["-e", `
+    const { spawn } = require("node:child_process");
+    const descendant = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    process.on("SIGTERM", () => {});
+    descendant.once("exit", () => process.exit(0));
+    process.send({ descendant: descendant.pid });
+    setInterval(() => {}, 1000);
+  `], {
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "ignore", "ignore", "ipc"]
+  });
+  let descendantPid;
+  const completion = createProcessCompletion(child, () => {});
+  try {
+    const [ready] = await once(child, "message", { signal: AbortSignal.timeout(5000) });
+    descendantPid = ready.descendant;
+    terminateOwnedExecutor(child);
+    await completion;
+    assert.throws(() => process.kill(descendantPid, 0), { code: "ESRCH" });
+    assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); }
+    if (descendantPid) {
+      try { process.kill(descendantPid, "SIGKILL"); }
+      catch (error) { if (error.code !== "ESRCH") { throw error; } }
+    }
+  }
 });
 
 async function availablePort() {
@@ -395,6 +427,416 @@ async function jsonRequest(url, path, options) {
   const response = await fetch(`${url}${path}`, options);
   return { response, body: await response.json() };
 }
+
+function postJson(url, path, body) {
+  return jsonRequest(url, path, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+}
+
+function controlledExecutor() {
+  const runs = [];
+  return {
+    runs,
+    execute(input) {
+      const run = { ...input, terminated: 0 };
+      runs.push(run);
+      return {
+        completion: new Promise((resolve) => { run.complete = resolve; }),
+        terminate() {
+          run.terminated += 1;
+          if (run.stopError) { throw new Error(run.stopError); }
+        }
+      };
+    }
+  };
+}
+
+test("job controls hold active and queued jobs, resume their session, end safely, and restart independently", async () => {
+  const repository = createRepository();
+  const { runs, execute } = controlledExecutor();
+  const { dashboard, url } = await startDashboard(repository, execute);
+  try {
+    const first = await postJson(url, "/api/jobs", { request: "First lifecycle job", mode: "validate-only" });
+    const firstId = first.body.job.id;
+    const evidenceDirectory = join(repository, "test-results");
+    mkdirSync(evidenceDirectory);
+    writeFileSync(join(evidenceDirectory, "first.png"), Buffer.from("synthetic image"));
+    runs[0].onOutput("stdout", "FIXLAB_STAGE|intake|passed|Recorded intake.\nFIXLAB_STAGE|diagnosis|running|Inspecting.\n");
+    const second = await postJson(url, "/api/jobs", { request: "Second lifecycle job", mode: "validate-only" });
+    const secondId = second.body.queuedJob.id;
+    const heldQueued = await postJson(url, "/api/jobs/hold", { jobId: secondId });
+    assert.equal(heldQueued.response.status, 202);
+    assert.equal(heldQueued.body.held[0].id, secondId);
+    assert.equal(heldQueued.body.queue.length, 0);
+    assert.equal(runs.length, 1);
+    const resumeQueued = await postJson(url, "/api/jobs/resume", { jobId: secondId });
+    assert.equal(resumeQueued.body.queue[0].id, secondId);
+    const holding = await postJson(url, "/api/jobs/hold", { jobId: firstId });
+    assert.equal(holding.body.job.status, "holding");
+    assert.equal(runs[0].terminated, 1);
+    assert.equal(runs.length, 1);
+    assert.equal((await jsonRequest(url, "/api/status")).body.job.status, "holding");
+    runs[0].complete({ code: null, signal: "SIGTERM" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const held = await jsonRequest(url, "/api/status");
+    assert.equal(held.body.job.id, secondId);
+    assert.equal(held.body.held[0].id, firstId);
+    assert.equal(held.body.held[0].stages.intake.status, "passed");
+    assert.equal(held.body.held[0].stages.diagnosis.status, "blocked");
+    assert.equal(runs[1].resume, false);
+    writeFileSync(join(evidenceDirectory, "second.png"), Buffer.from("synthetic image"));
+    for (let index = 0; index < 21; index += 1) {
+      writeFileSync(join(evidenceDirectory, `second-${index}.png`), Buffer.from("synthetic image"));
+    }
+    const heldArtifacts = await jsonRequest(url, `/api/playwright/artifacts?jobId=${firstId}`);
+    assert.deepEqual(heldArtifacts.body.artifacts.map((artifact) => artifact.name), ["first.png"]);
+    const resumed = await postJson(url, "/api/jobs/resume", { jobId: firstId });
+    assert.equal(resumed.body.queue[0].id, firstId);
+    await postJson(url, "/api/job/input", { action: "comment", details: "Keep this pending comment from restarting an ended job." });
+    const stopped = await postJson(url, "/api/job/stop", { jobId: secondId });
+    assert.equal(stopped.body.job.status, "stopping");
+    assert.equal(runs.length, 2);
+    runs[1].complete({ code: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    runs[0].onOutput("stdout", "FIXLAB_STAGE|intake|failed|Late stale executor marker.\n");
+    const afterStop = await jsonRequest(url, "/api/status");
+    assert.equal(afterStop.body.job.id, firstId);
+    assert.equal(afterStop.body.history.find((job) => job.id === secondId).status, "cancelled");
+    assert.equal(runs.length, 3);
+    assert.equal(runs[2].sessionId, firstId);
+    assert.equal(runs[2].resume, true);
+    assert.match(runs[2].prompt, /do not replay completed updates/i);
+    assert.equal(afterStop.body.job.stages.intake.status, "passed");
+    const resumedArtifacts = await jsonRequest(url, `/api/playwright/artifacts?jobId=${firstId}`);
+    assert.deepEqual(resumedArtifacts.body.artifacts.map((artifact) => artifact.name), ["first.png"]);
+    await postJson(url, "/api/job/stop", { jobId: firstId });
+    runs[2].complete({ code: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const restarted = await postJson(url, "/api/jobs/restart", { jobId: secondId });
+    assert.equal(restarted.response.status, 202, JSON.stringify(restarted.body));
+    assert.notEqual(restarted.body.restartedJobId, secondId);
+    assert.equal(runs[3].sessionId, restarted.body.restartedJobId);
+    assert.equal(runs[3].resume, false);
+    assert.match(runs[3].prompt, /Second lifecycle job/);
+    assert.equal(restarted.body.history.find((job) => job.id === secondId).status, "cancelled");
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("lifecycle actions reject stale selections and retain ownership when termination fails", async () => {
+  const repository = createRepository();
+  const { runs, execute } = controlledExecutor();
+  const { dashboard, url } = await startDashboard(repository, execute);
+  try {
+    const started = await postJson(url, "/api/jobs", { request: "Owned executor test", mode: "validate-only" });
+    const jobId = started.body.job.id;
+    await postJson(url, "/api/jobs", { request: "Waiting executor test", mode: "validate-only" });
+    assert.equal((await postJson(url, "/api/job/stop", { jobId: "stale-selection" })).response.status, 409);
+    assert.equal((await postJson(url, "/api/job/stop", {})).response.status, 400);
+    assert.equal(runs[0].terminated, 0);
+    runs[0].stopError = "Synthetic termination failure";
+    const failed = await postJson(url, "/api/jobs/hold", { jobId });
+    assert.equal(failed.response.status, 500);
+    assert.match(failed.body.error, /Synthetic termination failure/);
+    const status = await jsonRequest(url, "/api/status");
+    assert.equal(status.body.job.status, "running");
+    assert.equal(status.body.held.length, 0);
+    assert.equal(status.body.queue.length, 1);
+    assert.equal(runs.length, 1);
+    delete runs[0].stopError;
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("End retains a failed job and its queue when Windows locks private inputs", { skip: process.platform !== "win32" }, async () => {
+  const repository = createRepository();
+  const { runs, execute } = controlledExecutor();
+  const { dashboard, url } = await startDashboard(repository, execute);
+  let locker;
+  let lockCompletion;
+  try {
+    const started = await postJson(url, "/api/jobs", {
+      request: "End despite a temporary file lock", mode: "validate-only",
+      testing: { instructions: "Synthetic locking fixture." }
+    });
+    const jobId = started.body.job.id;
+    const testingPath = JSON.parse(runs[0].prompt.match(/^testing: (".*")$/mu)[1]);
+    runs[0].complete({ code: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await postJson(url, "/api/jobs", { request: "Do not run before End succeeds", mode: "validate-only" });
+    locker = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+      $file = [System.IO.File]::Open($env:FIXLAB_TEST_LOCK_PATH, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None);
+      [Console]::WriteLine("locked");
+      [Console]::Out.Flush();
+      [void][Console]::In.ReadLine();
+      $file.Dispose();
+    `], {
+      env: { ...process.env, FIXLAB_TEST_LOCK_PATH: testingPath },
+      windowsHide: true, stdio: ["pipe", "pipe", "pipe"]
+    });
+    lockCompletion = createProcessCompletion(locker, () => {});
+    await once(locker.stdout, "data", { signal: AbortSignal.timeout(10000) });
+    const failed = await postJson(url, "/api/job/stop", { jobId });
+    assert.equal(failed.response.status, 500);
+    const retained = await jsonRequest(url, "/api/status");
+    assert.equal(retained.body.job.id, jobId);
+    assert.equal(retained.body.job.status, "failed");
+    assert.equal(retained.body.job.canResume, false);
+    assert.match(retained.body.job.error, /cleanup failed/);
+    assert.equal(retained.body.queue.length, 1);
+    assert.equal(runs.length, 1);
+    assert.equal((await postJson(url, "/api/jobs/restart", { jobId })).response.status, 409);
+    locker.stdin.end("\n");
+    await lockCompletion;
+    const ended = await postJson(url, "/api/job/stop", { jobId });
+    assert.equal(ended.response.status, 202);
+    assert.equal(ended.body.history[0].id, jobId);
+    assert.equal(runs.length, 2);
+  } finally {
+    if (locker && locker.exitCode === null && locker.signalCode === null) { locker.kill("SIGKILL"); }
+    if (lockCompletion) { await lockCompletion; }
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("idle termination keeps the owned executor until actual exit", async () => {
+  const repository = createRepository();
+  const { runs, execute } = controlledExecutor();
+  const { dashboard, url } = await startDashboard(repository, execute, null, { executionIdleTimeoutMs: 15 });
+  try {
+    const started = await postJson(url, "/api/jobs", { request: "Idle exit confirmation", mode: "validate-only" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const waiting = await jsonRequest(url, "/api/status");
+    assert.equal(runs[0].terminated, 1);
+    assert.equal(waiting.body.job.status, "running");
+    assert.equal(waiting.body.job.canResume, false);
+    await postJson(url, "/api/jobs", { request: "Wait for owned exit", mode: "validate-only" });
+    assert.equal(runs.length, 1);
+    runs[0].complete({ code: null, signal: "SIGTERM" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const exited = await jsonRequest(url, "/api/status");
+    assert.equal(exited.body.job.status, "failed");
+    assert.equal(exited.body.queue.length, 1);
+    const ended = await postJson(url, "/api/job/stop", { jobId: started.body.job.id });
+    assert.equal(ended.body.history.find((job) => job.id === started.body.job.id).finishedAt, exited.body.job.finishedAt);
+    assert.equal(runs.length, 2);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("held jobs and queued resumptions survive reopening without starting a second session", async () => {
+  const repository = createGitRepository();
+  let controls = controlledExecutor();
+  let running = await startDashboard(repository, controls.execute);
+  try {
+    const first = await postJson(running.url, "/api/jobs", { request: "Original held session", mode: "validate-only" });
+    const firstId = first.body.job.id;
+    controls.runs[0].onOutput("stdout", "FIXLAB_STAGE|intake|passed|Original intake retained.\n");
+    const second = await postJson(running.url, "/api/jobs", { request: "Unstarted held session", mode: "validate-only" });
+    const secondId = second.body.queuedJob.id;
+    await postJson(running.url, "/api/jobs/hold", { jobId: secondId });
+    await postJson(running.url, "/api/jobs/hold", { jobId: firstId });
+    controls.runs[0].complete({ code: null, signal: "SIGTERM" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await running.dashboard.close();
+    controls = controlledExecutor();
+    running = await startDashboard(repository, controls.execute);
+    const restored = await jsonRequest(running.url, "/api/status");
+    assert.equal(restored.body.job, null);
+    assert.deepEqual(restored.body.held.map((job) => job.id).sort(), [firstId, secondId].sort());
+    assert.equal(controls.runs.length, 0);
+    await postJson(running.url, "/api/jobs/resume", { jobId: secondId });
+    assert.equal(controls.runs[0].sessionId, secondId);
+    assert.equal(controls.runs[0].resume, false);
+    await postJson(running.url, "/api/jobs/resume", { jobId: firstId });
+    await running.dashboard.close();
+    controls = controlledExecutor();
+    running = await startDashboard(repository, controls.execute);
+    const queued = await jsonRequest(running.url, "/api/status");
+    assert.equal(queued.body.job.id, secondId);
+    assert.equal(queued.body.job.status, "failed");
+    assert.equal(queued.body.queue[0].id, firstId);
+    assert.equal(controls.runs.length, 0);
+    await postJson(running.url, "/api/job/stop", { jobId: secondId });
+    assert.equal(controls.runs[0].sessionId, firstId);
+    assert.equal(controls.runs[0].resume, true);
+    assert.match(controls.runs[0].prompt, /do not replay completed updates/i);
+    assert.equal((await jsonRequest(running.url, "/api/status")).body.job.stages.intake.status, "passed");
+  } finally {
+    await running.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("reopening advances an authorized queue after the retained current job completed", async () => {
+  const repository = createGitRepository();
+  let controls = controlledExecutor();
+  let running = await startDashboard(repository, controls.execute);
+  try {
+    await postJson(running.url, "/api/jobs", { request: "Completed retained job", mode: "validate-only" });
+    const queued = await postJson(running.url, "/api/jobs", { request: "Authorized waiting job", mode: "validate-only" });
+    const queuedId = queued.body.queuedJob.id;
+    await running.dashboard.close();
+    const historyPath = join(dirname(createCacheContext(repository).cachePath), "dashboard-jobs.json");
+    const saved = JSON.parse(readFileSync(historyPath, "utf8"));
+    const current = saved.jobs.find((job) => job.placement === "active");
+    current.status = "passed";
+    current.finishedAt = new Date().toISOString();
+    current.stages = Object.fromEntries(FIXLAB_STAGES.map((stage) => [stage, { status: "passed", message: "Recorded before restart." }]));
+    saved.jobs.push(...Array.from({ length: 25 }, (_, index) => ({
+      ...current, id: `older-job-${index}`, placement: "history"
+    })));
+    writeFileSync(historyPath, JSON.stringify(saved));
+    controls = controlledExecutor();
+    running = await startDashboard(repository, controls.execute);
+    assert.equal(controls.runs.length, 1);
+    assert.equal(controls.runs[0].sessionId, queuedId);
+    assert.equal((await jsonRequest(running.url, "/api/status")).body.job.id, queuedId);
+    const retained = JSON.parse(readFileSync(historyPath, "utf8")).jobs;
+    assert.equal(retained.filter((job) => job.placement === "history").length, 20);
+    assert.equal(retained.length, 21);
+  } finally {
+    await running.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("held state survives reopening and ended failures do not return as active jobs", async () => {
+  const repository = createGitRepository();
+  const controls = controlledExecutor();
+  let running = await startDashboard(repository, controls.execute);
+  try {
+    const started = await postJson(running.url, "/api/jobs", {
+      request: "Retain the held job", mode: "validate-only"
+    });
+    const jobId = started.body.job.id;
+    await postJson(running.url, "/api/job/input", {
+      action: "comment", details: "private-lifecycle-input-sentinel"
+    });
+    await postJson(running.url, "/api/jobs/hold", { jobId });
+    controls.runs[0].complete({ code: null, signal: "SIGTERM" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await running.dashboard.close();
+    const restoredControls = controlledExecutor();
+    running = await startDashboard(repository, restoredControls.execute);
+    const restored = await jsonRequest(running.url, "/api/status");
+    assert.equal(restored.body.job, null);
+    assert.equal(restored.body.held[0].id, jobId);
+    assert.equal(restored.body.held[0].status, "failed");
+    assert.match(restored.body.held[0].error, /inputs expired/);
+    assert.equal(restoredControls.runs.length, 0);
+    assert.equal((await postJson(running.url, "/api/jobs/resume", { jobId })).response.status, 409);
+    const ended = await postJson(running.url, "/api/job/stop", { jobId });
+    assert.equal(ended.body.history[0].status, "failed");
+    assert.equal((await postJson(running.url, "/api/jobs/restart", { jobId })).response.status, 409);
+    await running.dashboard.close();
+    running = await startDashboard(repository, restoredControls.execute);
+    const reopened = await jsonRequest(running.url, "/api/status");
+    assert.equal(reopened.body.job, null);
+    assert.deepEqual(reopened.body.held, []);
+    assert.equal(reopened.body.history[0].id, jobId);
+    assert.equal(reopened.body.history[0].status, "failed");
+    const saved = readFileSync(join(createCacheContext(repository).cachePath, "..", "dashboard-jobs.json"), "utf8");
+    assert.doesNotMatch(saved, /private-lifecycle-input-sentinel/);
+  } finally {
+    await running.dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("reopening during an unconfirmed hold or stop does not manufacture completion", () => {
+  for (const status of ["holding", "stopping"]) {
+    const recovered = recoverInterruptedDashboardJob({
+      id: "interrupted-control", status, bugs: [],
+      stages: Object.fromEntries(FIXLAB_STAGES.map((stage) => [stage, { status: "passed", message: "Earlier result." }]))
+    });
+    assert.equal(recovered.status, "failed");
+    assert.match(recovered.error, /without an owned executor/);
+  }
+});
+
+test("reopening repeatedly never upgrades incomplete intake or missing screenshots into a restartable job", async () => {
+  for (const withImage of [true, false]) {
+    const repository = createGitRepository();
+    let executions = 0;
+    const execute = () => {
+      executions += 1;
+      return { completion: Promise.resolve({ code: 1 }), terminate() {} };
+    };
+    let running = await startDashboard(repository, execute);
+    try {
+      const started = await postJson(running.url, "/api/jobs", {
+        request: withImage ? "Intake requires its screenshot" : `Preserve the complete request ${"x".repeat(400)}`,
+        mode: "validate-only",
+        screenshots: withImage ? [{
+          name: "original.png", mimeType: "image/png",
+          base64: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64")
+        }] : []
+      });
+      assert.equal(started.response.status, 202);
+      const jobId = started.body.job.id;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      for (let reopen = 0; reopen < 2; reopen += 1) {
+        await running.dashboard.close();
+        running = await startDashboard(repository, execute);
+        await jsonRequest(running.url, "/api/status");
+      }
+      const restart = await postJson(running.url, "/api/jobs/restart", { jobId });
+      assert.equal(restart.response.status, 409);
+      assert.match(restart.body.error, /complete original intake or private inputs expired/);
+      assert.equal(executions, 1);
+    } finally {
+      await running.dashboard.close();
+      rmSync(repository, { recursive: true, force: true });
+    }
+  }
+});
+
+test("restart revalidates and copies available private stage inputs before retiring the old job", async () => {
+  const repository = createRepository();
+  const runs = [];
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    runs.push({ ...input, text: stagePrompt(input.prompt) });
+    return { completion: Promise.resolve({ code: 1 }), terminate() {} };
+  });
+  try {
+    const started = await postJson(url, "/api/jobs", {
+      request: "Restart with attached test guidance", mode: "validate-only",
+      testing: { files: [{ name: "acceptance.txt", content: "private-restart-input-sentinel" }] }
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const originalId = started.body.job.id;
+    const originalTestingPath = JSON.parse(runs[0].prompt.match(/^testing: (".*")$/mu)[1]);
+    const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+    const originalProfile = readFileSync(profilePath);
+    writeFileSync(profilePath, "{}");
+    assert.equal((await postJson(url, "/api/jobs/restart", { jobId: originalId })).response.status, 400);
+    assert.equal(existsSync(originalTestingPath), true);
+    writeFileSync(profilePath, originalProfile);
+    const restarted = await postJson(url, "/api/jobs/restart", { jobId: originalId });
+    assert.equal(restarted.response.status, 202, JSON.stringify(restarted.body));
+    assert.notEqual(restarted.body.restartedJobId, originalId);
+    assert.equal(runs.length, 2);
+    assert.equal(runs[1].resume, false);
+    const testingPath = JSON.parse(runs[1].prompt.match(/^testing: (".*")$/mu)[1]);
+    const testing = readFileSync(testingPath, "utf8");
+    const uploadedPath = JSON.parse(testing.match(/"path":\s*("[^"]+")/u)[1]);
+    assert.equal(readFileSync(uploadedPath, "utf8"), "private-restart-input-sentinel");
+    assert.doesNotMatch(JSON.stringify(restarted.body), /private-restart-input-sentinel/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
 
 test("dashboard reports readiness and serves only known static assets", async () => {
   const repository = createRepository();

@@ -238,6 +238,131 @@ test("historical job summaries show missing evidence honestly and fit mobile scr
   await expect(page.getByRole("button", { name: "View summary", exact: true })).toBeDisabled();
 });
 
+test("selected job lifecycle controls hold, resume, stop, and restart through the server", async ({ page }) => {
+  const localRepository = mkdtempSync(join(tmpdir(), "fixlab-lifecycle-e2e-"));
+  const profileDirectory = join(localRepository, ".github", "fixlab");
+  mkdirSync(profileDirectory, { recursive: true });
+  writeFileSync(join(profileDirectory, "repository-profile.json"),
+    readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  const runs = [];
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  const local = createDashboardServer({
+    repository: localRepository, packageRoot,
+    executor(input) {
+      const run = { ...input };
+      runs.push(run);
+      return {
+        completion: new Promise((resolve) => { run.complete = resolve; }),
+        terminate() { run.complete({ code: null, signal: "SIGTERM" }); }
+      };
+    }
+  });
+  await new Promise((resolve) => local.server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${local.server.address().port}`;
+  const confirm = async (id) => {
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.locator(id).click();
+  };
+  try {
+    await page.goto(url);
+    await page.locator("#request").fill("First UI lifecycle job");
+    await page.locator("#start-button").click();
+    await expect(page.locator("#hold-job")).toBeEnabled();
+    await confirm("#hold-job");
+    await expect(page.locator("#job-status")).toContainText("held");
+    await expect(page.locator("#resume-held-job")).toBeEnabled();
+    await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+    await expect(page.locator("#job-lifecycle")).toBeHidden();
+    await page.locator("#request").fill("Second UI lifecycle job");
+    await page.locator("#start-button").click();
+    await expect(page.locator("#job-status")).toContainText("running");
+    await page.getByRole("button", { name: "First UI lifecycle job", exact: true }).click();
+    await confirm("#resume-held-job");
+    await expect(page.locator("#job-status")).toContainText("queued");
+    await page.getByRole("button", { name: "Second UI lifecycle job", exact: true }).click();
+    await confirm("#stop-job");
+    await expect(page.locator("#job-status")).toContainText("cancelled");
+    const originalSecondId = runs[1].sessionId;
+    await confirm("#restart-job");
+    await expect(page.locator("#job-status")).toContainText("queued");
+    const status = await (await page.request.get(`${url}/api/status`)).json();
+    expect(status.job.id).toBe(runs[0].sessionId);
+    expect(runs[2].resume).toBe(true);
+    expect(status.queue[0].id).not.toBe(originalSecondId);
+    expect(status.history.find((job) => job.id === originalSecondId).status).toBe("cancelled");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.locator("#job-lifecycle").evaluate((element) =>
+      element.scrollWidth <= element.clientWidth)).toBe(true);
+    expect(errors).toEqual([]);
+  } finally {
+    await local.close();
+    rmSync(localRepository, { recursive: true, force: true });
+  }
+});
+
+test("View screenshots shows full images, handles empty evidence, and ignores stale job responses without running work", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const first = summaryJob("image-first", "Inspect first screenshot job");
+  const second = summaryJob("image-second", "Inspect second screenshot job");
+  const state = { ...baseline, job: first, queue: [], held: [], history: [second] };
+  const mutations = [];
+  let png;
+  let deferFirst = false;
+  let releaseFirst;
+  const artifactUrl = `/api/playwright/artifacts/${"a".repeat(24)}`;
+  await page.route("**/api/**", async (route) => {
+    if (route.request().method() !== "GET") {
+      mutations.push(route.request().url());
+      await route.fulfill({ status: 400, json: { error: "Viewing evidence must not start work." } });
+    } else { await route.fallback(); }
+  });
+  await page.route("**/api/status", (route) => route.fulfill({ json: state }));
+  await page.context().route(`**${artifactUrl}`, (route) =>
+    route.fulfill({ contentType: "image/png", body: png }));
+  await page.route("**/api/playwright/artifacts?**", async (route) => {
+    const firstJob = new URL(route.request().url()).searchParams.get("jobId") === first.id;
+    if (firstJob && deferFirst) { await new Promise((resolve) => { releaseFirst = resolve; }); }
+    await route.fulfill({ json: {
+      artifacts: firstJob && png ? [{
+        id: "a".repeat(24), name: "full-page.png", relativePath: "test-results/full-page.png",
+        kind: "image", mimeType: "image/png", url: artifactUrl
+      }] : []
+    } });
+  });
+  await page.goto(baseUrl);
+  await expect(page.locator("#job-screenshots-open")).toBeEnabled();
+  png = await page.screenshot({ fullPage: true });
+  await page.locator("#job-screenshots-open").click();
+  await expect(page.locator("#details-view")).toBeVisible();
+  const image = page.locator("#playwright-evidence-list img");
+  await expect(image).toBeVisible();
+  await expect.poll(() => image.evaluate((element) => element.naturalWidth)).toBeGreaterThan(0);
+  const originalHeight = await image.evaluate((element) => element.naturalHeight);
+  const newTab = page.waitForEvent("popup");
+  await page.locator("#playwright-evidence-list a").click();
+  const popup = await newTab;
+  await expect.poll(() => popup.locator("img").evaluate((element) => element.naturalHeight)).toBe(originalHeight);
+  await popup.close();
+  deferFirst = true;
+  await page.locator("#playwright-evidence-refresh").click();
+  await expect.poll(() => Boolean(releaseFirst)).toBe(true);
+  await page.getByRole("button", { name: second.request, exact: true }).click();
+  await page.locator("#job-screenshots-open").click();
+  await expect(page.locator("#playwright-evidence-guidance")).toContainText("No safe screenshot or video");
+  const staleResponse = page.waitForResponse((response) =>
+    response.url().includes(`jobId=${first.id}`));
+  deferFirst = false;
+  releaseFirst();
+  await (await staleResponse).finished();
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(image).toHaveCount(0);
+  await expect(page.locator("#playwright-evidence-guidance")).toContainText("No safe screenshot or video");
+  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await expect(page.locator("#job-screenshots-open")).toBeDisabled();
+  expect(mutations).toEqual([]);
+});
+
 test("live-site selection sends the same application and environment to testing and sign-in", async ({ page }) => {
   let submitted;
   let connection;

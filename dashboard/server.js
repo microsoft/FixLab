@@ -63,6 +63,8 @@ export const MAX_CACHE_BYTES = 64 * 1024;
 export const MAX_METRICS_ENTRIES = 500;
 export const MAX_DASHBOARD_HISTORY_ENTRIES = 20;
 export const MAX_QUEUED_JOBS = 20;
+export const MAX_HELD_JOBS = 20;
+const MAX_SAVED_JOBS = MAX_DASHBOARD_HISTORY_ENTRIES + MAX_QUEUED_JOBS + MAX_HELD_JOBS + 1;
 export const MAX_PLAYWRIGHT_ARTIFACTS = 20;
 export const MAX_PLAYWRIGHT_VIDEO_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_EXECUTION_IDLE_TIMEOUT_MS = 20 * 60 * 1000;
@@ -349,9 +351,15 @@ function safePersistedSummary(value) {
   return safeSummary(value).replace(/https?:\/\/\S+/giu, "[omitted URL]");
 }
 
-function dashboardSnapshot(job) {
+function dashboardSnapshot(job, placement = "history") {
   return {
     id: job.id,
+    placement,
+    restartedFrom: job.restartedFrom ?? null,
+    intakeRetained: job.intakeRetained !== false && job.intakeSource === "manual" &&
+      safePersistedSummary(job.request) === job.request,
+    screenshotCount: job.screenshotCount ?? job.screenshots.length,
+    executionWindows: job.executionWindows ?? [],
     request: safePersistedSummary(job.request),
     requestType: job.requestType,
     pullRequestStrategy: job.pullRequestStrategy,
@@ -369,7 +377,10 @@ function dashboardSnapshot(job) {
       reported: job.testEvidence.reported,
       scenario: safePersistedSummary(job.testEvidence.scenario)
     },
-    testingSummary: job.testingSummary ?? null,
+    testingSummary: {
+      ...(job.testingSummary ?? { fileCount: 0, runnerId: "" }),
+      hasPrivateInputs: Boolean(job.testingSummary?.hasPrivateInputs || job.pendingInputs.length)
+    },
     promptBytes: job.promptBytes ?? null,
     usage: job.usage,
     branchNaming: job.branchNaming ?? null,
@@ -383,6 +394,7 @@ function dashboardSnapshot(job) {
     finishedAt: job.finishedAt,
     lastActivityAt: job.lastActivityAt,
     error: job.error ? safePersistedSummary(job.error) : null,
+    recoveryError: job.recoveryError ? safePersistedSummary(job.recoveryError) : null,
     stages: Object.fromEntries(
       FIXLAB_STAGES.map((stage) => [
         stage,
@@ -407,6 +419,8 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
   const profile = loadRepositoryProfile(repository);
   const restored = {
     ...snapshot,
+    placement: snapshot.placement ?? "active",
+    intakeRetained: snapshot.intakeRetained === true,
     workItem: snapshot.workItem ?? null,
     workItems: snapshot.workItems ?? [],
     screenshots: [],
@@ -449,7 +463,7 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
     cacheSummary: loadCacheSummary(restored.cacheContext, restored),
     browserEnabled: profile.browserAutomation?.enabled !== false
   };
-  if (restored.testingInputsMissing && restored.status === "blocked") {
+  if (restored.testingInputsMissing && ["blocked", "held", "queued"].includes(restored.status)) {
     restored.status = "failed";
     restored.error = "Required private review/testing inputs expired during restart. Dismiss this failed job, then submit a new job with those inputs again. Previous gate evidence is preserved.";
   }
@@ -480,7 +494,7 @@ export function recoverInterruptedDashboardJob(
   snapshot,
   recoveredAt = new Date().toISOString()
 ) {
-  if (snapshot?.status !== "running") {
+  if (!["running", "holding", "stopping"].includes(snapshot?.status)) {
     return snapshot;
   }
 
@@ -503,6 +517,7 @@ export function recoverInterruptedDashboardJob(
     (bug) => bug.outcome === "pending"
   );
   if (
+    snapshot.status === "running" &&
     failedStages.length === 0 &&
     blockedStages.length > 0 &&
     incompleteStages.length === 0 &&
@@ -894,7 +909,7 @@ ${testDataGuidance}
 - source must be one of: ${[...testDataSources].join(", ")}.
 - mutation-mode must be one of: ${[...mutationModes].join(", ")}.
 - Start only the applications defined by the repository profile, then execute the repository-defined live test against the allowed required system or environment from that profile. Do not invent or hardcode environment choices.
-- For every Playwright live test, save at least one non-sensitive screenshot under the test's repository-owned test-results directory so the dashboard can display the browser evidence.
+- For every Playwright live test, save at least one non-sensitive full-page screenshot using page.screenshot({ path, fullPage: true }) under the test's repository-owned test-results directory so the dashboard can display the browser evidence. Never capture sign-in screens or credentials.
 - ${playwrightOnly ? "Collect evidence for required setup, authentication readiness, application startup, the focused Playwright result, skipped gates, blockers, and remaining risks." : "Collect evidence for diagnosis or surface inspection, the effective diff, review, local validation, application startup, live testing, skipped gates, and remaining risks."}
 - ${readOnly ? "Report the pull-request outcome without creating or updating a pull request." : "Create or update an authorized draft pull request after the reviewed focused checkpoint; finalize its evidence and readiness only after all required gates pass."}
 - Human interaction is limited to authentication, unsafe-data approval, deployment or pull-request approval, and genuine blockers that cannot be resolved from repository evidence.
@@ -1115,7 +1130,7 @@ function readDashboardHistory(path) {
             typeof job.request === "string" &&
             typeof job.status === "string"
         )
-        .slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+        .slice(0, MAX_SAVED_JOBS)
         .map((job) => ({
           ...job,
           canResume: false,
@@ -1142,7 +1157,7 @@ function writeDashboardHistory(path, jobs) {
     temporaryPath,
     JSON.stringify({
       version: 1,
-      jobs: jobs.slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+      jobs: jobs.slice(0, MAX_SAVED_JOBS)
     }),
     { mode: 0o600 }
   );
@@ -1470,6 +1485,7 @@ function createExecutor({ command, packageRoot, buildInvocation }) {
       cwd: repository,
       env: { ...process.env, ...environment },
       shell: false,
+      detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"]
     });
 
@@ -1485,12 +1501,26 @@ function createExecutor({ command, packageRoot, buildInvocation }) {
     return {
       completion,
       terminate() {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill();
-        }
+        terminateOwnedExecutor(child);
       }
     };
   };
+}
+
+export function terminateOwnedExecutor(child) {
+  if (child.exitCode !== null || child.signalCode !== null) { return; }
+  if (!child.pid) { throw new Error("The owned executor has no process ID to stop."); }
+  if (process.platform === "win32") {
+    const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      windowsHide: true, stdio: "ignore"
+    });
+    if (result.error || result.status !== 0) {
+      throw result.error ?? new Error(`Could not stop the owned executor tree (exit ${result.status}).`);
+    }
+  } else {
+    try { process.kill(-child.pid, "SIGTERM"); }
+    catch (error) { if (error.code !== "ESRCH") { throw error; } }
+  }
 }
 
 export function createProcessCompletion(
@@ -1592,7 +1622,7 @@ function publicJob(job) {
     finishedAt: job.finishedAt,
     lastActivityAt: job.lastActivityAt,
     error: job.error,
-    canResume: ["blocked", "failed", "passed"].includes(job.status),
+    canResume: ["blocked", "failed", "passed"].includes(job.status) && !job.testingInputsMissing && !job.recoveryError,
     canComment: job.status === "running",
     inputCount: job.inputs.length,
     pendingInputCount: job.pendingInputs.length,
@@ -1924,6 +1954,8 @@ function pushActivity(job, entry) {
 }
 
 function finishJob(job, result) {
+  const window = job.executionWindows?.at(-1);
+  if (window && !window.end) { window.end = new Date().toISOString(); }
   for (const stream of ["stdout", "stderr"]) {
     if (job.partial[stream]) {
       appendLine(job, stream, job.partial[stream]);
@@ -2222,7 +2254,7 @@ function collectPlaywrightArtifacts(root, directory = root, depth = 0) {
   return files;
 }
 
-function listPlaywrightArtifacts(repository, { since = null } = {}) {
+function listPlaywrightArtifacts(repository, { since = null, windows = [] } = {}) {
   return playwrightArtifactRoots(repository)
     .flatMap((root) =>
       collectPlaywrightArtifacts(root)
@@ -2239,12 +2271,20 @@ function listPlaywrightArtifacts(repository, { since = null } = {}) {
       (artifact) =>
         !since || Date.parse(artifact.updatedAt) >= Date.parse(since)
     )
+    .filter((artifact) => windows.some((window) => {
+      const time = Date.parse(artifact.updatedAt);
+      return time >= Date.parse(window.start) && (!window.end || time <= Date.parse(window.end));
+    }))
     .slice(0, MAX_PLAYWRIGHT_ARTIFACTS);
 }
 
 function resetJobForResume(job) {
+  const held = job.status === "held";
+  const unfinished = held
+    ? FIXLAB_STAGES.findIndex((stage) => !["passed", "skipped"].includes(job.stages[stage].status))
+    : -1;
   const restartIndex =
-    job.status === "passed"
+    held ? (unfinished < 0 ? FIXLAB_STAGES.length : unfinished) : job.status === "passed"
       ? FIXLAB_STAGES.indexOf("diagnosis")
       : Math.max(
           0,
@@ -2253,9 +2293,11 @@ function resetJobForResume(job) {
           )
         );
   for (const stage of FIXLAB_STAGES.slice(restartIndex)) {
-    job.stages[stage] = { status: "pending", message: "" };
+    if (!held || !["passed", "skipped"].includes(job.stages[stage].status)) {
+      job.stages[stage] = { status: "pending", message: "" };
+    }
   }
-  for (const bug of job.bugs) {
+  for (const bug of held ? [] : job.bugs) {
     bug.outcome = "pending";
     bug.owner = "";
     bug.summary = "";
@@ -2279,7 +2321,9 @@ export function createDashboardServer({
   const resolvedRepository = resolve(repository);
   let currentJob = null;
   let activeHandle = null;
+  let shuttingDown = false;
   const queuedJobs = [];
+  const heldJobs = [];
   const completedJobs = [];
   const artifactDirectories = new Set();
   const playwrightConnection = { handle: null, lastResult: null };
@@ -2299,8 +2343,36 @@ export function createDashboardServer({
     recoverInterruptedDashboardJob(job)
   );
   let dashboardHistoryWarning = loadedDashboardHistory.warning;
+  for (const snapshot of persistedJobs.filter((job) =>
+    job.placement === "held" || job.status === "held"
+  ).slice(0, MAX_HELD_JOBS)) {
+    const restored = restoreDashboardJob({ ...snapshot, status: "held" }, resolvedRepository, stateNamespace);
+    if (restored.status !== "failed") {
+      restored.status = "held";
+      restored.error = "Recovered without executing. Review retained prerequisites before resuming.";
+    }
+    if (restored.artifactDirectory) { artifactDirectories.add(restored.artifactDirectory); }
+    heldJobs.push(restored);
+  }
+  for (const snapshot of persistedJobs.filter((job) => job.placement === "queued").slice(0, MAX_QUEUED_JOBS)) {
+    const restored = restoreDashboardJob(snapshot, resolvedRepository, stateNamespace);
+    restored.status = "queued";
+    restored.resumeSession = Boolean(restored.startedAt);
+    restored.pendingPrompt = restored.resumeSession
+      ? buildResumePrompt(restored, {
+        action: "continue",
+        details: "Resume unfinished held work. Reconcile uncertain in-flight requests before retrying; do not replay completed updates."
+      })
+      : restored.initialPrompt;
+    if (!snapshot.intakeRetained && !restored.resumeSession) {
+      restored.recoveryError = "The complete queued intake expired during restart. End this job and submit it again.";
+    }
+    if (restored.artifactDirectory) { artifactDirectories.add(restored.artifactDirectory); }
+    queuedJobs.push(restored);
+  }
+  persistedJobs = persistedJobs.filter((job) => ![...heldJobs, ...queuedJobs].some((live) => live.id === job.id));
   const resumableSnapshot = persistedJobs.find((job) =>
-    ["blocked", "failed", "passed"].includes(job.status)
+    job.placement !== "history" && ["blocked", "failed", "passed"].includes(job.status)
   );
   if (resumableSnapshot) {
     currentJob = restoreDashboardJob(
@@ -2320,6 +2392,7 @@ export function createDashboardServer({
     const liveIds = new Set([
       currentJob?.id,
       ...queuedJobs.map((job) => job.id),
+      ...heldJobs.map((job) => job.id),
       ...completedJobs.map((job) => job.id)
     ]);
     return [
@@ -2330,10 +2403,12 @@ export function createDashboardServer({
 
   function persistDashboardState() {
     const snapshots = [
-      ...(currentJob ? [dashboardSnapshot(currentJob)] : []),
-      ...queuedJobs.map(dashboardSnapshot),
-      ...completedJobs.map(dashboardSnapshot),
-      ...persistedJobs
+      ...(currentJob ? [dashboardSnapshot(currentJob, "active")] : []),
+      ...queuedJobs.map((job) => dashboardSnapshot(job, "queued")),
+      ...heldJobs.map((job) => dashboardSnapshot(job, "held")),
+      ...completedJobs.map((job) => dashboardSnapshot(job, "history")),
+      ...persistedJobs.filter((job) => !["held", "queued"].includes(job.placement))
+        .map((job) => ({ ...job, placement: "history" }))
     ];
     const unique = [];
     const ids = new Set();
@@ -2344,7 +2419,10 @@ export function createDashboardServer({
       ids.add(job.id);
       unique.push(job);
     }
-    persistedJobs = unique.slice(0, MAX_DASHBOARD_HISTORY_ENTRIES);
+    persistedJobs = [
+      ...unique.filter((job) => job.placement !== "history"),
+      ...unique.filter((job) => job.placement === "history").slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+    ].slice(0, MAX_SAVED_JOBS);
     try {
       writeDashboardHistory(dashboardHistoryPath, persistedJobs);
       dashboardHistoryWarning = null;
@@ -2372,6 +2450,72 @@ export function createDashboardServer({
     }
     completedJobs.unshift(job);
     completedJobs.splice(20);
+    delete job.restartInput;
+  }
+
+  function retireJob(job) {
+    if (job.artifactDirectory) {
+      removeArtifactDirectory(job.artifactDirectory);
+      artifactDirectories.delete(job.artifactDirectory);
+      job.artifactDirectory = null;
+    }
+    archiveJob(job);
+  }
+
+  function lifecycleReply() {
+    return {
+      job: publicJob(currentJob), queue: publicQueue(queuedJobs),
+      held: heldJobs.map(publicJob), history: dashboardHistory()
+    };
+  }
+
+  function settleLifecycle(job, action) {
+    const window = job.executionWindows?.at(-1);
+    if (window && !window.end) { window.end = new Date().toISOString(); }
+    for (const stream of ["stdout", "stderr"]) {
+      if (job.partial[stream]) {
+        appendLine(job, stream, job.partial[stream]);
+        job.partial[stream] = "";
+      }
+    }
+    delete job.lifecycleAction;
+    job.pendingInputs = action === "hold" ? job.pendingInputs : [];
+    for (const stage of FIXLAB_STAGES) {
+      if (job.stages[stage].status === "running") {
+        job.stages[stage] = { status: "blocked", message: "Execution stopped before this stage was verified." };
+      }
+    }
+    job.status = action === "hold" ? "held" : (job.status === "failed" ? "failed" : "cancelled");
+    job.finishedAt = action === "hold" ? null : job.finishedAt ?? new Date().toISOString();
+    if (action !== "hold") {
+      retireJob(job);
+      delete job.recoveryError;
+    }
+    const queuedIndex = queuedJobs.indexOf(job);
+    if (queuedIndex >= 0) { queuedJobs.splice(queuedIndex, 1); }
+    const heldIndex = heldJobs.indexOf(job);
+    if (heldIndex >= 0) { heldJobs.splice(heldIndex, 1); }
+    if (action === "hold") { heldJobs.push(job); }
+    if (currentJob === job) { currentJob = null; }
+    pushLog(job, {
+      index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+      message: action === "hold"
+        ? "Held by the user after executor exit. Completed findings are retained; unfinished work remains unverified."
+        : "Ended by the user. Prior results remain in history; stopping does not roll back completed requests."
+    });
+    recordJobMetric(job);
+  }
+
+  function recordLifecycleFailure(job, error) {
+    job.status = "failed";
+    job.testingInputsMissing = true;
+    job.recoveryError = "End could not release this job's private files. Retry End after the file lock or permissions issue is resolved; this job must not execute.";
+    job.error = [job.error, `Job cleanup failed: ${error.message}`].filter(Boolean).join("; ");
+    pushLog(job, {
+      index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+      message: job.error
+    });
+    recordJobMetric(job);
   }
 
   function startJob(job, prompt, resume = false) {
@@ -2408,18 +2552,20 @@ export function createDashboardServer({
         ? profileIdleTimeoutMinutes * 60 * 1000
         : DEFAULT_EXECUTION_IDLE_TIMEOUT_MS);
     let idleTimer = null;
-    let resolveIdleCompletion;
+    let idleError = null;
     let handle;
-    const idleCompletion = new Promise((resolveCompletion) => {
-      resolveIdleCompletion = resolveCompletion;
-    });
+    let lifecycleHandled = false;
+    let executionFinished = false;
+    let lateOutputReported = false;
     const armIdleWatchdog = () => {
       clearTimeout(idleTimer);
+      if (shuttingDown || job.lifecycleAction) { return; }
       idleTimer = setTimeout(() => {
+        if (shuttingDown || job.lifecycleAction) { return; }
         const error = new Error(
           `FixLab agent produced no output for ${Math.round(
             idleTimeoutMs / 60000
-          )} minute(s); the owned executor was stopped and the job can be resumed.`
+          )} minute(s); stopping the owned executor. Resume is available only after it exits.`
         );
         pushLog(job, {
           index: job.nextLogIndex,
@@ -2427,10 +2573,14 @@ export function createDashboardServer({
           stream: "dashboard",
           message: error.message
         });
-        resolveIdleCompletion({ code: null, error });
+        idleError = error;
         try {
-          handle?.terminate?.();
+          if (typeof handle?.terminate !== "function") {
+            throw new Error("The executor does not expose an owned stop operation.");
+          }
+          handle.terminate();
         } catch (terminationError) {
+          job.error = `Could not stop the idle executor: ${terminationError.message}`;
           pushLog(job, {
             index: job.nextLogIndex,
             timestamp: new Date().toISOString(),
@@ -2443,6 +2593,9 @@ export function createDashboardServer({
     };
 
     job.lastActivityAt = new Date().toISOString();
+    job.executionWindows ??= [];
+    job.executionWindows.push({ start: job.lastActivityAt, end: null });
+    job.executionWindows = job.executionWindows.slice(-20);
     handle = executor({
       repository: resolvedRepository,
       prompt,
@@ -2454,6 +2607,16 @@ export function createDashboardServer({
         ...(job.targetEnvironment ? { FIXLAB_TARGET_ENVIRONMENT: job.targetEnvironment } : {})
       },
       onOutput(stream, text) {
+        if (executionFinished) {
+          if (!lateOutputReported) {
+            lateOutputReported = true;
+            pushLog(job, {
+              index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+              message: "Late output from a finished executor was ignored; it cannot change recorded results."
+            });
+          }
+          return;
+        }
         job.lastActivityAt = new Date().toISOString();
         armIdleWatchdog();
         appendOutput(job, stream, text);
@@ -2461,21 +2624,31 @@ export function createDashboardServer({
     });
     activeHandle = handle;
     armIdleWatchdog();
-    Promise.race([Promise.resolve(handle.completion), idleCompletion])
-      .then((result) => {
-        finishJob(job, result);
+    const completeExecution = (result) => {
+      executionFinished = true;
+      if (job.lifecycleAction) {
+        lifecycleHandled = true;
+        try { settleLifecycle(job, job.lifecycleAction); }
+        catch (error) { recordLifecycleFailure(job, error); }
+      } else {
+        finishJob(job, idleError ? { code: null, error: idleError } : result);
         recordJobMetric(job);
+      }
+    };
+    Promise.resolve(handle.completion)
+      .then((result) => {
+        completeExecution(result);
       })
       .catch((error) => {
-        finishJob(job, { code: null, error });
-        recordJobMetric(job);
+        completeExecution({ code: null, error });
       })
       .finally(() => {
         clearTimeout(idleTimer);
         if (activeHandle === handle) {
           activeHandle = null;
         }
-        if (job.pendingInputs.length > 0) {
+        if (shuttingDown) { return; }
+        if (!lifecycleHandled && job.pendingInputs.length > 0) {
           const pendingInputs = job.pendingInputs.splice(0);
           const details = pendingInputs
             .map(
@@ -2505,24 +2678,25 @@ export function createDashboardServer({
   function startNextJob() {
     if (
       activeHandle ||
+      shuttingDown ||
       queuedJobs.length === 0 ||
       (currentJob && currentJob.status !== "passed")
     ) {
       return;
     }
-    if (currentJob?.artifactDirectory) {
-      removeArtifactDirectory(currentJob.artifactDirectory);
-      artifactDirectories.delete(currentJob.artifactDirectory);
-    }
-    archiveJob(currentJob);
+    if (currentJob) { retireJob(currentJob); }
     currentJob = queuedJobs.shift();
     currentJob.status = "running";
-    currentJob.startedAt = new Date().toISOString();
+    currentJob.startedAt ??= new Date().toISOString();
     currentJob.lastActivityAt = currentJob.startedAt;
     recordJobMetric(currentJob);
     try {
-      startJob(currentJob, currentJob.pendingPrompt);
+      if (currentJob.testingInputsMissing || currentJob.recoveryError) {
+        throw new Error(currentJob.recoveryError ?? "Required private review/testing inputs expired. Submit a new job with those inputs again.");
+      }
+      startJob(currentJob, currentJob.pendingPrompt, Boolean(currentJob.resumeSession));
       delete currentJob.pendingPrompt;
+      delete currentJob.resumeSession;
     } catch (error) {
       finishJob(currentJob, { code: null, error });
       recordJobMetric(currentJob);
@@ -2542,6 +2716,7 @@ export function createDashboardServer({
         readiness: inspectRepository(resolvedRepository),
         job: publicJob(currentJob),
         queue: publicQueue(queuedJobs),
+        held: heldJobs.map(publicJob),
         history: dashboardHistory(),
         historyWarning: dashboardHistoryWarning
       });
@@ -2553,6 +2728,7 @@ export function createDashboardServer({
       sendJson(response, 200, {
         job: publicJob(currentJob),
         queue: publicQueue(queuedJobs),
+        held: heldJobs.map(publicJob),
         history: dashboardHistory(),
         historyWarning: dashboardHistoryWarning
       });
@@ -2783,6 +2959,112 @@ export function createDashboardServer({
       return;
     }
 
+    if (request.method === "POST" &&
+        ["/api/jobs/hold", "/api/jobs/resume", "/api/job/stop"].includes(requestUrl.pathname)) {
+      let body;
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        body = await readJsonBody(request);
+        if (!body || typeof body.jobId !== "string" || !body.jobId || body.jobId.length > 100) {
+          throw new Error("jobId must identify the selected retained job");
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
+      const job = [currentJob, ...queuedJobs, ...heldJobs].find((candidate) => candidate?.id === body.jobId);
+      if (!job) {
+        sendJson(response, 409, { error: "The selected job is no longer active, queued, or held. Refresh before trying again." });
+        return;
+      }
+      const action = requestUrl.pathname === "/api/jobs/hold" ? "hold"
+        : requestUrl.pathname === "/api/jobs/resume" ? "resume" : "stop";
+      if (job.lifecycleAction) {
+        sendJson(response, 409, { error: "Wait for the requested executor stop to finish." });
+        return;
+      }
+      if (action === "resume") {
+        if (!heldJobs.includes(job)) {
+          sendJson(response, 409, { error: "Only a held job can be resumed here." });
+          return;
+        }
+        if (job.testingInputsMissing || job.recoveryError) {
+          sendJson(response, 409, { error: job.recoveryError ?? "Private review/testing inputs expired. End this job and submit a new one with those inputs again." });
+          return;
+        }
+        if (queuedJobs.length >= MAX_QUEUED_JOBS) {
+          sendJson(response, 409, { error: `the FixLab queue already contains ${MAX_QUEUED_JOBS} jobs` });
+          return;
+        }
+        const resumeSession = Boolean(job.startedAt || job.resumeSession);
+        const details = [
+          "Resume unfinished work after a user hold. Reconcile any uncertain in-flight business request before retrying it; do not replay completed updates.",
+          ...job.pendingInputs.map((input) => input.details)
+        ].join("\n\n");
+        const prompt = resumeSession
+          ? buildResumePrompt(job, { action: "continue", details })
+          : job.pendingPrompt ?? job.initialPrompt;
+        heldJobs.splice(heldJobs.indexOf(job), 1);
+        resetJobForResume(job);
+        job.pendingInputs = [];
+        job.pendingPrompt = prompt;
+        job.resumeSession = resumeSession;
+        job.status = "queued";
+        queuedJobs.push(job);
+        startNextJob();
+        persistDashboardState();
+        sendJson(response, 202, { ...lifecycleReply(), resumedJobId: job.id });
+        return;
+      }
+      if (action === "hold" && (heldJobs.includes(job) ||
+          heldJobs.length + (currentJob?.lifecycleAction === "hold" ? 1 : 0) >= MAX_HELD_JOBS)) {
+        sendJson(response, 409, { error: `This job is already held or the ${MAX_HELD_JOBS}-job hold limit was reached.` });
+        return;
+      }
+      if (job === currentJob && activeHandle) {
+        if (typeof activeHandle.terminate !== "function") {
+          sendJson(response, 409, { error: "The current executor does not expose an owned stop operation." });
+          return;
+        }
+        const previousStatus = job.status;
+        job.lifecycleAction = action;
+        job.status = action === "hold" ? "holding" : "stopping";
+        pushLog(job, {
+          index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+          message: `${action === "hold" ? "Hold" : "Stop"} requested for this job's owned executor; waiting for its exit.`
+        });
+        try {
+          activeHandle.terminate();
+        } catch (error) {
+          delete job.lifecycleAction;
+          job.status = previousStatus;
+          pushLog(job, {
+            index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+            message: `Could not ${action} the owned executor: ${error.message}`
+          });
+          sendJson(response, 500, { error: `Could not ${action} the owned executor: ${error.message}` });
+          return;
+        }
+      } else {
+        if (job === currentJob && !["blocked", "failed"].includes(job.status)) {
+          sendJson(response, 409, { error: "This job is not waiting for a lifecycle action." });
+          return;
+        }
+        try { settleLifecycle(job, action); }
+        catch (error) {
+          recordLifecycleFailure(job, error);
+          sendJson(response, 500, { error: job.error });
+          return;
+        }
+        startNextJob();
+      }
+      persistDashboardState();
+      sendJson(response, 202, lifecycleReply());
+      return;
+    }
+
     if (
       request.method === "POST" &&
       requestUrl.pathname === "/api/job/dismiss"
@@ -2854,9 +3136,9 @@ export function createDashboardServer({
         });
         return;
       }
-      if (currentJob.testingInputsMissing) {
+      if (currentJob.testingInputsMissing || currentJob.recoveryError) {
         sendJson(response, 409, {
-          error: "Private review/testing inputs are not restored from history. Dismiss a failed restored job, then start a new job and supply those inputs again before continuing validation."
+          error: currentJob.recoveryError ?? "Private review/testing inputs are not restored from history. Dismiss a failed restored job, then start a new job and supply those inputs again before continuing validation."
         });
         return;
       }
@@ -2996,7 +3278,7 @@ export function createDashboardServer({
       return;
     }
 
-    if (request.method === "POST" && requestUrl.pathname === "/api/jobs") {
+    if (request.method === "POST" && ["/api/jobs", "/api/jobs/restart"].includes(requestUrl.pathname)) {
       let shouldQueue =
         Boolean(activeHandle) ||
         ["running", "blocked", "failed"].includes(currentJob?.status) ||
@@ -3021,6 +3303,32 @@ export function createDashboardServer({
       } catch (error) {
         sendJson(response, 400, { error: error.message });
         return;
+      }
+
+      let restartSource = null;
+      if (requestUrl.pathname === "/api/jobs/restart") {
+        restartSource = [currentJob, ...completedJobs, ...persistedJobs].find((job) => job?.id === body?.jobId);
+        if (!restartSource || !["passed", "failed", "blocked", "cancelled"].includes(restartSource.status) ||
+            (restartSource === currentJob && activeHandle)) {
+          sendJson(response, 409, { error: "Select a retained, stopped job before restarting it." });
+          return;
+        }
+        if (restartSource.recoveryError) {
+          sendJson(response, 409, { error: restartSource.recoveryError });
+          return;
+        }
+        if (!restartSource.restartInput &&
+            (restartSource.testingSummary?.hasPrivateInputs || restartSource.screenshots?.length ||
+             restartSource.screenshotCount ||
+             ((restartSource.placement || persistedJobs.includes(restartSource)) && !restartSource.intakeRetained))) {
+          sendJson(response, 409, { error: "The complete original intake or private inputs expired. Start a new job and reattach the required material; an incomplete restart will not run." });
+          return;
+        }
+        body = restartSource.restartInput ? structuredClone(restartSource.restartInput) : Object.fromEntries([
+          "request", "mode", "requestType", "pullRequestStrategy", "runAllUiScenarios",
+          "targetEnvironment", "browserTarget", "recordPlaywrightVideo", "holdForManualLiveTest",
+          "intakeSource", "workItem", "workItems"
+        ].map((key) => [key, restartSource[key]]));
       }
 
       const requestText =
@@ -3206,20 +3514,13 @@ export function createDashboardServer({
 
       shouldQueue =
         Boolean(activeHandle) ||
-        ["running", "blocked", "failed"].includes(currentJob?.status) ||
+        (currentJob !== restartSource && ["running", "holding", "stopping", "blocked", "failed"].includes(currentJob?.status)) ||
         queuedJobs.length > 0;
       if (shouldQueue && queuedJobs.length >= MAX_QUEUED_JOBS) {
         sendJson(response, 409, {
           error: `the FixLab queue already contains ${MAX_QUEUED_JOBS} jobs`
         });
         return;
-      }
-      if (!shouldQueue && currentJob?.artifactDirectory) {
-        removeArtifactDirectory(currentJob.artifactDirectory);
-        artifactDirectories.delete(currentJob.artifactDirectory);
-      }
-      if (!shouldQueue) {
-        archiveJob(currentJob);
       }
       const jobId = randomUUID();
       let storedScreenshots;
@@ -3240,6 +3541,7 @@ export function createDashboardServer({
 
       const job = {
         id: jobId,
+        restartedFrom: restartSource?.id ?? null,
         createdAt: new Date().toISOString(),
         request: requestText,
         requestType,
@@ -3322,6 +3624,16 @@ export function createDashboardServer({
         hasPrivateInputs: Boolean(testingInput.review || testingInput.instructions || testingInput.files.length || testingInput.runnerId)
       };
       job.stageInputs = stageInputs;
+      job.restartInput = {
+        request: requestText, mode: body.mode, requestType, pullRequestStrategy,
+        runAllUiScenarios, targetEnvironment, browserTarget: hostedTarget?.id ?? "local",
+        recordPlaywrightVideo, holdForManualLiveTest, intakeSource, workItem, workItems,
+        screenshots: structuredClone(body.screenshots ?? []),
+        testing: {
+          review: testingInput.review, instructions: testingInput.instructions,
+          runnerId: testingInput.runnerId, files: structuredClone(testingInput.files)
+        }
+      };
       job.initialPrompt = buildJobPrompt({
         ...promptOptions, stageInputs,
         browserEnabled: repositoryProfile.browserAutomation?.enabled !== false
@@ -3330,9 +3642,15 @@ export function createDashboardServer({
       job.pendingPrompt = job.initialPrompt;
       recordJobMetric(job);
 
+      if (restartSource && currentJob === restartSource) {
+        retireJob(currentJob);
+        currentJob = null;
+      }
       if (shouldQueue) {
         queuedJobs.push(job);
+        startNextJob();
       } else {
+        if (currentJob) { retireJob(currentJob); }
         currentJob = job;
         try {
           startJob(currentJob, currentJob.pendingPrompt);
@@ -3344,11 +3662,15 @@ export function createDashboardServer({
         }
       }
 
+      persistDashboardState();
       sendJson(response, 202, {
+        restartedJobId: restartSource ? job.id : null,
         job: publicJob(currentJob),
         queued: shouldQueue,
         queuedJob: shouldQueue ? publicQueue([job])[0] : null,
-        queue: publicQueue(queuedJobs)
+        queue: publicQueue(queuedJobs),
+        held: heldJobs.map(publicJob),
+        history: dashboardHistory()
       });
       return;
     }
@@ -3380,7 +3702,9 @@ export function createDashboardServer({
       const job = [
         currentJob,
         ...queuedJobs,
-        ...completedJobs
+        ...heldJobs,
+        ...completedJobs,
+        ...persistedJobs
       ].find((entry) => entry?.id === jobId);
       if (!jobId || !job) {
         sendJson(response, 404, {
@@ -3390,8 +3714,15 @@ export function createDashboardServer({
       }
       let artifacts;
       try {
+        const windows = (job.executionWindows?.length ? job.executionWindows : [
+          { start: job.startedAt, end: job.finishedAt }
+        ]).map((window) => ({
+          start: window.start,
+          end: window.end ?? (job === currentJob && activeHandle
+            ? null : job.finishedAt ?? job.lastActivityAt ?? job.createdAt)
+        }));
         artifacts = listPlaywrightArtifacts(resolvedRepository, {
-          since: job.startedAt ?? job.createdAt
+          since: job.startedAt ?? job.createdAt, windows
         });
       } catch (error) {
         sendJson(response, 400, { error: error.message });
@@ -3583,6 +3914,7 @@ export function createDashboardServer({
         server.listen(validatedPort, DASHBOARD_HOST, resolveListen);
       });
       const address = server.address();
+      startNextJob();
       return {
         host: DASHBOARD_HOST,
         port: address.port,
@@ -3590,6 +3922,7 @@ export function createDashboardServer({
       };
     },
     async close() {
+      shuttingDown = true;
       persistDashboardState();
       if (activeHandle?.terminate) {
         activeHandle.terminate();
