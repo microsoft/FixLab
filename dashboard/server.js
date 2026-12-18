@@ -118,6 +118,7 @@ const staticFiles = new Map([
   ["/", "index.html"],
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
+  ["/job-summary.js", "job-summary.js"],
   ["/test-specifications.js", "test-specifications.js"],
   ["/styles.css", "styles.css"]
 ]);

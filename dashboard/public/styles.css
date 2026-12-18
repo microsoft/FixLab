@@ -1024,6 +1024,42 @@ pre {
   display: none !important;
 }
 
+#job-summary-dialog {
+  width: min(900px, calc(100% - 2rem));
+  max-height: calc(100dvh - 2rem);
+  padding: 1.25rem;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  border: 1px solid #e4def3;
+  border-radius: 14px;
+  background: #fff;
+  color: #34334a;
+  font: inherit;
+}
+
+#job-summary-dialog::backdrop {
+  background: rgba(25, 20, 45, .45);
+}
+
+#job-summary-dialog .section-heading {
+  flex-wrap: wrap;
+}
+
+#job-summary-content h3 {
+  margin: 1.5rem 0 .75rem;
+}
+
+#job-summary-content li,
+#job-summary-content p {
+  margin-bottom: .5rem;
+  line-height: 1.6;
+}
+
+#job-summary-content summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
 @media (max-width: 760px) {
   .app-shell {
     display: block;

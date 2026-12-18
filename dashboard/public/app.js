@@ -1,4 +1,5 @@
 import { buildAdoTestFile } from "./test-specifications.js";
+import { jobSummarySections, summaryText } from "./job-summary.js";
 
 const stageNames = [
   "intake",
@@ -32,6 +33,69 @@ const workspaceNavigation = [...document.querySelectorAll(".workspace-navigation
 let composingNewConversation = false;
 let conversationSignature = "";
 let sidebarSignature = "";
+const summaryButton = document.querySelector("#job-summary-open");
+const summaryDialog = document.querySelector("#job-summary-dialog");
+const summaryContent = document.querySelector("#job-summary-content");
+let dashboardRepository = null;
+let summarySelection = null;
+let summarySignature = "";
+
+function renderSummary() {
+  const job = summarySelection?.repository === dashboardRepository
+    ? observedJobs.get(summarySelection.jobId) : null;
+  if (!job) {
+    summarySignature = "";
+    summaryContent.textContent = "This job's evidence is unavailable or the repository changed. Close and reopen the summary for the selected job.";
+    return;
+  }
+  const sections = jobSummarySections(job, stageNames);
+  const logs = (job.logs ?? []).slice(-200).map((entry) => summaryText(entry.message));
+  const signature = JSON.stringify([sections, logs, job.droppedLogs]);
+  if (signature === summarySignature) { return; }
+  summarySignature = signature;
+  const logsOpen = summaryContent.querySelector("details")?.open ?? false;
+  const scrollTop = summaryDialog.scrollTop;
+  summaryContent.replaceChildren();
+  for (const section of sections) {
+    const heading = document.createElement("h3");
+    heading.textContent = section.heading;
+    const list = document.createElement("ul");
+    for (const line of section.lines) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      list.append(item);
+    }
+    summaryContent.append(heading, list);
+  }
+  const details = document.createElement("details");
+  details.open = logsOpen;
+  const label = document.createElement("summary");
+  label.textContent = "Recorded logs";
+  const note = document.createElement("p");
+  note.textContent = logs.length
+    ? "Up to the last 200 retained log entries; sensitive details and links are omitted. Run details contains the raw retained logs."
+    : "No raw logs were retained for this job. Historical summaries do not retain raw logs.";
+  const output = document.createElement("pre");
+  output.textContent = logs.join("\n") || "No retained logs available.";
+  details.append(label, note, output);
+  summaryContent.append(details);
+  summaryDialog.scrollTop = scrollTop;
+}
+
+summaryButton.addEventListener("click", () => {
+  if (composingNewConversation || !observedJobs.has(selectedJobId)) { return; }
+  summarySelection = { repository: dashboardRepository, jobId: selectedJobId };
+  summarySignature = "";
+  renderSummary();
+  summaryDialog.showModal();
+});
+document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
+summaryDialog.addEventListener("close", () => {
+  summarySelection = null;
+  summarySignature = "";
+  summaryContent.replaceChildren();
+  summaryButton.focus();
+});
 
 function openWorkspaceView(viewId) {
   const chat = viewId === "chat-view";
@@ -71,6 +135,7 @@ document.querySelector("#new-conversation").addEventListener("click", () => {
 });
 
 function renderConversation(job) {
+  summaryButton.disabled = !job?.id || !observedJobs.has(job.id);
   const entries = [];
   if (job) {
     entries.push({ role: "You", message: job.request });
@@ -998,6 +1063,7 @@ function renderQueue(currentJob, queue = [], history = []) {
     }
     queueList.append(item);
   }
+  if (summaryDialog.open) { renderSummary(); }
 }
 
 function renderMetrics(metrics, warning) {
@@ -1411,6 +1477,7 @@ document.addEventListener("paste", async (event) => {
 async function refresh() {
   try {
     const body = await fetchJson("/api/status");
+    dashboardRepository = body.readiness.repository;
     activeJob = body.job;
     rememberJob(activeJob);
     for (const queuedJob of body.queue) {

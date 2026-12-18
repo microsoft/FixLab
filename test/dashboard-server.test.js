@@ -34,6 +34,7 @@ import {
 } from "../dashboard/testing.js";
 import { storeScreenshots } from "../dashboard/intake.js";
 import { configuredBrowserTargets, configuredBrowserWriteScopes, updateBrowserSettings } from "../dashboard/browser-targets.js";
+import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
 
 const packageRoot = new URL("..", import.meta.url).pathname.replace(
   /^\/([A-Za-z]:)/,
@@ -48,6 +49,27 @@ function stagePrompt(prompt) {
     )
   ].join("\n");
 }
+
+test("job summaries preserve recorded failures and missing RCA without inventing evidence", () => {
+  const job = {
+    id: "summary-job", status: "blocked", request: "Investigate the empty panel.",
+    stages: {
+      diagnosis: { status: "passed", message: "" },
+      fix: { status: "skipped", message: "No implementation was made." },
+      "live-test": { status: "blocked", message: "The sign-in prerequisite is missing." }
+    },
+    testEvidence: { reported: false, scenario: "Unverified scenario sentinel", source: "synthetic-intercepted" },
+    error: "Authorization: Bearer synthetic-summary-credential"
+  };
+  const result = jobSummarySections(job, FIXLAB_STAGES).flatMap((section) => section.lines).join("\n");
+  assert.match(result, /diagnosis: passed - Not recorded/);
+  assert.match(result, /fix: skipped - No implementation was made/);
+  assert.match(result, /live-test: blocked - The sign-in prerequisite is missing/);
+  assert.match(result, /Scenario: Not verified/);
+  assert.match(result, /Recorded error: \[Sensitive detail omitted\]/);
+  assert.doesNotMatch(result, /Unverified scenario sentinel|synthetic-summary-credential/);
+  assert.equal(summaryText("Read https://private.example.test/diagnostic"), "Read [Link omitted]");
+});
 
 test("Agency executor keeps long prompts out of process arguments", () => {
   const prompt = `Fix this batch:\n${"x".repeat(40000)}`;

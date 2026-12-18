@@ -47,6 +47,14 @@ queued jobs; run details, connections and settings remain separate from the
 composer. Navigation preserves unsent input. New conversation changes only
 the view, not the active session, job queue or execution permissions.
 
+The header's **View summary** opens recorded findings for the selected current,
+queued or historical job: diagnosis/RCA stage messages, changes, browser
+evidence, gaps and retained logs. It renders existing data without an AI call
+or job action, stays bound to that job while refreshing, and labels missing
+historical evidence as unavailable. Summary text omits sensitive details and
+URLs; raw retained logs remain under **Run details**. It does not reconstruct
+missing findings or claim agent-reported messages are independent runner proof.
+
 Optional ADO testing imports extend the same loader and Azure CLI token path
 as work-item intake, using the Test Plans 7.1 suite API and work-item fields.
 They normalize legacy organization hosts, follow bounded suite pagination,

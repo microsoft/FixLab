@@ -148,6 +148,96 @@ test.afterAll(async () => {
   rmSync(repository, { recursive: true, force: true });
 });
 
+function summaryJob(id, request) {
+  return {
+    id, request, requestType: "bug-fix", mode: "validate-only",
+    status: "blocked", targetEnvironment: "dev", browserTarget: "local",
+    canResume: true, canComment: false, inputCount: 0, pendingInputCount: 0,
+    stages: Object.fromEntries([
+      "intake", "diagnosis", "reproduce", "fix", "review", "local-stack", "live-test", "pr"
+    ].map((stage) => [stage, { status: stage === "live-test" ? "blocked" : "passed", message: "" }])),
+    bugs: [], logs: [], activity: []
+  };
+}
+
+test("job summary refreshes pinned evidence without job actions and masks sensitive log text", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const state = { ...baseline, job: null, queue: [], history: [] };
+  const mutations = [];
+  await page.route("**/api/**", async (route) => {
+    if (!["GET", "HEAD"].includes(route.request().method())) {
+      mutations.push(route.request().url());
+      await route.fulfill({ status: 400, json: { error: "Unexpected job action." } });
+    } else {
+      await route.fallback();
+    }
+  });
+  await page.route("**/api/status", (route) => route.fulfill({ json: state }));
+  await page.goto(baseUrl);
+  const button = page.getByRole("button", { name: "View summary", exact: true });
+  await expect(button).toBeDisabled();
+  const job = summaryJob("summary-current", "Investigate the empty panel.");
+  job.stages.diagnosis.message = "Root cause: the selected mapping was not retained.";
+  job.stages.fix.message = '<img id="summary-injected" src="x" onerror="window.summaryInjected=true">';
+  job.logs = [
+    { message: "Current retained log sentinel." },
+    { message: "Authorization: Bearer synthetic-summary-credential" },
+    { message: "Read https://private.example.test/diagnostic" }
+  ];
+  state.job = job;
+  await expect(button).toBeEnabled();
+  await button.click();
+  const dialog = page.getByRole("dialog", { name: "Job summary", exact: true });
+  await expect(dialog).toContainText(job.stages.diagnosis.message);
+  await expect(dialog).toContainText("live-test: blocked");
+  await expect(dialog.locator("#summary-injected")).toHaveCount(0);
+  await dialog.getByText("Recorded logs", { exact: true }).click();
+  await expect(dialog.locator("pre")).toContainText("Current retained log sentinel.");
+  await expect(dialog).not.toContainText("synthetic-summary-credential");
+  await expect(dialog).not.toContainText("https://private.example.test");
+  await expect(dialog).toContainText("[Sensitive detail omitted]");
+  job.stages.diagnosis.message = "Root cause: the updated mapping evidence confirms the boundary.";
+  await expect(dialog).toContainText(job.stages.diagnosis.message);
+  await expect(dialog.locator("details")).toHaveAttribute("open", "");
+  state.history = [structuredClone(job)];
+  state.job = summaryJob("summary-next", "Unrelated next job sentinel.");
+  await page.waitForResponse((response) => response.url().endsWith("/api/status"));
+  await expect(dialog).toContainText("summary-current");
+  await expect(dialog).not.toContainText("Unrelated next job sentinel.");
+  state.readiness = { ...state.readiness, repository: "C:\\different-repository" };
+  await expect(dialog).toContainText("evidence is unavailable or the repository changed");
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect(button).toBeFocused();
+  expect(mutations).toEqual([]);
+});
+
+test("historical job summaries show missing evidence honestly and fit mobile screens", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const job = summaryJob("summary-history", "Inspect an earlier investigation.");
+  job.status = "passed";
+  await page.route("**/api/status", (route) => route.fulfill({
+    json: { ...baseline, job: null, queue: [], history: [job] }
+  }));
+  await page.goto(baseUrl);
+  await page.getByRole("button", { name: job.request, exact: true }).click();
+  await page.getByRole("button", { name: "View summary", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Job summary", exact: true });
+  await expect(dialog).toContainText("diagnosis: passed - Not recorded");
+  await expect(dialog).toContainText("Scenario: Not verified");
+  await dialog.getByText("Recorded logs", { exact: true }).click();
+  await expect(dialog).toContainText("No raw logs were retained for this job.");
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await dialog.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.right <= window.innerWidth && element.scrollWidth <= element.clientWidth;
+  })).toBe(true);
+  await page.getByRole("button", { name: "Close summary", exact: true }).click();
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
+  await expect(page.getByRole("button", { name: "View summary", exact: true })).toBeDisabled();
+});
+
 test("live-site selection sends the same application and environment to testing and sign-in", async ({ page }) => {
   let submitted;
   let connection;

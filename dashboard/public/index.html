@@ -36,6 +36,7 @@
           <p id="workspace-repository" class="summary">Connecting to your local repository</p>
         </div>
         <div id="readiness" class="readiness">Checking repository…</div>
+        <button id="job-summary-open" type="button" disabled>View summary</button>
       </header>
 
       <div class="conversation-column" id="chat-view" tabindex="-1">
@@ -335,6 +336,14 @@
       </section>
     </main>
     </div>
+    <dialog id="job-summary-dialog" aria-labelledby="job-summary-title">
+      <div class="section-heading">
+        <h2 id="job-summary-title">Job summary</h2>
+        <button id="job-summary-close" type="button">Close summary</button>
+      </div>
+      <p class="guidance">Recorded results for the selected job, refreshed while open. Opening this summary makes no AI call and does not run tests or change the job. Missing findings remain unverified.</p>
+      <article id="job-summary-content"></article>
+    </dialog>
     <script type="module" src="/app.js"></script>
   </body>
 </html>
