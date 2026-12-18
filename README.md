@@ -8,84 +8,50 @@
   From a bug or small enhancement to a tested, evidence-backed pull request.
 </p>
 
-FixLab is a reusable engineering workflow for investigating, validating, and
-repairing software defects. It combines repository-aware diagnosis, isolated
-worktrees, focused tests, local application startup, Playwright browser
-journeys, and review evidence in one visible workflow.
+FixLab investigates, fixes, and validates defects and small enhancements in
+**React + .NET applications**. It combines isolated worktrees, focused tests,
+Playwright journeys, and review evidence in a local, chat-first dashboard.
+Repository-owned profiles keep application-specific setup outside the product.
 
-FixLab is designed for applications with a **React frontend and .NET backend**.
-Application-specific commands, paths, environments, and browser journeys stay
-in a small repository-owned profile, so FixLab remains product-neutral.
-
-FixLab runs through **Agency Copilot** or directly through
-**GitHub Copilot CLI**. It does not bundle or fork either runtime.
+Run it through **Agency Copilot** or **GitHub Copilot CLI**; FixLab does not
+bundle or fork either runtime. Browser tests run on the developer or runner
+machine, not a shared FixLab server.
 
 ## Reusable test automation
 
-The dashboard uses a light, chat-first workspace with a repository sidebar and
-selectable conversations. Connections, run details, job history and usage stay
-behind navigation; intake, review and testing options expand only when needed.
-Opening a new conversation does not stop or change an existing job.
+Keep the issue, review guidance, and testing material separate. Reference
+existing tests or upload up to five small UTF-8 test-case documents, scripts,
+or synthetic fixtures. FixLab loads them at the relevant stage, inspects
+scripts before execution, and reuses equivalent tests before generating
+temporary coverage. Permanent browser coverage requires an explicit request.
+Never supply credentials, browser state, customer records, or private data.
 
-The dashboard separates the issue from optional review and testing guidance.
-Supply existing repository test paths or upload up to five small UTF-8 test-case
-documents, scripts, or synthetic fixtures. FixLab loads those inputs at the
-relevant stage, inspects scripts before execution, and reuses equivalent tests
-before generating missing coverage. Generated browser scripts stay temporary
-unless permanent coverage is explicitly requested. Never submit credentials,
-browser state, customer records, or other private data.
+Optionally import [Azure DevOps test specifications](docs/commands.md#ado-test-specifications-optional)
+from Test Cases or Test Plans suites using your existing ADO sign-in. Select
+the cases to attach; importing does not run tests or publish results.
 
-For Azure DevOps test specifications, optionally provide a Test Case ID/link or
-Test Plans suite link in the testing section. The existing ADO sign-in reads
-steps, expected results, shared steps and parameter data; select the relevant
-cases before submitting. Reading specifications does not execute tests or
-publish results. See [ADO test specifications](docs/commands.md#ado-test-specifications-optional).
+The dashboard reports actual runtime token usage and initial prompt bytes.
+Missing usage is unavailable, not zero. Stage loading reduces initial context,
+but total token savings depend on caching and tool use, not prompt size alone.
 
-The job view shows runtime-reported input, output, and cached-input tokens, plus
-initial prompt bytes (not estimated tokens). Missing usage is displayed as
-unavailable, not zero. Stage loading reduces initial context; actual total token
-savings require comparing equivalent jobs and depend on runtime caching and
-tool use.
-
-Repository-owned `testing.runners` provide language-independent execution:
+Repository-defined `testing.runners` support language-independent execution:
 
 ```shell
 fixlab test --runner unit --test-file tests/example.test.js
 fixlab test --runner unit --test-file tests/example.test.js --yes
-fixlab run --review-file review.md --test-instructions-file scenarios.md --test-file tests/example.test.js -- "Validate this change"
 ```
 
-The first command only plans; `--yes` runs the configured executable directly,
-without an AI session, dependency installation, or shell expansion. Paths are
-repository-relative. Existing profiles remain compatible. For a Python-only
-repository, adapt [the pytest profile](examples/python-repository-profile.json)
-and install Python/pytest through your repository's normal setup:
-
-```shell
-fixlab test --runner python --yes
-```
-
-Python-only profiles explicitly disable browser automation; browser gates are
-skipped, never reported as passed. Runner exit codes determine the structured
-result; framework-specific report parsing, mobile runners, CI merge gates, and
-Microsoft 365 distribution are not part of this foundation.
-
-## At a glance
-
-| | |
-| --- | --- |
-| **Use cases** | Bug fixes, small enhancements, pull-request validation, and focused Playwright validation |
-| **Primary scope** | React frontends with .NET backends |
-| **Execution** | Local developer or registered runner machine |
-| **Runtimes** | Agency Copilot or GitHub Copilot CLI |
-| **Output** | Test results, logs, screenshots, blockers, risks, and a review-ready pull request |
-| **Safety model** | Repository-owned configuration, isolated worktrees, human-controlled sensitive actions |
+The first command plans; `--yes` runs directly without an AI session,
+dependency installation, or shell expansion. Paths are repository-relative.
+See the [Python/pytest profile](examples/python-repository-profile.json) for
+non-browser projects; browser gates are explicitly skipped, not passed.
+Mobile runners and framework-specific report parsing are not included.
 
 ## Get started
 
 ### 1. Install a supported runtime
 
-Agency is the default compatibility runtime:
+Install and authenticate Agency (the default):
 
 ```shell
 agency --version
@@ -104,26 +70,20 @@ fixlab doctor
 fixlab dashboard
 ```
 
-On Windows, when Node/npm command resolution may be inconsistent, use the
-plan-first bootstrap from a FixLab clone:
+On Windows, a plan-first bootstrap is also available from a FixLab clone:
 
 ```powershell
 pwsh -File scripts/install-fixlab.ps1 -Repository C:\path\to\application
 pwsh -File scripts/install-fixlab.ps1 -Repository C:\path\to\application -Yes
 ```
 
-The bootstrap discovers NVM for Windows, honors an exact repository Node pin,
-tests a real npm operation, and invokes the selected `npm.cmd` by absolute
-path. It never installs Node unless `-InstallNode` is also supplied.
-
-`fixlab init` adds the repository profile, packaged prompt commands, and the
-`fixlab-autofix` Visual Studio Code agent without overwriting existing files.
-`fixlab dashboard` starts the local loopback dashboard and opens it in the
-system browser.
+The bootstrap checks Node/npm and honors repository Node pins; installing
+Node requires `-InstallNode`. `fixlab init` adds the profile, prompt commands,
+and Visual Studio Code agent without overwriting existing files.
+`fixlab dashboard` opens the local loopback dashboard.
 
 FixLab is not yet published to the public npm registry or merged into the
-official GitHub Copilot plugin marketplace. Until marketplace review is
-complete, install it directly from this GitHub repository.
+official GitHub Copilot plugin marketplace; install directly from GitHub.
 
 ### 3. Start with validation-only mode
 
@@ -137,48 +97,27 @@ fixlab authenticate
 fixlab validate --pr 123
 ```
 
-See the [installation guide](docs/installation.md),
-[getting-started guide](docs/getting-started.md), and
-[repository onboarding guide](docs/repository-onboarding.md) for complete
-setup instructions.
+For complete setup, see [Installation](docs/installation.md),
+[Getting started](docs/getting-started.md), and
+[Repository onboarding](docs/repository-onboarding.md).
 
 ## How it works
 
-```text
-Bug, enhancement, or pull request
-              |
-              v
-      Repository profile
-              |
-              v
- Intake -> Diagnosis -> Isolation -> Fix or validation
-              |
-              v
- Tests -> Local applications -> Browser journey
-              |
-              v
- Evidence, risks, and pull-request outcome
-```
+**Intake -> Diagnosis -> Isolated fix or validation -> Tests -> Browser journey -> Evidence and PR**
 
 Every required stage must pass or be explicitly recorded as skipped with a
 visible risk. FixLab never reports a skipped or timed-out gate as successful.
 
 ## What FixLab provides
 
-- **Repository-aware diagnosis** that reads project instructions, inspects the
-  effective diff, and focuses on relevant symbols and tests.
-- **Isolated execution** using a dedicated Git worktree, owned ports, logs, and
-  child processes.
-- **Focused validation** through repository-defined lint, test, type-check,
-  build, API, and browser commands.
-- **Early draft pull requests** that become visible after focused regression
-  checks while independent builds and browser validation continue.
-- **Playwright evidence** including measurable assertions, screenshots,
-  traces, failures, and explicit data-source behavior.
-- **Resumable workflows** for authentication, genuine blockers, manual
-  validation, and focused follow-up instructions.
-- **Pull-request readiness** based on completed gates, effective-diff review,
-  remaining risks, and preserved evidence.
+- **Repository-aware, isolated changes:** project instructions, scoped diagnosis,
+  dedicated worktrees, and owned processes.
+- **Focused validation:** repository-defined tests, builds, API checks, and
+  Playwright journeys with assertions, screenshots, traces, and explicit results.
+- **Early draft PRs:** publish after focused regression checks while independent
+  validation continues; readiness depends on completed gates and reviewed risks.
+- **Resumable workflows:** handle sign-in, blockers, manual validation, and
+  follow-up instructions without restarting the investigation.
 
 FixLab supports three primary modes:
 
@@ -188,20 +127,10 @@ FixLab supports three primary modes:
 | **Validate only** | Verify an existing change or pull request without modifying source |
 | **Playwright validation only** | Run the shortest browser-focused path and preserve browser evidence |
 
-Example requests:
-
-- "Validate pull request 123 without changing it."
-- "Reproduce this frontend defect and capture evidence."
-- "Find the smallest safe fix and run the affected tests."
-- "Start the React and .NET applications and test this browser journey."
-- "Prepare a pull request with the validation evidence."
-
 ## Safe by design
 
 - Application-specific behavior remains in the application repository.
 - Local services bind to `127.0.0.1`.
-- Playwright runs on the developer or runner machine, not a shared FixLab
-  server.
 - Only FixLab-owned processes and artifact directories may be stopped or
   removed.
 - Credentials, browser state, private endpoints, and customer data are never
@@ -213,22 +142,10 @@ Read the complete [security model](docs/security.md).
 
 ## Current availability
 
-The current GitHub release is **v0.6.1**. It includes:
-
-- The dependency-free FixLab CLI.
-- An Agent Plugins 1.0 package for GitHub Copilot CLI.
-- An Agency-compatible agent.
-- A single-user local dashboard.
-- Repository onboarding templates and React/.NET examples.
-- Manual and Azure DevOps work-item intake.
-- Focused validation, browser evidence, queueing, metrics, and recovery.
-
-The dashboard is local and bound to `127.0.0.1`. FixLab does not currently
-provide a hosted multi-user broker, shared dashboard, or managed runner
-service. Detailed queue, intake, caching, metrics, authentication, runtime, and
-evidence behavior is documented in
-[Architecture](docs/architecture.md) and
-[Getting started](docs/getting-started.md).
+FixLab includes a dependency-free CLI, compatible runtime agents, a local
+single-user dashboard, manual/ADO intake, and onboarding templates.
+It does not provide a hosted multi-user broker, shared dashboard, or managed
+runner service. See [Architecture](docs/architecture.md) for operational details.
 
 ## Develop FixLab
 
@@ -268,9 +185,15 @@ copilot --plugin-dir . --agent fixlab:fixlab
 | [Releasing](docs/releasing.md) | GitHub release, marketplace, and npm publishing |
 | [AI-readiness engineering](docs/ai-readiness.md) | Repository evaluation and maintenance loop |
 
-Versioned behavior contracts are in
-[`specs/v1`](specs/v1), and a generic repository profile is available at
-[`templates/repository-profile.json`](templates/repository-profile.json).
+See [`specs/v1`](specs/v1) for versioned contracts and
+[`templates/repository-profile.json`](templates/repository-profile.json)
+for a generic profile.
+
+## Credits
+
+**Author:** Monalisa Biswal
+
+**Advisory:** Heheng Li, Krishna Ankam
 
 ---
 
