@@ -175,6 +175,108 @@ const targetEnvironmentSelect = document.querySelector(
 );
 const browserTargetSelect = document.querySelector("#browser-target");
 let browserTargets = [];
+const liveAccessForm = document.querySelector("#live-access-form");
+const liveAccessEnvironments = document.querySelector("#live-access-environments");
+const liveAccessSave = document.querySelector("#live-access-save");
+const liveAccessMessage = document.querySelector("#live-access-message");
+let liveAccessRevision = null;
+
+function renderBrowserSettings(settings) {
+  liveAccessRevision = settings.revision;
+  liveAccessEnvironments.replaceChildren();
+  for (const environment of ["dev", "sit", "uat"]) {
+    const target = settings.targets.find((entry) => entry.environment.toLowerCase() === environment);
+    const scope = settings.writeScopes[environment];
+    const fieldset = document.createElement("fieldset");
+    fieldset.dataset.environment = environment;
+    fieldset.dataset.targetId = target?.id ?? "";
+    fieldset.dataset.methods = JSON.stringify(scope?.methods ?? ["POST", "PUT", "PATCH"]);
+    const legend = document.createElement("legend");
+    legend.textContent = environment.toUpperCase();
+    fieldset.append(legend);
+    const appendControl = (caption, control, name) => {
+      control.id = `live-${environment}-${name}`;
+      control.dataset.field = name;
+      const label = document.createElement("label");
+      label.htmlFor = control.id;
+      label.textContent = caption;
+      fieldset.append(label, control);
+    };
+    const url = document.createElement("input");
+    url.type = "url";
+    url.maxLength = 2000;
+    url.placeholder = "https://app.environment.example.test";
+    url.value = target?.url ?? "";
+    appendControl(`${environment.toUpperCase()} live UI address`, url, "url");
+    const access = document.createElement("select");
+    access.append(new Option("Read-only", "read-only"), new Option("Allow updates", "updates"));
+    access.value = scope?.enabled ? "updates" : "read-only";
+    appendControl(`${environment.toUpperCase()} test access`, access, "access");
+    const bases = document.createElement("textarea");
+    bases.rows = 3;
+    bases.maxLength = 16000;
+    bases.placeholder = "https://api.environment.example.test/v1/";
+    bases.value = (scope?.baseUrls ?? []).join("\n");
+    appendControl(`${environment.toUpperCase()} approved API bases (one per line)`, bases, "bases");
+    const updateRequired = () => {
+      url.required = access.value === "updates";
+      bases.required = access.value === "updates";
+    };
+    access.addEventListener("change", updateRequired);
+    updateRequired();
+    const methods = document.createElement("p");
+    methods.className = "guidance";
+    methods.textContent = `Update methods: ${JSON.parse(fieldset.dataset.methods).join(", ")}. Requests outside these API bases remain blocked. Leave an unused environment blank.`;
+    fieldset.append(methods);
+    liveAccessEnvironments.append(fieldset);
+  }
+  liveAccessSave.disabled = false;
+}
+
+async function refreshBrowserSettings() {
+  liveAccessSave.disabled = true;
+  try {
+    renderBrowserSettings(await fetchJson("/api/browser-settings"));
+    liveAccessMessage.textContent = "Settings loaded. Changes apply only after saving.";
+    liveAccessMessage.className = "guidance";
+  } catch (error) {
+    liveAccessMessage.textContent = error.message;
+    liveAccessMessage.className = "error";
+  }
+}
+
+liveAccessForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const fieldsets = [...liveAccessEnvironments.querySelectorAll("fieldset")];
+  const environments = fieldsets.map((fieldset) => ({
+    environment: fieldset.dataset.environment,
+    targetId: fieldset.dataset.targetId,
+    url: fieldset.querySelector('[data-field="url"]').value.trim(),
+    allowUpdates: fieldset.querySelector('[data-field="access"]').value === "updates",
+    baseUrls: fieldset.querySelector('[data-field="bases"]').value.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
+    methods: JSON.parse(fieldset.dataset.methods)
+  }));
+  liveAccessSave.disabled = true;
+  fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
+  try {
+    const settings = await fetchJson("/api/browser-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: liveAccessRevision, environments })
+    });
+    renderBrowserSettings(settings);
+    liveAccessMessage.textContent = "Live-test settings saved for this repository. Future runs and retries use this access without another permission prompt.";
+    liveAccessMessage.className = "guidance";
+    await refresh();
+  } catch (error) {
+    liveAccessMessage.textContent = error.message;
+    liveAccessMessage.className = "error";
+  } finally {
+    fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+    liveAccessSave.disabled = false;
+  }
+});
+document.querySelector("#live-access-reload").addEventListener("click", refreshBrowserSettings);
 
 browserTargetSelect.addEventListener("change", () => {
   const target = browserTargets.find((entry) => entry.id === browserTargetSelect.value);
@@ -333,7 +435,7 @@ function renderReadiness(readiness) {
     new Option("Match supplied test URL (otherwise local)", ""),
     new Option("Local frontend", "local"),
     ...browserTargets.map((target) => new Option(
-      `${target.environment.toUpperCase()} live site (${new URL(target.url).hostname})`, target.id
+      `${target.environment.toUpperCase()} live site (${new URL(target.url).hostname}; ${target.writeMode === "approved-write" ? "updates allowed" : "read-only"})`, target.id
     ))
   );
   if (selectedTarget && selectedTarget !== "local" &&
@@ -1465,7 +1567,13 @@ jobInputSubmit.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: jobInputAction.value,
-        details
+        details,
+        ...(["retry", "continue"].includes(jobInputAction.value) &&
+          browserTargetSelect.value && (browserTargetSelect.value !== activeJob?.browserTarget ||
+            (targetEnvironmentSelect.value && targetEnvironmentSelect.value !== activeJob?.targetEnvironment)) ? {
+            browserTarget: browserTargetSelect.value,
+            targetEnvironment: targetEnvironmentSelect.value
+          } : {})
       })
     });
     jobInputDetails.value = "";
@@ -1649,6 +1757,7 @@ refreshMetrics();
 refreshPlaywrightStatus();
 refreshPlaywrightEvidence();
 refreshOnboarding();
+refreshBrowserSettings();
 setInterval(refresh, 1000);
 setInterval(refreshMetrics, 5000);
 setInterval(refreshPlaywrightStatus, 5000);

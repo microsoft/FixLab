@@ -3,12 +3,14 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync
 } from "node:fs";
 import { createServer } from "node:http";
@@ -41,10 +43,13 @@ import {
 } from "./testing.js";
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import {
+  browserTargetWriteMode,
   configuredBrowserTargets,
+  configuredBrowserWriteScopes,
   configuredValidationEnvironments,
   matchSuppliedBrowserTarget,
   selectedBrowserTarget,
+  updateBrowserSettings,
   validateTargetEnvironment
 } from "./browser-targets.js";
 export { configuredValidationEnvironments, validateTargetEnvironment } from "./browser-targets.js";
@@ -99,6 +104,11 @@ const mutationModes = new Set([
   "profile-defined"
 ]);
 const browserRecoveryGuidance = "- Check the supplied scenario's application URL before startup. The browser application target and backend environment are separate: never replace a required live site with localhost. Use only a profile-approved target; block with the missing target when it cannot be selected safely.\n- Check the selected target's authentication state before proof or tests. Missing or expired state requires the profile-defined interactive authentication command, not another proof using missing state. Give that helper its full bounded sign-in window. Keep its browser and required FixLab-owned frontend open while sign-in or recovery is pending; do not kill them at a shorter generic command timeout, close user-owned browsers, or repeatedly rerun unchanged authentication failures. A closed browser or timed-out proof remains blocked, never passed.";
+function browserWriteGuidance(target) {
+  return browserTargetWriteMode(target) === "approved-write"
+    ? `Updates are approved only within dataSafety.browserWrites.${target.environment.toLowerCase()} API bases and methods. Use FIXLAB_BROWSER_WRITE_MODE=approved-write. Do not write to another environment, production, an undeclared API, or use DELETE. Read-only validation protects source and configuration, not these explicitly approved test updates.`
+    : "Keep business operations read-only (FIXLAB_BROWSER_WRITE_MODE=none). No record creation, updates, submission or deletion is approved.";
+}
 const profileRelativePath = join(
   ".github",
   "fixlab",
@@ -288,6 +298,15 @@ function configuredTestSynthesis(profile) {
       configuration?.requireScenarioEvidence !== false,
     reported: false,
     scenario: ""
+  };
+}
+
+function targetTestEvidence(profile, target) {
+  const mutationMode = browserTargetWriteMode(target);
+  return {
+    ...configuredTestSynthesis(profile),
+    source: mutationMode === "approved-write" ? "non-production-approved" : "non-production-read-only",
+    mutationMode
   };
 }
 
@@ -617,7 +636,7 @@ export function inspectRepository(repository) {
       profilePath,
       environments: configuredValidationEnvironments(profile),
       browserTargets: Object.entries(configuredBrowserTargets(profile, resolvedRepository))
-        .map(([id, target]) => ({ id, environment: target.environment, url: target.url })),
+        .map(([id, target]) => ({ id, environment: target.environment, url: target.url, writeMode: browserTargetWriteMode(target) })),
       testRunners: runners.map(({ id, framework }) => ({ id, framework })),
       profileName:
         typeof profile.name === "string" && profile.name.trim()
@@ -712,7 +731,7 @@ export function buildJobPrompt({
 - Focused tests, type-checks, and builds still run locally unless the repository profile explicitly defines otherwise.`
     : "- No environment override was selected. Use the repository profile's safe default and never select production.";
   const applicationGuidance = browserTarget
-    ? `- Application target: ${browserTarget.url} (${browserTarget.id}). Validate only this deployed site using FIXLAB_BROWSER_TARGET=${browserTarget.id} and FIXLAB_TARGET_ENVIRONMENT=${browserTarget.environment}. Do not start local applications, use localhost, copy local authentication, or claim unpublished changes were tested. Keep hosted-site operations read-only.`
+    ? `- Application target: ${browserTarget.url} (${browserTarget.id}). Validate only this deployed site using FIXLAB_BROWSER_TARGET=${browserTarget.id} and FIXLAB_TARGET_ENVIRONMENT=${browserTarget.environment}. Do not start local applications, use localhost, copy local authentication, or claim unpublished changes were tested. ${browserWriteGuidance(browserTarget)}`
     : "- Application target: the profile-defined local frontend. Set FIXLAB_BROWSER_TARGET=local. Do not use it as an implicit substitute for a live URL required by the supplied scenario.";
   const testDataGuidance =
     targetEnvironment &&
@@ -1976,7 +1995,7 @@ User action: ${action}
 User input:
 ${details}
 ${job.browserTarget && job.browserTarget !== "local"
-  ? `Application target: ${job.browserTarget}. Use only its profile-approved deployed origin with FIXLAB_BROWSER_TARGET=${job.browserTarget} and FIXLAB_TARGET_ENVIRONMENT=${job.targetEnvironment}. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Keep operations read-only.`
+  ? `Application target: ${job.browserTarget}. Use only its profile-approved deployed origin with FIXLAB_BROWSER_TARGET=${job.browserTarget} and FIXLAB_TARGET_ENVIRONMENT=${job.targetEnvironment}. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use the current profile's explicit update scope, not stale mutation guidance.`
   : "Application target: the profile-defined local frontend (FIXLAB_BROWSER_TARGET=local)."}
 ${job.stageInputsRefreshed ? `Previous stage input paths expired. Use these regenerated policy references instead:\n${testingStageGuidance(job.stageInputs)}` : ""}
 
@@ -2075,6 +2094,8 @@ function playwrightAuthenticationConfig(repository, job) {
     )
   );
   environment.FIXLAB_BROWSER_TARGET = target?.id ?? "local";
+  environment.FIXLAB_BROWSER_WRITE_MODE = "none";
+  environment.FIXLAB_ISSUE_DEV_WRITES = "0";
   if (target || selectedEnvironment) {
     environment.FIXLAB_TARGET_ENVIRONMENT = target?.environment ?? selectedEnvironment;
   }
@@ -2355,8 +2376,20 @@ export function createDashboardServer({
   function startJob(job, prompt, resume = false) {
     const profile = loadRepositoryProfile(resolvedRepository);
     const target = selectedBrowserTarget(profile, job.browserTarget, job.targetEnvironment, job.mode, resolvedRepository);
+    if (job.cacheContext && job.cacheContext.profileHash !== hash(readFileSync(join(resolvedRepository, profileRelativePath)))) {
+      job.cacheContext = createCacheContext(resolvedRepository, stateNamespace);
+      prompt += "\nThe repository profile changed. Re-read its current target and validation contract; do not reuse evidence whose scope changed.";
+    }
     if (target) {
-      prompt += `\nCurrent application target: ${target.url} (${target.id}, ${target.environment}). This target supersedes earlier local target/startup guidance for this job. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use FIXLAB_BROWSER_TARGET=${target.id} and FIXLAB_TARGET_ENVIRONMENT=${target.environment}, separate hosted authentication and read-only operations. Preserve all remaining authentication, data-safety and approval restrictions.`;
+      const mutationMode = browserTargetWriteMode(target);
+      const policyHash = hash(JSON.stringify(target));
+      if (job.testEvidence.mutationMode !== mutationMode ||
+          (job.testEvidence.reported && job.browserPolicyHash !== policyHash)) {
+        job.testEvidence = targetTestEvidence(profile, target);
+        job.stages["live-test"] = { status: "pending", message: "Live-test access changed; earlier mutation evidence is invalid." };
+      }
+      job.browserPolicyHash = policyHash;
+      prompt += `\nCurrent application target: ${target.url} (${target.id}, ${target.environment}). This target and its current update scope supersede earlier target, startup and mutation guidance for this job. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use FIXLAB_BROWSER_TARGET=${target.id} and FIXLAB_TARGET_ENVIRONMENT=${target.environment} with separate hosted authentication. ${browserWriteGuidance(target)} Preserve all remaining authentication, data-safety and approval restrictions.`;
       if (profile.browserAutomation?.authentication?.required &&
           !playwrightAuthenticationStatus(resolvedRepository, playwrightConnection, job).ready) {
         prompt += "\nThe selected live site's authentication state is missing. Before any proof or test, run the profile-defined interactive authentication command with the selected target and environment. Allow its full bounded sign-in/MFA window; do not run a proof that restores missing state, copy localhost state, or close the sign-in browser early.";
@@ -2416,6 +2449,7 @@ export function createDashboardServer({
       resume,
       environment: {
         FIXLAB_BROWSER_TARGET: job.browserTarget ?? "local",
+        FIXLAB_BROWSER_WRITE_MODE: browserTargetWriteMode(target),
         ...(job.targetEnvironment ? { FIXLAB_TARGET_ENVIRONMENT: job.targetEnvironment } : {})
       },
       onOutput(stream, text) {
@@ -2536,6 +2570,52 @@ export function createDashboardServer({
         metrics: summarizeMetrics(metricsRecords, period),
         warning: metricsWarning
       });
+      return;
+    }
+
+    if (["GET", "POST"].includes(request.method) && requestUrl.pathname === "/api/browser-settings") {
+      try {
+        const profilePath = resolveContainedPath(resolvedRepository, profileRelativePath, "repository profile", { mustExist: true });
+        const current = readFileSync(profilePath, "utf8");
+        let profile = JSON.parse(current);
+        if (request.method === "POST") {
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test access." });
+            return;
+          }
+          if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+            throw new Error("Content-Type must be application/json");
+          }
+          const body = await readJsonBody(request);
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test access." });
+            return;
+          }
+          if (typeof body.revision !== "string" || body.revision !== hash(current) ||
+              readFileSync(profilePath, "utf8") !== current) {
+            sendJson(response, 409, { error: "Repository settings changed. Reload live-test settings before saving." });
+            return;
+          }
+          if (lstatSync(profilePath).isSymbolicLink()) { throw new Error("Live-test settings cannot replace a linked profile."); }
+          profile = updateBrowserSettings(profile, body.environments, resolvedRepository);
+          const temporaryPath = `${profilePath}.${randomUUID()}.tmp`;
+          const contents = `${JSON.stringify(profile, null, 2)}\n`;
+          writeFileSync(temporaryPath, contents, { flag: "wx", mode: 0o600 });
+          try { renameSync(temporaryPath, profilePath); }
+          finally { if (existsSync(temporaryPath)) { unlinkSync(temporaryPath); } }
+        }
+        const targets = Object.entries(configuredBrowserTargets(profile, resolvedRepository)).map(
+          ([id, target]) => ({ id, environment: target.environment, url: target.url })
+        );
+        sendJson(response, 200, {
+          revision: hash(readFileSync(profilePath)),
+          targets,
+          writeScopes: configuredBrowserWriteScopes(profile),
+          saved: request.method === "POST"
+        });
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+      }
       return;
     }
 
@@ -2815,6 +2895,26 @@ export function createDashboardServer({
         });
         return;
       }
+      if (!running && ["retry", "continue"].includes(action) && body.browserTarget === undefined &&
+          currentJob.mode === "playwright-only" && currentJob.browserTarget &&
+          currentJob.browserTarget !== "local") {
+        const change = /^(?:use|switch to|change to)\s+(dev|sit|uat)(?:\s+live(?:\s+(?:site|ui))?)?[.!]?$/iu.exec(details);
+        if (change) {
+          try {
+            const profile = loadRepositoryProfile(resolvedRepository);
+            const matches = Object.entries(configuredBrowserTargets(profile, resolvedRepository))
+              .filter(([, target]) => target.environment.toLowerCase() === change[1].toLowerCase());
+            if (matches.length !== 1) {
+              throw new Error("Configure or explicitly select one approved live application for the requested environment in FixLab Settings.");
+            }
+            body.browserTarget = matches[0][0];
+            body.targetEnvironment = matches[0][1].environment;
+          } catch (error) {
+            sendJson(response, 400, { error: error.message });
+            return;
+          }
+        }
+      }
       if (body.browserTarget !== undefined) {
         if (running || !["retry", "continue"].includes(action)) {
           sendJson(response, 409, { error: "Application targets can change only when resuming an idle job." });
@@ -2839,8 +2939,7 @@ export function createDashboardServer({
             currentJob.stages["live-test"] = { status: "pending", message: "Earlier target evidence cannot prove this application." };
             currentJob.testEvidence = configuredTestSynthesis(profile);
             if (target) {
-              currentJob.testEvidence.source = "non-production-read-only";
-              currentJob.testEvidence.mutationMode = "none";
+              currentJob.testEvidence = targetTestEvidence(profile, target);
             }
           }
         } catch (error) {
@@ -3020,11 +3119,9 @@ export function createDashboardServer({
       }
       const manualLiveTestUrl =
         repositoryProfile.applications?.frontend?.healthUrl ?? "";
-      const testEvidence = configuredTestSynthesis(repositoryProfile);
-      if (hostedTarget) {
-        testEvidence.source = "non-production-read-only";
-        testEvidence.mutationMode = "none";
-      }
+      const testEvidence = hostedTarget
+        ? targetTestEvidence(repositoryProfile, hostedTarget)
+        : configuredTestSynthesis(repositoryProfile);
       const configuredBranchNaming =
         repositoryProfile.pullRequests?.branchNaming ??
         repositoryProfile.pullRequest?.branchNaming;

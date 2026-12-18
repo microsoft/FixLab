@@ -33,7 +33,7 @@ import {
   normalizeTestingInput
 } from "../dashboard/testing.js";
 import { storeScreenshots } from "../dashboard/intake.js";
-import { configuredBrowserTargets } from "../dashboard/browser-targets.js";
+import { configuredBrowserTargets, configuredBrowserWriteScopes, updateBrowserSettings } from "../dashboard/browser-targets.js";
 
 const packageRoot = new URL("..", import.meta.url).pathname.replace(
   /^\/([A-Za-z]:)/,
@@ -2344,6 +2344,105 @@ test("live-site configuration rejects unsafe origins and overlapping or escaping
       assert.throws(() => configuredBrowserTargets(profile, repository));
     }
   } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("saved live-test settings preserve target contracts and reject unsafe update scopes", () => {
+  const repository = createRepository();
+  const profile = validProfile();
+  const rows = ["dev", "sit", "uat"].map((environment) => ({
+    environment, url: `https://app.${environment}.example.test`,
+    allowUpdates: true, baseUrls: [`https://api.example.test/${environment}/v1`],
+    methods: ["POST", "PUT", "PATCH"]
+  }));
+  try {
+    const saved = updateBrowserSettings(profile, rows, repository);
+    assert.equal(profile.browserAutomation.targets, undefined, "save must not mutate the loaded profile");
+    assert.ok(saved.environments.includes("uat"));
+    for (const [id, target] of Object.entries(configuredBrowserTargets(saved, repository))) {
+      assert.equal(target.writeScope.enabled, true);
+      assert.deepEqual(Object.keys(saved.browserAutomation.targets[id]), ["environment", "url", "statusPaths"]);
+    }
+    const invalidScopes = [
+      { dev: { enabled: true, baseUrls: [], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["http://api.example.test/dev/"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.example.test/dev/%2e%2e/sit/"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.example.test/dev/"], methods: ["DELETE"] } },
+      { prod: { enabled: true, baseUrls: ["https://api.example.test/"], methods: ["POST"] } },
+      {
+        dev: { enabled: true, baseUrls: ["https://api.example.test/v1"], methods: ["POST"] },
+        sit: { enabled: true, baseUrls: ["https://api.example.test/v1/nested"], methods: ["POST"] }
+      }
+    ];
+    for (const scopes of invalidScopes) {
+      const invalid = structuredClone(saved);
+      invalid.browserAutomation.dataSafety.browserWrites = scopes;
+      assert.throws(() => configuredBrowserWriteScopes(invalid));
+    }
+    const unsafe = structuredClone(saved);
+    delete unsafe.browserAutomation.targets;
+    delete unsafe.browserAutomation.dataSafety.productionAllowed;
+    assert.throws(() => configuredBrowserWriteScopes(unsafe));
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("live-test access persists with revision checks and is reapplied on explicit environment retries", async () => {
+  const repository = createGitRepository();
+  const executions = [];
+  let running = false;
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    executions.push(input);
+    input.onOutput("stdout", "FIXLAB_STAGE|live-test|blocked|Synthetic prerequisite.\n");
+    return { completion: running ? new Promise(() => {}) : Promise.resolve({ code: 0 }), terminate() {} };
+  });
+  const post = (path, body) => jsonRequest(url, path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  try {
+    const initial = await jsonRequest(url, "/api/browser-settings");
+    assert.equal(initial.response.status, 200);
+    assert.equal(initial.body.authentication, undefined);
+    const environments = ["dev", "sit", "uat"].map((environment) => ({
+      environment, url: `https://app.${environment}.example.test`, allowUpdates: true,
+      baseUrls: [`https://api.example.test/${environment}/v1/`]
+    }));
+    const saved = await post("/api/browser-settings", { revision: initial.body.revision, environments });
+    assert.equal(saved.response.status, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.saved, true);
+    assert.equal((await post("/api/browser-settings", { revision: initial.body.revision, environments })).response.status, 409);
+    const disk = JSON.parse(readFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), "utf8"));
+    assert.equal(disk.browserAutomation.dataSafety.browserWrites.sit.enabled, true);
+    const submitted = await post("/api/jobs", {
+      request: "Validate a deployed update.", mode: "playwright-only", browserTarget: "hosted-sit"
+    });
+    assert.equal(submitted.response.status, 202);
+    assert.equal(submitted.body.job.testEvidence.mutationMode, "approved-write");
+    assert.equal(executions[0].environment.FIXLAB_BROWSER_WRITE_MODE, "approved-write");
+    assert.match(stagePrompt(executions[0].prompt), /dataSafety.browserWrites.sit/);
+    assert.match(executions[0].prompt, /Do not edit files, create commits/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const disabled = await post("/api/browser-settings", {
+      revision: saved.body.revision,
+      environments: environments.map((row) => ({ ...row, allowUpdates: false }))
+    });
+    assert.equal(disabled.response.status, 200);
+    running = true;
+    const retried = await post("/api/job/input", { action: "retry", details: "use dev" });
+    assert.equal(retried.response.status, 202, JSON.stringify(retried.body));
+    assert.equal(retried.body.job.id, submitted.body.job.id);
+    assert.equal(retried.body.job.browserTarget, "hosted-dev");
+    assert.equal(retried.body.job.targetEnvironment, "dev");
+    assert.equal(retried.body.job.testEvidence.mutationMode, "none");
+    assert.equal(executions[1].environment.FIXLAB_BROWSER_WRITE_MODE, "none");
+    assert.match(executions[1].prompt, /repository profile changed/);
+    assert.equal((await post("/api/browser-settings", {
+      revision: disabled.body.revision, environments
+    })).response.status, 409);
+  } finally {
+    await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
   }
 });

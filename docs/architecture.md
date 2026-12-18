@@ -60,13 +60,28 @@ Application targets are separate from backend environments. Browser-only jobs
 can select an approved non-production HTTPS origin in
 `browserAutomation.targets`, or match one approved origin named in supplied
 testing material. Multiple matches require explicit selection; an environment
-mismatch blocks rather than falling back to localhost. Hosted validation is
-read-only, skips local application startup, and cannot prove unpublished code.
+mismatch blocks rather than falling back to localhost. Hosted validation skips
+local application startup and cannot prove unpublished code. Source and
+configuration remain read-only. Business operations default to read-only;
+Settings can explicitly approve POST/PUT/PATCH within saved DEV/SIT/UAT API
+prefixes. Production and DELETE are not granted.
 Each target has separate repository-contained authentication paths. Both the
 executor and dashboard sign-in helper receive the selected target and
 environment. Retrying against another target invalidates earlier browser
 evidence. Interactive sign-in must receive its full bounded helper window
 without prematurely closing its browser or required owned frontend.
+
+The loopback-only `/api/browser-settings` endpoint saves access in
+`browserAutomation.dataSafety.browserWrites`, preserving raw target schemas.
+Saves require a current profile revision and no active job or sign-in.
+Repository helpers must independently validate the saved prefixes against the
+selected environment's actual API configuration, and require
+`FIXLAB_BROWSER_WRITE_MODE=approved-write` before permitting updates.
+Authentication always receives `FIXLAB_BROWSER_WRITE_MODE=none`.
+Changed access invalidates affected browser evidence and profile-bound cache
+context; retries use current settings. Explicit target selections, or standalone
+commands such as `use dev` on a blocked hosted job, change the target without
+guessing from arbitrary test data. Ambiguous or unconfigured targets block.
 
 The packaged dashboard is a dependency-free, single-user local implementation.
 It binds to `127.0.0.1`, reads the selected repository profile, invokes the

@@ -76,6 +76,20 @@
         </div>
       </section>
 
+      <section id="live-test-settings" class="panel" data-area="settings-view">
+        <div class="section-heading">
+          <h2>Live-test access</h2>
+          <button id="live-access-reload" type="button">Reload settings</button>
+        </div>
+        <p class="guidance">Configure DEV, SIT and UAT here. Choose read-only checks or allow record updates within explicit API bases. These settings are saved for this repository and reused on future runs and retries, without a permission prompt for each test.</p>
+        <p class="guidance">Updates allow only the displayed POST, PUT and PATCH methods. Production and DELETE are not enabled. Repository browser helpers must enforce the selected environment and API scope; saving settings does not rewrite incompatible tests.</p>
+        <form id="live-access-form">
+          <div id="live-access-environments"></div>
+          <button id="live-access-save" type="submit" disabled>Save live-test settings</button>
+        </form>
+        <p id="live-access-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
+
       <section class="panel" data-area="settings-view">
         <div class="section-heading">
           <h2>Repository onboarding</h2>

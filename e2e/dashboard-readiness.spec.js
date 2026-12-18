@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
@@ -206,6 +206,35 @@ test("dashboard opens a light chat workspace and preserves drafts across navigat
   await expect(draft).toHaveValue("Keep this draft when inspecting repository settings.");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(errors).toEqual([]);
+});
+
+test("live-test Settings save explicit access and keep unsaved edits until reload", async ({ page }) => {
+  const original = JSON.parse(await (await page.request.get(`${baseUrl}/api/browser-settings`)).text());
+  try {
+    await page.goto(baseUrl);
+    await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "Live-test access", exact: true })).toBeVisible();
+    await page.getByLabel("DEV test access", { exact: true }).selectOption("updates");
+    await page.getByLabel("DEV approved API bases (one per line)", { exact: true }).fill("https://api.dev.example.test/v1/");
+    await page.getByRole("button", { name: "Save live-test settings", exact: true }).click();
+    await expect(page.locator("#live-access-message")).toContainText("saved for this repository");
+    const saved = await (await page.request.get(`${baseUrl}/api/browser-settings`)).json();
+    expect(saved.writeScopes.dev.enabled).toBe(true);
+    await page.getByLabel("DEV live UI address", { exact: true }).fill("https://unsaved.example.test");
+    await page.getByRole("button", { name: "Back to chat" }).click();
+    await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
+    await expect(page.getByLabel("DEV live UI address", { exact: true })).toHaveValue("https://unsaved.example.test");
+    await page.getByRole("button", { name: "Reload settings", exact: true }).click();
+    await expect(page.getByLabel("DEV live UI address", { exact: true })).toHaveValue("https://app.dev.example.test");
+    await expect(page.getByLabel("DEV test access", { exact: true })).toHaveValue("updates");
+    await page.setViewportSize({ width: 390, height: 844 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  } finally {
+    const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.browserAutomation.dataSafety.browserWrites = original.writeScopes;
+    writeFileSync(profilePath, JSON.stringify(profile));
+  }
 });
 
 test("dashboard exposes repository readiness through the running server", async ({

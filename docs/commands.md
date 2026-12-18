@@ -127,12 +127,30 @@ working directory, separate from local and other target state. The repository
 helper must honor `FIXLAB_BROWSER_TARGET` and `FIXLAB_TARGET_ENVIRONMENT` for
 both sign-in and testing; declaring a target does not rewrite existing helpers.
 
-Live-site runs are read-only and use the deployed application without local
-startup; they cannot prove unpublished changes. **Connections** signs in to
+Live-site runs use the deployed application without local startup and cannot
+prove unpublished changes. Source and configuration remain read-only.
+**Settings & usage → Live-test access** saves each DEV/SIT/UAT live UI address,
+read-only or update access, and approved HTTPS API bases. Unused environments
+may remain blank. Updates require explicit API bases and allow only POST, PUT
+and PATCH; production and deletion remain blocked. Saved access applies to
+future runs and retries without another permission prompt. Reload before
+overwriting settings changed elsewhere; saves wait until testing/sign-in ends.
+
+Settings are stored under `browserAutomation.dataSafety.browserWrites`, keyed
+by `dev`, `sit` or `uat`, with `enabled`, `baseUrls` and `methods`. Repository
+helpers must honor `FIXLAB_BROWSER_WRITE_MODE=approved-write` and validate
+those bases against the actual selected environment's configured APIs.
+Declaring settings alone does not retrofit a repository's request guard.
+Older helpers must stay read-only rather than silently accepting a new grant.
+
+**Connections** signs in to
 the selected target. Missing state requires interactive sign-in before proof
 or tests, with the helper's full bounded waiting window. A timeout is still a
 blocker, not a pass. Changing the application target when retrying invalidates
-earlier browser evidence.
+earlier browser evidence. Change **Application to test** before resuming, or
+send a standalone command such as `use dev` to a blocked live-test job when
+exactly one approved live target exists for that environment. No environment
+is inferred from arbitrary comments or test data.
 
 ## MCP server
 
