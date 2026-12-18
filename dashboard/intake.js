@@ -208,26 +208,29 @@ export function pruneArtifactDirectories(
   maxAgeMilliseconds = 7 * 24 * 60 * 60 * 1000
 ) {
   const artifactRoot = resolveArtifactRoot(repository);
-  if (!existsSync(artifactRoot)) {
-    return;
-  }
   const cutoff = Date.now() - maxAgeMilliseconds;
-  for (const name of readdirSync(artifactRoot)) {
-    if (!/^(?:\d{10,}-[a-f0-9]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(name)) {
-      continue;
+  for (const root of [artifactRoot, join(artifactRoot, "evidence")]) {
+    if (!existsSync(root)) { continue; }
+    if (lstatSync(root).isSymbolicLink()) {
+      throw new Error("job artifact storage cannot use symbolic links");
     }
-    const directory = join(artifactRoot, name);
-    try {
-      const details = lstatSync(directory);
-      if (
-        details.isDirectory() &&
-        !details.isSymbolicLink() &&
-        details.mtimeMs < cutoff
-      ) {
-        removeArtifactDirectory(directory);
+    for (const name of readdirSync(root)) {
+      if (!/^(?:\d{10,}-[a-f0-9]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(name)) {
+        continue;
       }
-    } catch {
-      // A concurrent cleanup may already have removed the directory.
+      const directory = join(root, name);
+      try {
+        const details = lstatSync(directory);
+        if (
+          details.isDirectory() &&
+          !details.isSymbolicLink() &&
+          details.mtimeMs < cutoff
+        ) {
+          removeArtifactDirectory(directory);
+        }
+      } catch {
+        // A concurrent cleanup may already have removed the directory.
+      }
     }
   }
 }

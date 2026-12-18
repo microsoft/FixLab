@@ -55,8 +55,12 @@ historical evidence as unavailable. Summary text omits sensitive details and
 URLs; raw retained logs remain under **Run details**. It does not reconstruct
 missing findings or claim agent-reported messages are independent runner proof.
 
-Selected-job controls provide **Hold**, **Resume held job**, **Stop / End**, and
-**Restart**. Holding a running job requests termination of only its owned
+Selected-job controls sit above the full **Jobs** list, apply only to the
+selected job, and show only currently valid actions: **Hold**, **Resume held
+job**, **Stop / End**, or **Restart**. Unavailable actions are hidden; valid
+actions are disabled while a request is pending. Selection and action visibility
+use existing local state, not an AI request.
+Holding a running job requests termination of only its owned
 executor and waits for exit before releasing the queue. A held job retains its
 session and available private inputs; resuming joins the waiting queue when
 another job is active. Stop/End preserves failed outcomes or records unfinished
@@ -78,8 +82,8 @@ comments, are not added to durable state; missing comments require resubmission.
 starting tests or making an AI call. Images open at their original dimensions;
 missing evidence is explicit. Capture windows exclude other jobs' screenshots
 while a job is held. Late responses from a previously selected job or repository
-cannot replace the current gallery. Evidence still comes only from the existing
-repository-owned, allowlisted artifact roots.
+cannot replace the current gallery. Evidence comes only from repository-owned,
+allowlisted artifact roots and the selected job's verified output folders.
 
 Optional ADO testing imports extend the same loader and Azure CLI token path
 as work-item intake, using the Test Plans 7.1 suite API and work-item fields.
@@ -309,7 +313,10 @@ Browser-only job options are rejected for that profile. Required non-browser
 checks still run and browser gates remain explicitly skipped.
 
 Runtime-reported input/output/cache usage is displayed per job. Missing runtime
-usage remains unavailable rather than an invented zero. Initial prompt bytes are
+usage remains unavailable rather than an invented zero. Both cache-only reports
+and reports including cache writes are accepted; omitted cache-write counts
+remain unknown. Reasoning subtotals are not added to output totals again.
+Initial prompt bytes are
 an independently measured payload size, not a tokenizer estimate or evidence of
 total savings. This release does not attribute usage to stages or select models.
 
@@ -361,10 +368,19 @@ authentication process and terminates that handle during clean shutdown.
 
 The loopback dashboard exposes a bounded, selected-job Playwright evidence
 gallery. It scans
-only repository-owned `test-results`, `playwright-report`, and `artifacts`
-directories below the configured browser working directory, ignores symbolic
-links and unsupported files, and serves at most 20 images or videos created
-after the selected job started. Images use the normal screenshot size limit;
+repository-owned `test-results`, `playwright-report`, and `artifacts`
+directories below the configured browser working directory, plus the selected
+job's private output and evidence folders. Retained captures live in
+`dashboard-artifacts/evidence/<job-id>` below the private artifact root,
+separate from temporary intake. Job-folder captures remain discoverable;
+generated uploaded intake images are excluded. Ending a job or closing the
+dashboard copies eligible legacy captures into its evidence folder before
+cleaning private inputs, preserving timestamps and failing explicitly if
+retention fails. Retained evidence uses the existing seven-day pruning policy.
+Viewing uses local files only, adds no AI call or test rerun, and does not
+expand job prompts. The viewer ignores symbolic links and unsupported files, and serves at most
+20 images or videos within the selected job's capture windows.
+Images use the normal screenshot size limit;
 WebM and MP4 videos are limited to 50 MiB each.
 Authentication-state paths are outside these allowlisted roots and are never
 displayed.

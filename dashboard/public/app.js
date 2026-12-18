@@ -221,10 +221,15 @@ function renderLifecycle(job) {
   const actionable = active && ["running", "blocked", "failed"].includes(job?.status);
   lifecyclePanel.hidden = !job || composingNewConversation;
   document.querySelector("#lifecycle-selection").textContent = job ? `Selected job: ${job.request.slice(0, 160)}` : "";
-  holdJobButton.disabled = lifecycleBusy || !(actionable || waiting);
-  resumeHeldJobButton.disabled = lifecycleBusy || !held || job?.status !== "held";
-  stopJobButton.disabled = lifecycleBusy || !(actionable || waiting || held);
-  restartJobButton.disabled = lifecycleBusy || !["passed", "failed", "blocked", "cancelled"].includes(job?.status) || held || waiting;
+  for (const [button, available] of [
+    [holdJobButton, actionable || waiting],
+    [resumeHeldJobButton, held && job?.status === "held"],
+    [stopJobButton, actionable || waiting || held],
+    [restartJobButton, ["passed", "failed", "blocked", "cancelled"].includes(job?.status) && !held && !waiting]
+  ]) {
+    button.hidden = !available;
+    button.disabled = lifecycleBusy || !available;
+  }
 }
 
 for (const [button, endpoint, confirmation] of [

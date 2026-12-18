@@ -221,6 +221,11 @@ test("historical job summaries show missing evidence honestly and fit mobile scr
   }));
   await page.goto(baseUrl);
   await page.getByRole("button", { name: job.request, exact: true }).click();
+  await page.getByRole("button", { name: "Jobs", exact: true }).click();
+  await expect(page.locator("#jobs-view #restart-job")).toBeVisible();
+  for (const id of ["hold-job", "resume-held-job", "stop-job"]) {
+    await expect(page.locator(`#${id}`)).toBeHidden();
+  }
   await page.getByRole("button", { name: "View summary", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Job summary", exact: true });
   await expect(dialog).toContainText("diagnosis: passed - Not recorded");
@@ -261,6 +266,7 @@ test("selected job lifecycle controls hold, resume, stop, and restart through th
   await new Promise((resolve) => local.server.listen(0, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${local.server.address().port}`;
   const confirm = async (id) => {
+    await page.getByRole("button", { name: "Jobs", exact: true }).click();
     page.once("dialog", (dialog) => dialog.accept());
     await page.locator(id).click();
   };
@@ -268,10 +274,20 @@ test("selected job lifecycle controls hold, resume, stop, and restart through th
     await page.goto(url);
     await page.locator("#request").fill("First UI lifecycle job");
     await page.locator("#start-button").click();
+    await expect(page.locator("#job-lifecycle")).toBeHidden();
+    await page.getByRole("button", { name: "Jobs", exact: true }).click();
+    expect(await page.locator("#job-lifecycle").evaluate((element) =>
+      Boolean(element.closest("#jobs-view")) &&
+      Boolean(element.compareDocumentPosition(document.querySelector("#queue-panel")) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
     await expect(page.locator("#hold-job")).toBeEnabled();
+    await expect(page.locator("#stop-job")).toBeVisible();
+    await expect(page.locator("#resume-held-job")).toBeHidden();
+    await expect(page.locator("#restart-job")).toBeHidden();
     await confirm("#hold-job");
     await expect(page.locator("#job-status")).toContainText("held");
     await expect(page.locator("#resume-held-job")).toBeEnabled();
+    await expect(page.locator("#hold-job")).toBeHidden();
+    await expect(page.locator("#restart-job")).toBeHidden();
     await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
     await expect(page.locator("#job-lifecycle")).toBeHidden();
     await page.locator("#request").fill("Second UI lifecycle job");
@@ -283,6 +299,9 @@ test("selected job lifecycle controls hold, resume, stop, and restart through th
     await page.getByRole("button", { name: "Second UI lifecycle job", exact: true }).click();
     await confirm("#stop-job");
     await expect(page.locator("#job-status")).toContainText("cancelled");
+    await expect(page.locator("#hold-job")).toBeHidden();
+    await expect(page.locator("#stop-job")).toBeHidden();
+    await expect(page.locator("#restart-job")).toBeVisible();
     const originalSecondId = runs[1].sessionId;
     await confirm("#restart-job");
     await expect(page.locator("#job-status")).toContainText("queued");

@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  copyFileSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -11,6 +12,7 @@ import {
   renameSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync
 } from "node:fs";
 import { createServer } from "node:http";
@@ -33,6 +35,7 @@ import {
   MAX_SCREENSHOTS,
   pruneArtifactDirectories,
   removeArtifactDirectory,
+  resolveArtifactRoot,
   storeScreenshots
 } from "./intake.js";
 import {
@@ -1027,17 +1030,17 @@ function parseTokenCount(value) {
 
 function parseUsageLine(line) {
   const match = line.match(
-    /Tokens\s+↑\s*([\d.]+\s*[kmb]?)\s+\(([\d.]+\s*[kmb]?)\s+cached,\s*([\d.]+\s*[kmb]?)\s+written\)\s+•\s+↓\s*([\d.]+\s*[kmb]?)/i
+    /Tokens\s+↑\s*([\d.]+\s*[kmb]?)\s+\(([\d.]+\s*[kmb]?)\s+cached(?:,\s*([\d.]+\s*[kmb]?)\s+written)?\)\s+•\s+↓\s*([\d.]+\s*[kmb]?)/i
   );
   if (!match) {
     return null;
   }
-  const values = match.slice(1).map(parseTokenCount);
-  if (values.some((value) => value === null)) {
+  const values = [match[1], match[2], match[4]].map(parseTokenCount);
+  const cacheWriteTokens = match[3] ? parseTokenCount(match[3]) : null;
+  if (values.some((value) => value === null) || (match[3] && cacheWriteTokens === null)) {
     return null;
   }
-  const [inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens] =
-    values;
+  const [inputTokens, cachedInputTokens, outputTokens] = values;
   return {
     inputTokens,
     cachedInputTokens,
@@ -1241,10 +1244,10 @@ function summarizeMetrics(records, period) {
     usageJobs: usageJobs.length,
     totalInputTokens,
     totalCachedInputTokens,
-    totalCacheWriteTokens: usageJobs.reduce(
+    totalCacheWriteTokens: usageJobs.every((record) => Number.isFinite(record.cacheWriteTokens)) ? usageJobs.reduce(
       (total, record) => total + record.cacheWriteTokens,
       0
-    ),
+    ) : null,
     totalOutputTokens: usageJobs.reduce(
       (total, record) => total + record.outputTokens,
       0
@@ -2180,17 +2183,45 @@ function playwrightAuthenticationStatus(repository, connection, job) {
   };
 }
 
-function playwrightArtifactRoots(repository) {
+function ownedJobArtifactDirectory(repository, jobId, evidence = false) {
+  if (typeof jobId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(jobId) || jobId === "evidence") {
+    throw new Error("Invalid job identifier for browser evidence");
+  }
+  const root = resolveArtifactRoot(repository);
+  const parents = [dirname(root), root];
+  if (evidence) { parents.push(join(root, "evidence")); }
+  const directory = join(parents.at(-1), jobId);
+  for (const path of [...parents, directory]) {
+    if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
+      throw new Error("Job browser evidence cannot use symbolic links");
+    }
+  }
+  return resolveContainedPath(root, relative(root, directory), "Job browser evidence");
+}
+
+function jobEvidenceDirectory(repository, jobId) {
+  return ownedJobArtifactDirectory(repository, jobId, true);
+}
+
+function playwrightArtifactRoots(repository, jobId, legacyOnly = false) {
+  const legacyRoot = { root: ownedJobArtifactDirectory(repository, jobId), label: "job-output", legacy: true };
+  if (legacyOnly) {
+    return existsSync(legacyRoot.root) ? [legacyRoot] : [];
+  }
   const configuration = playwrightAuthenticationConfig(repository);
-  return ["test-results", "playwright-report", "artifacts"]
+  const roots = ["test-results", "playwright-report", "artifacts"]
     .map((directory) =>
-      resolveContainedPath(
+      ({ root: resolveContainedPath(
         configuration.workingDirectory,
         directory,
         `Playwright artifact root ${directory}`
-      )
+      ), label: directory })
     )
-    .filter((directory) => existsSync(directory));
+    .concat([
+      { root: jobEvidenceDirectory(repository, jobId), label: "job-evidence" },
+      legacyRoot
+    ]);
+  return roots.filter(({ root }) => existsSync(root));
 }
 
 function collectPlaywrightArtifacts(root, directory = root, depth = 0) {
@@ -2254,15 +2285,30 @@ function collectPlaywrightArtifacts(root, directory = root, depth = 0) {
   return files;
 }
 
-function listPlaywrightArtifacts(repository, { since = null, windows = [] } = {}) {
-  return playwrightArtifactRoots(repository)
-    .flatMap((root) =>
+function artifactCaptureWindows(job, active = false) {
+  return (job.executionWindows?.length ? job.executionWindows : [
+    { start: job.startedAt, end: job.finishedAt }
+  ]).map((window) => ({
+    start: window.start,
+    end: window.end ?? (active ? null : job.finishedAt ?? job.lastActivityAt ?? job.createdAt)
+  }));
+}
+
+function listPlaywrightArtifacts(repository, { jobId, since = null, windows = [], legacyOnly = false } = {}) {
+  const artifacts = playwrightArtifactRoots(repository, jobId, legacyOnly)
+    .flatMap(({ root, label, legacy }) =>
       collectPlaywrightArtifacts(root)
+        .filter((artifact) => !legacy || !/^\d{2}-[a-f0-9]{16}\.(png|jpe?g|webp)$/i.test(artifact.relativePath))
         .map((artifact) => ({
           ...artifact,
-          relativePath: join(basename(root), artifact.relativePath)
+          legacy,
+          relativePath: join(label, artifact.relativePath)
         }))
-    )
+    );
+  const existingPaths = new Set(artifacts.filter((artifact) => !artifact.legacy).map((artifact) => artifact.path));
+  const evidenceDirectory = jobEvidenceDirectory(repository, jobId);
+  return artifacts
+    .filter((artifact) => !artifact.legacy || !existingPaths.has(join(evidenceDirectory, artifact.id, artifact.name)))
     .sort(
       (left, right) =>
         Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
@@ -2454,12 +2500,34 @@ export function createDashboardServer({
   }
 
   function retireJob(job) {
+    preserveJobEvidence(job);
     if (job.artifactDirectory) {
       removeArtifactDirectory(job.artifactDirectory);
       artifactDirectories.delete(job.artifactDirectory);
       job.artifactDirectory = null;
     }
     archiveJob(job);
+  }
+
+  function preserveJobEvidence(job) {
+    const artifacts = listPlaywrightArtifacts(resolvedRepository, {
+      jobId: job.id, since: job.startedAt ?? job.createdAt,
+      windows: artifactCaptureWindows(job), legacyOnly: true
+    });
+    const root = jobEvidenceDirectory(resolvedRepository, job.id);
+    for (const artifact of artifacts) {
+      const directory = resolveContainedPath(root, artifact.id, "Retained browser evidence");
+      if (existsSync(directory) && lstatSync(directory).isSymbolicLink()) {
+        throw new Error("Retained browser evidence cannot use symbolic links");
+      }
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const destination = resolveContainedPath(directory, artifact.name, "Retained browser evidence");
+      if (existsSync(destination) && lstatSync(destination).isSymbolicLink()) {
+        throw new Error("Retained browser evidence cannot use symbolic links");
+      }
+      copyFileSync(artifact.path, destination);
+      utimesSync(destination, new Date(artifact.updatedAt), new Date(artifact.updatedAt));
+    }
   }
 
   function lifecycleReply() {
@@ -3095,6 +3163,7 @@ export function createDashboardServer({
           "Failed job dismissed by the user; its failed outcome remains in dashboard history."
       });
       if (dismissedJob.artifactDirectory) {
+        preserveJobEvidence(dismissedJob);
         removeArtifactDirectory(dismissedJob.artifactDirectory);
         artifactDirectories.delete(dismissedJob.artifactDirectory);
       }
@@ -3714,15 +3783,9 @@ export function createDashboardServer({
       }
       let artifacts;
       try {
-        const windows = (job.executionWindows?.length ? job.executionWindows : [
-          { start: job.startedAt, end: job.finishedAt }
-        ]).map((window) => ({
-          start: window.start,
-          end: window.end ?? (job === currentJob && activeHandle
-            ? null : job.finishedAt ?? job.lastActivityAt ?? job.createdAt)
-        }));
         artifacts = listPlaywrightArtifacts(resolvedRepository, {
-          since: job.startedAt ?? job.createdAt, windows
+          jobId: job.id, since: job.startedAt ?? job.createdAt,
+          windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
         });
       } catch (error) {
         sendJson(response, 400, { error: error.message });
@@ -3933,6 +3996,9 @@ export function createDashboardServer({
         playwrightConnection.handle.signalCode === null
       ) {
         playwrightConnection.handle.kill();
+      }
+      for (const job of [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs].filter(Boolean)) {
+        preserveJobEvidence(job);
       }
       for (const directory of artifactDirectories) {
         removeArtifactDirectory(directory);

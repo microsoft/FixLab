@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
-  rmSync
+  rmSync,
+  utimesSync
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +17,9 @@ import {
   MAX_SCREENSHOTS,
   parseAzureDevOpsWorkItem,
   parseAzureDevOpsTestSource,
+  pruneArtifactDirectories,
   removeArtifactDirectory,
+  resolveArtifactRoot,
   sanitizeAzureDevOpsHtml,
   storeScreenshots
 } from "../dashboard/intake.js";
@@ -509,6 +513,32 @@ test("Azure DevOps loader includes bounded attached and embedded images", async 
     ]
   );
   assert.equal(item.imagesWarning, "");
+});
+
+test("prunes expired job evidence without removing fresh evidence or unrelated folders", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-evidence-pruning-"));
+  const root = resolveArtifactRoot(repository);
+  const oldInput = join(root, "11111111-1111-4111-8111-111111111111");
+  const oldEvidence = join(root, "evidence", "11111111-1111-4111-8111-111111111111");
+  const freshEvidence = join(root, "evidence", "22222222-2222-4222-8222-222222222222");
+  const unrelated = join(root, "evidence", "not-a-job");
+  try {
+    for (const directory of [oldInput, oldEvidence, freshEvidence, unrelated]) {
+      mkdirSync(directory, { recursive: true });
+    }
+    const expired = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    for (const directory of [oldInput, oldEvidence, unrelated]) {
+      utimesSync(directory, expired, expired);
+    }
+    pruneArtifactDirectories(repository);
+    assert.equal(existsSync(oldInput), false);
+    assert.equal(existsSync(oldEvidence), false);
+    assert.equal(existsSync(freshEvidence), true);
+    assert.equal(existsSync(unrelated), true);
+  } finally {
+    removeArtifactDirectory(root);
+    rmSync(repository, { recursive: true, force: true });
+  }
 });
 
 test("stores generated screenshot files and rejects unsafe uploads", () => {

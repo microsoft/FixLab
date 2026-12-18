@@ -8,6 +8,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync
 } from "node:fs";
 import { createServer } from "node:net";
@@ -34,7 +35,7 @@ import {
   configuredTestRunners,
   normalizeTestingInput
 } from "../dashboard/testing.js";
-import { storeScreenshots } from "../dashboard/intake.js";
+import { resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
 import { configuredBrowserTargets, configuredBrowserWriteScopes, updateBrowserSettings } from "../dashboard/browser-targets.js";
 import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
 
@@ -1782,6 +1783,65 @@ test("dashboard checks and starts repository-owned Playwright authentication", a
   }
 });
 
+test("job-owned captures exclude intake and other jobs and remain viewable after End and reopening", async () => {
+  const repository = createGitRepository();
+  const outside = mkdtempSync(join(tmpdir(), "fixlab-evidence-outside-"));
+  const { runs, execute } = controlledExecutor();
+  let { dashboard, url } = await startDashboard(repository, execute);
+  const screenshot = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  try {
+    const started = await postJson(url, "/api/jobs", {
+      request: "Keep browser proof with the selected job", mode: "playwright-only",
+      screenshots: [{ name: "intake.png", mimeType: "image/png", base64: screenshot.toString("base64") }]
+    });
+    const id = started.body.job.id;
+    const root = resolveArtifactRoot(repository);
+    const inputs = join(root, id);
+    const directory = join(inputs, "browser-journey");
+    const output = join(root, "evidence", id);
+    mkdirSync(directory);
+    mkdirSync(output, { recursive: true });
+    writeFileSync(join(directory, "full-page.png"), screenshot);
+    writeFileSync(join(output, "new-capture.png"), screenshot);
+    const inputPath = runs[0].prompt.match(/^- (.+[\\/]01-[a-f0-9]{16}\.png)$/mu)?.[1];
+    assert.ok(inputPath);
+    utimesSync(inputPath, new Date(), new Date());
+    const other = join(root, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    mkdirSync(other);
+    writeFileSync(join(other, "unrelated.png"), screenshot);
+    writeFileSync(join(outside, "private.png"), screenshot);
+    symlinkSync(outside, join(directory, "linked"), process.platform === "win32" ? "junction" : "dir");
+    let evidence = await jsonRequest(url, `/api/playwright/artifacts?jobId=${id}`);
+    assert.equal(evidence.response.status, 200);
+    assert.deepEqual(evidence.body.artifacts.map((item) => item.name).sort(), ["full-page.png", "new-capture.png"]);
+    assert.equal(runs.length, 1);
+    await postJson(url, "/api/job/stop", { jobId: id });
+    runs[0].complete({ code: null, signal: "SIGTERM" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(existsSync(inputs), false);
+    evidence = await jsonRequest(url, `/api/playwright/artifacts?jobId=${id}`);
+    assert.deepEqual(evidence.body.artifacts.map((item) => item.name).sort(), ["full-page.png", "new-capture.png"]);
+    assert.equal(runs.length, 1);
+    await dashboard.close();
+    ({ dashboard, url } = await startDashboard(repository, execute));
+    evidence = await jsonRequest(url, `/api/playwright/artifacts?jobId=${id}`);
+    assert.equal(evidence.response.status, 200);
+    assert.deepEqual(evidence.body.artifacts.map((item) => item.name).sort(), ["full-page.png", "new-capture.png"]);
+    const image = await fetch(`${url}${evidence.body.artifacts[0].url}`);
+    assert.deepEqual(Buffer.from(await image.arrayBuffer()), screenshot);
+    symlinkSync(outside, inputs, process.platform === "win32" ? "junction" : "dir");
+    const linked = await jsonRequest(url, `/api/playwright/artifacts?jobId=${id}`);
+    assert.equal(linked.response.status, 400);
+    assert.match(linked.body.error, /symbolic links/);
+    rmSync(inputs, { recursive: true, force: true });
+    assert.equal(existsSync(join(outside, "private.png")), true);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("zero exit with missing terminal markers fails as incomplete", async () => {
   const repository = createRepository();
   const executor = ({ onOutput }) => {
@@ -1983,6 +2043,34 @@ test("dashboard dismisses a failed job and starts the next queued job", async ()
     });
     assert.equal(rejected.response.status, 409);
     assert.match(rejected.body.error, /still running/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("runtime token reports without cache-write counts preserve measured totals and unknown writes", async () => {
+  const repository = createRepository();
+  const { dashboard, url } = await startDashboard(repository, ({ onOutput }) => {
+    for (const stage of FIXLAB_STAGES) {
+      onOutput("stdout", `FIXLAB_STAGE|${stage}|passed|completed\n`);
+    }
+    onOutput("stdout", "Tokens     ↑ 2.0m (1.6m cached) • ↓ 41.2k (8.0k reasoning)\n");
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  });
+  try {
+    await postJson(url, "/api/jobs", { request: "Measure the current runtime report format", mode: "validate-only" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const status = await jsonRequest(url, "/api/status");
+    assert.deepEqual(status.body.job.usage, {
+      reported: true, inputTokens: 2_000_000, cachedInputTokens: 1_600_000,
+      cacheWriteTokens: null, outputTokens: 41_200, cacheReusePercent: 80
+    });
+    const metrics = await jsonRequest(url, "/api/metrics?period=all");
+    assert.equal(metrics.body.metrics.totalInputTokens, 2_000_000);
+    assert.equal(metrics.body.metrics.totalOutputTokens, 41_200);
+    assert.equal(metrics.body.metrics.totalCacheWriteTokens, null);
+    assert.equal(metrics.body.metrics.usageJobs, 1);
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
