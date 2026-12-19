@@ -54,6 +54,7 @@ test("cross-runtime validation guidance stays aligned", () => {
 
   for (const entryPoint of entryPoints) {
     const content = readFileSync(join(root, entryPoint), "utf8");
+    assert.match(content, /FIXLAB_BROWSER_WRITE_MODE=none/, `${entryPoint} must keep authentication read-only`);
     assert.match(
       content,
       /primary\s+business-data\s+source/,

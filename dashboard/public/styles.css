@@ -710,6 +710,11 @@ a,
   color: #805215;
 }
 
+.bug-outcome.external td:nth-child(2),
+.bug-outcome.external td:nth-child(3) {
+  color: #805215;
+}
+
 .running {
   color: #4e4eae;
 }

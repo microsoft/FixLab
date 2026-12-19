@@ -1,6 +1,6 @@
 export function summaryText(value) {
   const text = String(value ?? "").replace(/\s+/gu, " ").trim().slice(0, 2000);
-  if (/(?:password|passwd|secret|token|authorization|bearer|cookie|connection.?string|private.?key)/iu.test(text)) {
+  if (/(?:password|passwd|secret|token|authorization|bearer|cookie|connection.?string|private.?key|api[-_ ]?key)/iu.test(text)) {
     return "[Sensitive detail omitted]";
   }
   return text.replace(/https?:\/\/\S+/giu, "[Link omitted]") || "Not recorded";

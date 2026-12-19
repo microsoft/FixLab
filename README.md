@@ -193,7 +193,7 @@ for a generic profile.
 
 **Author:** Monalisa Biswal
 
-**Advisory:** Heheng Li, Krishna Ankam
+**Advisory:** Heheng Li
 
 ---
 

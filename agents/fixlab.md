@@ -119,6 +119,8 @@ The browser application target and backend environment are separate. Check a
 supplied scenario's URL before startup and use only its profile-approved target;
 never silently substitute localhost for a required deployed site. Allow the
 repository's interactive authentication helper its full bounded sign-in window.
+Run that helper in a separate subprocess with `FIXLAB_BROWSER_WRITE_MODE=none`;
+never inherit the test executor's business-update grant.
 Keep its owned browser and required frontend open while sign-in is pending;
 do not terminate them at a shorter generic command timeout or repeatedly retry
 unchanged authentication failures. Never close a user-owned browser or claim a

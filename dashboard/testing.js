@@ -1,5 +1,6 @@
-import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { canonicalStatePath, suppliedBrowserOrigins } from "./browser-targets.js";
 
 export const MAX_TEST_FILES = 5;
 export const MAX_TEST_FILE_BYTES = 64 * 1024;
@@ -16,6 +17,7 @@ function boundedText(value, label, maximum = 4000) {
   if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/-]{16,}/iu.test(value)) {
     throw new Error(`${label} contains potentially sensitive authentication data; remove it before submitting`);
   }
+  suppliedBrowserOrigins([value]);
   return value.trim();
 }
 
@@ -43,16 +45,37 @@ function testFileName(value) {
   return name;
 }
 
-export function repositoryTestFile(repository, value) {
+export function repositoryTestFile(repository, value, profile) {
   const path = containedPath(repository, value, "test file");
   const local = relative(realpathSync.native(repository), path);
   if (/(?:^|[\\/])(?:\.git|\.auth)(?:[\\/]|$)/iu.test(local)) {
     throw new Error("test files cannot reference Git internals or browser authentication state");
   }
+  const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+  const effectiveProfile = profile ?? (existsSync(profilePath) ? JSON.parse(readFileSync(profilePath, "utf8")) : {});
+  const browser = effectiveProfile.browserAutomation ?? {};
+  const workingDirectory = resolve(repository, browser.workingDirectory ??
+    effectiveProfile.applications?.frontend?.workingDirectory ?? ".");
+  const protectedPaths = [
+    ...(browser.authentication?.statusPaths ?? []),
+    ...Object.values(browser.targets ?? {}).flatMap((target) => target.statusPaths ?? [])
+  ];
+  const canonical = canonicalStatePath(path, repository);
+  if (protectedPaths.some((statePath) => {
+    const state = canonicalStatePath(statePath, workingDirectory);
+    return canonical === state || canonical.startsWith(`${state}/`);
+  })) {
+    throw new Error("test files cannot reference configured browser authentication state");
+  }
   testFileName(basename(path));
   const details = statSync(path);
   if (!details.isFile() || details.size > MAX_TEST_FILE_BYTES) {
     throw new Error(`test file must be a regular file of at most ${MAX_TEST_FILE_BYTES} bytes`);
+  }
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
+  boundedText(content, "test file", MAX_TEST_FILE_BYTES);
+  if (!content.trim()) {
+    throw new Error("test file must contain nonempty UTF-8 text");
   }
   return local;
 }
@@ -117,7 +140,7 @@ export function normalizeTestingInput(value = {}, repository, profile) {
       if (file.content !== undefined) {
         throw new Error("test files must use either a repository path or uploaded content");
       }
-      const path = repositoryTestFile(repository, file.path);
+      const path = repositoryTestFile(repository, file.path, profile);
       return { name: basename(path), path };
     }
     const name = testFileName(file.name);

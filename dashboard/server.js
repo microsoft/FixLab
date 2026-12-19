@@ -108,7 +108,7 @@ const mutationModes = new Set([
   "approved-write",
   "profile-defined"
 ]);
-const browserRecoveryGuidance = "- Check the supplied scenario's application URL before startup. The browser application target and backend environment are separate: never replace a required live site with localhost. Use only a profile-approved target; block with the missing target when it cannot be selected safely.\n- Check the selected target's authentication state before proof or tests. Missing or expired state requires the profile-defined interactive authentication command, not another proof using missing state. Give that helper its full bounded sign-in window. Keep its browser and required FixLab-owned frontend open while sign-in or recovery is pending; do not kill them at a shorter generic command timeout, close user-owned browsers, or repeatedly rerun unchanged authentication failures. A closed browser or timed-out proof remains blocked, never passed.";
+const browserRecoveryGuidance = "- Check the supplied scenario's application URL before startup. The browser application target and backend environment are separate: never replace a required live site with localhost. Use only a profile-approved target; block with the missing target when it cannot be selected safely.\n- Check the selected target's authentication state before proof or tests. Missing or expired state requires the profile-defined interactive authentication command, not another proof using missing state. Run authentication in a separate subprocess with FIXLAB_BROWSER_WRITE_MODE=none explicitly set; never inherit the test executor's approved-write grant, and restore the test's scoped write mode only after that subprocess exits. Give that helper its full bounded sign-in window. Keep its browser and required FixLab-owned frontend open while sign-in or recovery is pending; do not kill them at a shorter generic command timeout, close user-owned browsers, or repeatedly rerun unchanged authentication failures. A closed browser or timed-out proof remains blocked, never passed.";
 function browserWriteGuidance(target) {
   return browserTargetWriteMode(target) === "approved-write"
     ? `Updates are approved only within dataSafety.browserWrites.${target.environment.toLowerCase()} API bases and methods. Use FIXLAB_BROWSER_WRITE_MODE=approved-write. Do not write to another environment, production, an undeclared API, or use DELETE. Read-only validation protects source and configuration, not these explicitly approved test updates.`
@@ -364,6 +364,11 @@ function dashboardSnapshot(job, placement = "history") {
       safePersistedSummary(job.request) === job.request,
     screenshotCount: job.screenshotCount ?? job.screenshots.length,
     executionWindows: job.executionWindows ?? [],
+    browserEvidenceSince: job.browserEvidenceSince ?? null,
+    browserAttempt: job.browserAttempt ?? 0,
+    browserPolicyHash: job.browserPolicyHash ?? null,
+    heldOutcome: job.heldOutcome ?? null,
+    heldFinishedAt: job.heldFinishedAt ?? null,
     request: safePersistedSummary(job.request),
     requestType: job.requestType,
     pullRequestStrategy: job.pullRequestStrategy,
@@ -447,6 +452,20 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
     cacheContext: createCacheContext(repository, stateNamespace),
     partial: { stdout: "", stderr: "" }
   };
+  if (!restored.startedAt && (!restored.intakeRetained || snapshot.screenshotCount > 0)) {
+    restored.status = "failed";
+    restored.recoveryError = "Complete original intake is unavailable for this never-started job. End it and resubmit the request and screenshots.";
+    restored.error = restored.recoveryError;
+  }
+  let browserTarget;
+  try {
+    browserTarget = selectedBrowserTarget(profile, restored.browserTarget, restored.targetEnvironment, restored.mode, repository);
+  } catch (error) {
+    restored.recoveryError = `Saved application target is no longer available: ${safePersistedSummary(error.message)}. Start a new job with the current configuration.`;
+    restored.error = restored.recoveryError;
+    if (!["passed", "failed", "cancelled"].includes(restored.status)) { restored.status = "failed"; }
+    return restored;
+  }
   const promptOptions = {
     request: restored.request,
     mode: restored.mode,
@@ -454,7 +473,7 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
     pullRequestStrategy: restored.pullRequestStrategy,
     runAllUiScenarios: restored.runAllUiScenarios,
     targetEnvironment: restored.targetEnvironment,
-    browserTarget: selectedBrowserTarget(profile, restored.browserTarget, restored.targetEnvironment, restored.mode, repository),
+    browserTarget,
     recordPlaywrightVideo: restored.recordPlaywrightVideo,
     holdForManualLiveTest: restored.holdForManualLiveTest,
     manualLiveTestUrl:
@@ -503,6 +522,14 @@ export function recoverInterruptedDashboardJob(
   snapshot,
   recoveredAt = new Date().toISOString()
 ) {
+  if (snapshot?.executionWindows?.some((window) => !window.end)) {
+    snapshot = {
+      ...snapshot,
+      executionWindows: snapshot.executionWindows.map((window) => ({
+        ...window, end: window.end ?? snapshot.finishedAt ?? snapshot.lastActivityAt ?? recoveredAt
+      }))
+    };
+  }
   if (!["running", "holding", "stopping"].includes(snapshot?.status)) {
     return snapshot;
   }
@@ -1516,16 +1543,23 @@ function createExecutor({ command, packageRoot, buildInvocation }) {
     return {
       completion,
       terminate() {
-        terminateOwnedExecutor(child);
+        terminateOwnedExecutor(child, {
+          onError: (error) => onOutput("stderr", `Could not force-stop the owned executor: ${error.message}\n`)
+        });
       }
     };
   };
 }
 
-export function terminateOwnedExecutor(child) {
+export function terminateOwnedExecutor(child, {
+  graceMs = 5000,
+  platform = process.platform,
+  kill = process.kill,
+  onError = (error) => process.stderr.write(`Could not force-stop the owned executor: ${error.message}\n`)
+} = {}) {
   if (child.exitCode !== null || child.signalCode !== null) { return; }
   if (!child.pid) { throw new Error("The owned executor has no process ID to stop."); }
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
       windowsHide: true, stdio: "ignore"
     });
@@ -1533,8 +1567,15 @@ export function terminateOwnedExecutor(child) {
       throw result.error ?? new Error(`Could not stop the owned executor tree (exit ${result.status}).`);
     }
   } else {
-    try { process.kill(-child.pid, "SIGTERM"); }
-    catch (error) { if (error.code !== "ESRCH") { throw error; } }
+    try { kill(-child.pid, "SIGTERM"); }
+    catch (error) { if (error.code !== "ESRCH") { throw error; } return; }
+    const timer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) { return; }
+      try { kill(-child.pid, "SIGKILL"); }
+      catch (error) { if (error.code !== "ESRCH") { onError(error); } }
+    }, graceMs);
+    timer.unref?.();
+    child.once("exit", () => clearTimeout(timer));
   }
 }
 
@@ -1618,6 +1659,7 @@ function publicJob(job) {
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
     skipLiveTest: job.skipLiveTest ?? false,
+    browserAttempt: job.browserAttempt ?? 0,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -2326,21 +2368,23 @@ function artifactCaptureWindows(job, active = false) {
   }));
 }
 
-function listPlaywrightArtifacts(repository, { jobId, since = null, windows = [], legacyOnly = false } = {}) {
+function listPlaywrightArtifacts(repository, { jobId, since = null, windows = [], legacyOnly = false, temporaryOnly = false } = {}) {
   const artifacts = playwrightArtifactRoots(repository, jobId, legacyOnly)
+    .filter(({ label }) => !temporaryOnly || label !== "job-evidence")
     .flatMap(({ root, label, legacy }) =>
       collectPlaywrightArtifacts(root)
         .filter((artifact) => !legacy || !/^\d{2}-[a-f0-9]{16}\.(png|jpe?g|webp)$/i.test(artifact.relativePath))
         .map((artifact) => ({
           ...artifact,
           legacy,
+          retained: label === "job-evidence",
           relativePath: join(label, artifact.relativePath)
         }))
     );
-  const existingPaths = new Set(artifacts.filter((artifact) => !artifact.legacy).map((artifact) => artifact.path));
+  const existingPaths = new Set(artifacts.filter((artifact) => artifact.retained).map((artifact) => artifact.path));
   const evidenceDirectory = jobEvidenceDirectory(repository, jobId);
   return artifacts
-    .filter((artifact) => !artifact.legacy || !existingPaths.has(join(evidenceDirectory, artifact.id, artifact.name)))
+    .filter((artifact) => artifact.retained || !existingPaths.has(join(evidenceDirectory, artifact.id, artifact.name)))
     .sort(
       (left, right) =>
         Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
@@ -2375,6 +2419,13 @@ function resetJobForResume(job) {
       job.stages[stage] = { status: "pending", message: "" };
     }
   }
+  if (job.skipLiveTest) {
+    for (const stage of ["local-stack", "live-test"]) {
+      job.stages[stage] = { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." };
+    }
+  }
+  delete job.heldOutcome;
+  delete job.heldFinishedAt;
   for (const bug of held ? [] : job.bugs) {
     bug.outcome = "pending";
     bug.owner = "";
@@ -2549,8 +2600,8 @@ export function createDashboardServer({
 
   function preserveJobEvidence(job) {
     const artifacts = listPlaywrightArtifacts(resolvedRepository, {
-      jobId: job.id, since: job.startedAt ?? job.createdAt,
-      windows: artifactCaptureWindows(job), legacyOnly: true
+      jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+      windows: artifactCaptureWindows(job), temporaryOnly: true
     });
     const root = jobEvidenceDirectory(resolvedRepository, job.id);
     for (const artifact of artifacts) {
@@ -2591,8 +2642,12 @@ export function createDashboardServer({
         job.stages[stage] = { status: "blocked", message: "Execution stopped before this stage was verified." };
       }
     }
-    job.status = action === "hold" ? "held" : (job.status === "failed" ? "failed" : "cancelled");
-    job.finishedAt = action === "hold" ? null : job.finishedAt ?? new Date().toISOString();
+    if (action === "hold" && job.status === "failed") {
+      job.heldOutcome = "failed";
+      job.heldFinishedAt = job.finishedAt;
+    }
+    job.status = action === "hold" ? "held" : (job.heldOutcome === "failed" || job.status === "failed" ? "failed" : "cancelled");
+    job.finishedAt = action === "hold" ? null : job.heldFinishedAt ?? job.finishedAt ?? new Date().toISOString();
     if (action !== "hold") {
       retireJob(job);
       delete job.recoveryError;
@@ -2624,6 +2679,37 @@ export function createDashboardServer({
     recordJobMetric(job);
   }
 
+  function invalidateBrowserEvidence(job) {
+    job.browserEvidenceSince = new Date().toISOString();
+    job.browserAttempt = (job.browserAttempt ?? 0) + 1;
+    for (const [id, artifact] of playwrightArtifacts) {
+      if (artifact.jobId === job.id) { playwrightArtifacts.delete(id); }
+    }
+  }
+
+  function refreshedStagePolicies(job, profile, target) {
+    if (job.testingSummary?.hasPrivateInputs && !job.restartInput?.testing) {
+      throw new Error("Cannot refresh expired private testing inputs. Submit a new job with the original material.");
+    }
+    const input = normalizeTestingInput(job.restartInput?.testing ?? {}, resolvedRepository, profile);
+    if (job.skipLiveTest) { input.runners = input.runners.filter((runner) => runner.framework !== "playwright"); }
+    const directory = resolveContainedPath(job.artifactDirectory, join("policies", randomUUID()), "Refreshed stage policies");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const options = {
+      ...job,
+      browserTarget: target,
+      screenshotPaths: job.screenshots.map((file) => file.path),
+      cacheSummary: loadCacheSummary(job.cacheContext, job),
+      browserEnabled: !job.skipLiveTest && profile.browserAutomation?.enabled !== false
+    };
+    const stageInputs = storeJobStageInputs(directory, input, options);
+    return {
+      stageInputs,
+      stageInputsRefreshed: true,
+      initialPrompt: buildJobPrompt({ ...options, stageInputs })
+    };
+  }
+
   function startJob(job, prompt, resume = false) {
     const profile = loadRepositoryProfile(resolvedRepository);
     const target = selectedBrowserTarget(profile, job.browserTarget, job.targetEnvironment, job.mode, resolvedRepository);
@@ -2635,15 +2721,18 @@ export function createDashboardServer({
       const mutationMode = browserTargetWriteMode(target);
       const policyHash = hash(JSON.stringify(target));
       if (job.testEvidence.mutationMode !== mutationMode ||
-          (job.testEvidence.reported && job.browserPolicyHash !== policyHash)) {
+          ((job.browserPolicyHash !== undefined || job.testEvidence.reported) && job.browserPolicyHash !== policyHash)) {
         job.testEvidence = targetTestEvidence(profile, target);
         job.stages["live-test"] = { status: "pending", message: "Live-test access changed; earlier mutation evidence is invalid." };
+        invalidateBrowserEvidence(job);
+        Object.assign(job, refreshedStagePolicies(job, profile, target));
+        prompt += `\nThe access policy changed. Use these refreshed policy references:\n${testingStageGuidance(job.stageInputs)}`;
       }
       job.browserPolicyHash = policyHash;
       prompt += `\nCurrent application target: ${target.url} (${target.id}, ${target.environment}). This target and its current update scope supersede earlier target, startup and mutation guidance for this job. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use FIXLAB_BROWSER_TARGET=${target.id} and FIXLAB_TARGET_ENVIRONMENT=${target.environment} with separate hosted authentication. ${browserWriteGuidance(target)} Preserve all remaining authentication, data-safety and approval restrictions.`;
       if (profile.browserAutomation?.authentication?.required &&
           !playwrightAuthenticationStatus(resolvedRepository, playwrightConnection, job).ready) {
-        prompt += "\nThe selected live site's authentication state is missing. Before any proof or test, run the profile-defined interactive authentication command with the selected target and environment. Allow its full bounded sign-in/MFA window; do not run a proof that restores missing state, copy localhost state, or close the sign-in browser early.";
+        prompt += "\nThe selected live site's authentication state is missing. Before any proof or test, run the profile-defined interactive authentication command in a separate subprocess explicitly setting FIXLAB_BROWSER_WRITE_MODE=none, with the selected target and environment. Never pass the executor's approved-write environment into authentication. Allow its full bounded sign-in/MFA window; do not run a proof that restores missing state, copy localhost state, or close the sign-in browser early.";
       }
     }
     if (!resume) { job.promptBytes = Buffer.byteLength(prompt); }
@@ -2880,7 +2969,7 @@ export function createDashboardServer({
             sendJson(response, 409, { error: "Repository settings changed. Reload live-test settings before saving." });
             return;
           }
-          if (lstatSync(profilePath).isSymbolicLink()) { throw new Error("Live-test settings cannot replace a linked profile."); }
+          if (lstatSync(join(resolvedRepository, profileRelativePath)).isSymbolicLink()) { throw new Error("Live-test settings cannot replace a linked profile."); }
           profile = updateBrowserSettings(profile, body.environments, resolvedRepository);
           const temporaryPath = `${profilePath}.${randomUUID()}.tmp`;
           const contents = `${JSON.stringify(profile, null, 2)}\n`;
@@ -3321,9 +3410,21 @@ export function createDashboardServer({
           }
           const changed = currentJob.browserTarget !== (target?.id ?? "local") ||
             currentJob.targetEnvironment !== environment;
+          const next = {
+            ...currentJob, browserTarget: target?.id ?? "local", targetEnvironment: environment,
+            testEvidence: target ? targetTestEvidence(profile, target) : configuredTestSynthesis(profile)
+          };
+          const policies = changed ? refreshedStagePolicies(next, profile, target) : null;
           currentJob.browserTarget = target?.id ?? "local";
           currentJob.targetEnvironment = environment;
           if (changed) {
+            Object.assign(currentJob, policies);
+            if (currentJob.restartInput) {
+              currentJob.restartInput.browserTarget = currentJob.browserTarget;
+              currentJob.restartInput.targetEnvironment = environment;
+            }
+            invalidateBrowserEvidence(currentJob);
+            currentJob.browserPolicyHash = target ? hash(JSON.stringify(target)) : null;
             currentJob.stages["local-stack"] = { status: "pending", message: "Application target changed; recheck prerequisites." };
             currentJob.stages["live-test"] = { status: "pending", message: "Earlier target evidence cannot prove this application." };
             currentJob.testEvidence = configuredTestSynthesis(profile);
@@ -3838,7 +3939,7 @@ export function createDashboardServer({
       let artifacts;
       try {
         artifacts = listPlaywrightArtifacts(resolvedRepository, {
-          jobId: job.id, since: job.startedAt ?? job.createdAt,
+          jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
           windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
         });
       } catch (error) {
@@ -3847,7 +3948,7 @@ export function createDashboardServer({
       }
       playwrightArtifacts.clear();
       for (const artifact of artifacts) {
-        playwrightArtifacts.set(artifact.id, artifact);
+        playwrightArtifacts.set(artifact.id, { ...artifact, jobId: job.id, browserAttempt: job.browserAttempt ?? 0 });
       }
       sendJson(response, 200, {
         artifacts: artifacts.map(
@@ -3870,7 +3971,17 @@ export function createDashboardServer({
       /^\/api\/playwright\/artifacts\/([a-f0-9]{24})$/
     );
     if (request.method === "GET" && artifactMatch) {
-      const artifact = playwrightArtifacts.get(artifactMatch[1]);
+      let artifact = playwrightArtifacts.get(artifactMatch[1]);
+      if (artifact) {
+        const job = [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs, ...persistedJobs]
+          .find((entry) => entry?.id === artifact.jobId);
+        artifact = job && (job.browserAttempt ?? 0) === artifact.browserAttempt
+          ? listPlaywrightArtifacts(resolvedRepository, {
+            jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+            windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
+          }).find((entry) => entry.id === artifact.id)
+          : null;
+      }
       if (!artifact || !existsSync(artifact.path)) {
         sendJson(response, 404, { error: "Playwright artifact not found" });
         return;
@@ -4041,8 +4152,13 @@ export function createDashboardServer({
     async close() {
       shuttingDown = true;
       persistDashboardState();
-      if (activeHandle?.terminate) {
-        activeHandle.terminate();
+      const closingHandle = activeHandle;
+      if (closingHandle) {
+        if (typeof closingHandle.terminate !== "function") {
+          throw new Error("Cannot close safely: the active executor has no owned termination operation.");
+        }
+        closingHandle.terminate();
+        await closingHandle.completion;
       }
       if (
         playwrightConnection.handle &&
@@ -4051,6 +4167,7 @@ export function createDashboardServer({
       ) {
         playwrightConnection.handle.kill();
       }
+      persistDashboardState();
       for (const job of [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs].filter(Boolean)) {
         preserveJobEvidence(job);
       }

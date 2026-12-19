@@ -109,6 +109,8 @@ recorded outcome.
   an approved live site with localhost. Give interactive sign-in its full bounded
   helper window without closing its browser or required owned frontend early.
   Do not repeat unchanged authentication failures or close user-owned browsers.
+  Run sign-in in a separate subprocess with `FIXLAB_BROWSER_WRITE_MODE=none`;
+  never inherit the test executor's business-update grant.
 - When the profile selects `non-production-read-only` test data and the
   developer selects any profile-approved non-production environment, use that
   backend and API as the primary business-data source, keep access read-only,

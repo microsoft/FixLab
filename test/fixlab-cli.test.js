@@ -350,7 +350,8 @@ test("authenticate runs the repository-owned command from the configured directo
       [
         'import { mkdirSync, writeFileSync } from "node:fs";',
         'mkdirSync("e2e/.auth", { recursive: true });',
-        'writeFileSync("e2e/.auth/user.json", process.env.E2E_START ?? "missing");'
+        'writeFileSync("e2e/.auth/user.json", process.env.E2E_START ?? "missing");',
+        'writeFileSync("auth-write-mode.txt", process.env.FIXLAB_BROWSER_WRITE_MODE ?? "missing");'
       ].join("\n")
     );
     const profilePath = join(
@@ -365,7 +366,8 @@ test("authenticate runs the repository-owned command from the configured directo
       required: true,
       command: "node authenticate-fixture.js --token super-secret",
       environment: {
-        E2E_START: "npm run start:test"
+        E2E_START: "npm run start:test",
+        FIXLAB_BROWSER_WRITE_MODE: "approved-write"
       },
       statusPaths: ["e2e/.auth/user.json"]
     };
@@ -388,6 +390,7 @@ test("authenticate runs the repository-owned command from the configured directo
       repository
     );
     assert.equal(executed.status, 0);
+    assert.equal(readFileSync(join(frontendDirectory, "auth-write-mode.txt"), "utf8"), "none");
     assert.match(
       executed.stdout,
       /Browser authentication completed and required state is ready/
@@ -982,16 +985,16 @@ test("run rejects an environment outside the repository profile", () => {
 test("test runner plans without execution and propagates real Node test results", () => {
   const repository = mkdtempSync(join(tmpdir(), "fixlab-testing-"));
   try {
-    const profileDirectory = join(repository, ".github", "fixlab");
-    mkdirSync(profileDirectory, { recursive: true });
-    writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
-      browserAutomation: { enabled: false },
-      testing: { runners: [{
-        id: "unit", framework: "node", workingDirectory: ".",
-        command: { executable: "node", args: ["--test"] },
-        testPatterns: ["*.test.cjs"]
-      }] }
-    }));
+    assert.equal(run(["init", repository], repository).status, 0);
+    const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.browserAutomation.enabled = false;
+    profile.testing.runners.push({
+      id: "unit", framework: "node", workingDirectory: ".",
+      command: { executable: "node", args: ["--test"] },
+      testPatterns: ["*.test.cjs"]
+    });
+    writeFileSync(profilePath, JSON.stringify(profile));
     writeFileSync(join(repository, "passing.test.cjs"), [
       'const { test } = require("node:test");',
       'test("acceptance", () => require("node:assert/strict").equal(2 + 2, 4));'

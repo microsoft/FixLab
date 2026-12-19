@@ -710,8 +710,10 @@ function renderJob(job, currentActiveJob = job) {
       : job?.request
         ? escapeText(job.request).slice(0, 80)
         : "Selected job";
-  if (renderedEvidenceJobId !== job?.id) {
-    renderedEvidenceJobId = job?.id ?? null;
+  const evidenceKey = job ? `${job.id}:${job.browserAttempt ?? 0}` : null;
+  if (renderedEvidenceJobId !== evidenceKey) {
+    renderedEvidenceJobId = evidenceKey;
+    evidenceRequest += 1;
     playwrightEvidenceTitle.textContent =
       `${bugIdentity} · Playwright evidence`;
     playwrightEvidenceGuidance.textContent = job?.id
@@ -940,8 +942,9 @@ async function refreshPlaywrightEvidence() {
   const sequence = ++evidenceRequest;
   const jobId = composingNewConversation ? null : selectedJobId;
   const repository = dashboardRepository;
+  const attempt = renderedEvidenceJobId;
   const current = () => sequence === evidenceRequest && repository === dashboardRepository &&
-    jobId === (composingNewConversation ? null : selectedJobId);
+    jobId === (composingNewConversation ? null : selectedJobId) && attempt === renderedEvidenceJobId;
   playwrightEvidenceRefresh.disabled = true;
   try {
     if (!jobId) {
@@ -1761,6 +1764,12 @@ jobInputSubmit.addEventListener("click", async () => {
       body.queued
         ? "Comment queued for the current session."
         : "Input accepted. FixLab resumed the same session.";
+    if (!body.queued && body.job) {
+      activeJob = body.job;
+      rememberJob(body.job);
+      targetEnvironmentSelect.value = body.job.targetEnvironment ?? "";
+      browserTargetSelect.value = body.job.browserTarget ?? "local";
+    }
     renderJob(body.job);
   } catch (error) {
     formError.textContent = error.message;

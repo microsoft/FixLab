@@ -108,6 +108,9 @@ executor and dashboard sign-in helper receive the selected target and
 environment. Retrying against another target invalidates earlier browser
 evidence. Interactive sign-in must receive its full bounded helper window
 without prematurely closing its browser or required owned frontend.
+Target or access-policy retries regenerate stage policies while retaining
+available private inputs. A persisted browser-attempt boundary invalidates old
+gallery entries and artifact URLs, including responses already in flight.
 
 The loopback-only `/api/browser-settings` endpoint saves access in
 `browserAutomation.dataSafety.browserWrites`, preserving raw target schemas.
@@ -148,6 +151,13 @@ The composer displays the policy; local-stack/live-test remain explicitly
 skipped with an unverified-live-app risk even if runtime output claims a pass.
 Jobs retain this policy across holds and recovery. Remove the startup option
 to enable live validation for new jobs; existing results are not rewritten.
+Retries retain the policy-skipped browser stages while rerunning local checks.
+
+Interrupted capture windows close at the last recorded activity. Shutdown
+waits for the owned executor to exit before preserving eligible screenshots
+and videos from all temporary allowlisted roots and removing private inputs.
+POSIX termination escalates from SIGTERM to SIGKILL after a bounded grace period.
+Historical evidence is deduplicated against retained copies.
 
 Playwright-validation-only mode provides a narrower read-only path for fixes
 that are already implemented. It skips source diagnosis, separate

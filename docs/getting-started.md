@@ -157,8 +157,8 @@ PR creation. Provide the manual result through the same dashboard job to stop
 the owned process and continue.
 
 Set `pullRequests.branchNaming.userId` during onboarding. With
-`"prefixTemplate": "users/{userId}"`, a configured user ID of `mobiswal`
-produces branches beneath `users/mobiswal/`.
+`"prefixTemplate": "users/{userId}"`, a configured user ID of `developer`
+produces branches beneath `users/developer/`.
 
 The Azure DevOps input accepts up to 20 comma-, space-, or newline-separated
 IDs or URLs. FixLab authenticates once, loads the unique bugs concurrently,

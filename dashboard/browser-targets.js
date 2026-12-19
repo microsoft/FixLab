@@ -32,7 +32,7 @@ export function validateTargetEnvironment(value, environments) {
   return selected;
 }
 
-function canonicalStatePath(path, workingDirectory) {
+export function canonicalStatePath(path, workingDirectory) {
   const absolute = resolve(workingDirectory, path.replaceAll("\\", sep).replaceAll("/", sep));
   let parent = absolute;
   const suffix = [];
@@ -178,8 +178,7 @@ export function configuredBrowserTargets(profile, repository) {
         !target || typeof target !== "object" || Array.isArray(target) ||
         Object.keys(target).some((key) => !["environment", "url", "statusPaths"].includes(key)) ||
         typeof target.environment !== "string" ||
-        !environments.some((environment) => environment.toLowerCase() === target.environment.trim().toLowerCase()) ||
-        !/^(?:dev|development|test|sit|uat|ppe)$/iu.test(target.environment)) {
+        !environments.some((environment) => environment.toLowerCase() === target.environment.trim().toLowerCase())) {
       throw new Error("Each hosted browser target requires a named, profile-approved non-production environment.");
     }
     if (typeof target.url !== "string" || target.url.length > 2000) {
@@ -230,8 +229,7 @@ export function selectedBrowserTarget(profile, id, environment, mode, repository
   return { id, ...target };
 }
 
-export function matchSuppliedBrowserTarget(profile, texts, repository) {
-  const targets = configuredBrowserTargets(profile, repository);
+export function suppliedBrowserOrigins(texts) {
   const origins = new Set();
   for (const text of texts) {
     for (const match of text.matchAll(/https?:\/\/[^\s<>"'`\\]+/giu)) {
@@ -247,6 +245,12 @@ export function matchSuppliedBrowserTarget(profile, texts, repository) {
       origins.add(url.origin);
     }
   }
+  return origins;
+}
+
+export function matchSuppliedBrowserTarget(profile, texts, repository) {
+  const targets = configuredBrowserTargets(profile, repository);
+  const origins = suppliedBrowserOrigins(texts);
   const matches = Object.entries(targets).filter(([, target]) => origins.has(target.url));
   if (matches.length > 1) {
     throw new Error("Supplied tests name multiple live sites. Select an explicit application target.");

@@ -43,7 +43,7 @@ function executor({ onOutput }) {
   });
   return {
     completion,
-    stop() {}
+    terminate() {}
   };
 }
 
@@ -379,6 +379,14 @@ test("View screenshots shows full images, handles empty evidence, and ignores st
   const popup = await newTab;
   await expect.poll(() => popup.locator("img").evaluate((element) => element.naturalHeight)).toBe(originalHeight);
   await popup.close();
+  first.browserAttempt = 1;
+  const priorPng = png;
+  png = null;
+  await expect(image).toHaveCount(0);
+  await expect(page.locator("#playwright-evidence-guidance")).toContainText("No safe screenshot or video");
+  first.browserAttempt = 2;
+  png = priorPng;
+  await expect(image).toBeVisible();
   deferFirst = true;
   await page.locator("#playwright-evidence-refresh").click();
   await expect.poll(() => Boolean(releaseFirst)).toBe(true);
@@ -423,6 +431,50 @@ test("live-site selection sends the same application and environment to testing 
   expect(submitted.browserTarget).toBe("hosted-dev");
   expect(submitted.targetEnvironment).toBe("dev");
   expect(submitted.mode).toBe("playwright-only");
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await page.locator("#playwright-connect").click();
+  await expect.poll(() => connection?.get("browserTarget")).toBe("hosted-dev");
+  expect(connection.get("targetEnvironment")).toBe("dev");
+});
+
+test("accepted environment retries synchronize testing and sign-in selectors", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const job = {
+    ...summaryJob("target-retry", "Retry the deployed scenario"),
+    mode: "playwright-only", browserTarget: "hosted-sit", targetEnvironment: "sit"
+  };
+  const state = {
+    ...baseline, job, queue: [], held: [], history: [],
+    readiness: {
+      ...baseline.readiness,
+      browserTargets: [
+        ...baseline.readiness.browserTargets,
+        { id: "hosted-sit", environment: "sit", url: "https://app.sit.example.test" }
+      ]
+    }
+  };
+  let connection;
+  await page.route("**/api/status", (route) => route.fulfill({ json: state }));
+  await page.route("**/api/job/input", async (route) => {
+    expect(route.request().postDataJSON().details).toBe("use dev");
+    Object.assign(job, { status: "running", canResume: false, browserTarget: "hosted-dev", targetEnvironment: "dev" });
+    await route.fulfill({ status: 202, json: { job, queued: false } });
+  });
+  await page.route("**/api/playwright/status?**", (route) =>
+    route.fulfill({ json: { configured: true, ready: false, running: false, paths: [] } }));
+  await page.route("**/api/playwright/connect?**", async (route) => {
+    connection = new URL(route.request().url()).searchParams;
+    await route.fulfill({ json: { configured: true, ready: false, running: true, paths: [] } });
+  });
+  await page.goto(baseUrl);
+  await page.getByText("Run options", { exact: true }).click();
+  await page.getByLabel("Application to test", { exact: true }).selectOption("hosted-sit");
+  await expect(page.getByLabel("Validation environment", { exact: true })).toHaveValue("sit");
+  await page.locator("#job-input-action").selectOption("retry");
+  await page.locator("#job-input-details").fill("use dev");
+  await page.locator("#job-input-submit").click();
+  await expect(page.getByLabel("Application to test", { exact: true })).toHaveValue("hosted-dev");
+  await expect(page.getByLabel("Validation environment", { exact: true })).toHaveValue("dev");
   await page.getByRole("button", { name: "Connections", exact: true }).click();
   await page.locator("#playwright-connect").click();
   await expect.poll(() => connection?.get("browserTarget")).toBe("hosted-dev");

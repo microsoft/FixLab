@@ -853,6 +853,7 @@ function authenticate(repository, approved) {
   console.log("Browser authentication plan:");
   console.log(`  command: ${redactCommandForDisplay(command)}`);
   console.log(`  working directory: ${workingDirectory}`);
+  console.log("  authentication access: FIXLAB_BROWSER_WRITE_MODE=none");
   const environmentNames = Object.keys(authenticationEnvironment);
   if (environmentNames.length > 0) {
     console.log(`  environment: ${environmentNames.join(", ")}`);
@@ -867,7 +868,7 @@ function authenticate(repository, approved) {
 
   const result = spawnSync(command, {
     cwd: workingDirectory,
-    env: { ...process.env, ...authenticationEnvironment },
+    env: { ...process.env, ...authenticationEnvironment, FIXLAB_BROWSER_WRITE_MODE: "none" },
     stdio: "inherit",
     shell: true,
     windowsHide: true
