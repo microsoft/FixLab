@@ -238,10 +238,11 @@ test("historical job summaries show missing evidence honestly and fit mobile scr
   await page.goto(baseUrl);
   await page.getByRole("button", { name: job.request, exact: true }).click();
   await page.getByRole("button", { name: "Jobs", exact: true }).click();
-  await expect(page.locator("#jobs-view #restart-job")).toBeVisible();
-  for (const id of ["hold-job", "resume-held-job", "stop-job"]) {
-    await expect(page.locator(`#${id}`)).toBeHidden();
+  await expect(page.locator("#job-lifecycle #restart-job")).toBeEnabled();
+  for (const id of ["hold-job", "stop-job"]) {
+    await expect(page.locator(`#${id}`)).toBeDisabled();
   }
+  await expect(page.locator("#resume-held-job")).toBeHidden();
   await page.getByRole("button", { name: "View summary", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Job summary", exact: true });
   await expect(dialog).toContainText("diagnosis: passed - Not recorded");
@@ -290,20 +291,19 @@ test("selected job lifecycle controls hold, resume, stop, and restart through th
     await page.goto(url);
     await page.locator("#request").fill("First UI lifecycle job");
     await page.locator("#start-button").click();
-    await expect(page.locator("#job-lifecycle")).toBeHidden();
+    await expect(page.locator("#job-lifecycle")).toBeVisible();
     await page.getByRole("button", { name: "Jobs", exact: true }).click();
     expect(await page.locator("#job-lifecycle").evaluate((element) =>
-      Boolean(element.closest("#jobs-view")) &&
-      Boolean(element.compareDocumentPosition(document.querySelector("#queue-panel")) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+      Boolean(element.closest("#chat-view")))).toBe(true);
     await expect(page.locator("#hold-job")).toBeEnabled();
     await expect(page.locator("#stop-job")).toBeVisible();
     await expect(page.locator("#resume-held-job")).toBeHidden();
-    await expect(page.locator("#restart-job")).toBeHidden();
+    await expect(page.locator("#restart-job")).toBeDisabled();
     await confirm("#hold-job");
     await expect(page.locator("#job-status")).toContainText("held");
     await expect(page.locator("#resume-held-job")).toBeEnabled();
-    await expect(page.locator("#hold-job")).toBeHidden();
-    await expect(page.locator("#restart-job")).toBeHidden();
+    await expect(page.locator("#hold-job")).toBeDisabled();
+    await expect(page.locator("#restart-job")).toBeDisabled();
     await page.getByRole("button", { name: "+ New conversation", exact: true }).click();
     await expect(page.locator("#job-lifecycle")).toBeHidden();
     await page.locator("#request").fill("Second UI lifecycle job");
@@ -315,8 +315,8 @@ test("selected job lifecycle controls hold, resume, stop, and restart through th
     await page.getByRole("button", { name: "Second UI lifecycle job", exact: true }).click();
     await confirm("#stop-job");
     await expect(page.locator("#job-status")).toContainText("cancelled");
-    await expect(page.locator("#hold-job")).toBeHidden();
-    await expect(page.locator("#stop-job")).toBeHidden();
+    await expect(page.locator("#hold-job")).toBeDisabled();
+    await expect(page.locator("#stop-job")).toBeDisabled();
     await expect(page.locator("#restart-job")).toBeVisible();
     const originalSecondId = runs[1].sessionId;
     await confirm("#restart-job");
@@ -596,14 +596,8 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   );
   await expect(page.getByText("Workflow statistics")).toBeVisible();
   await page.getByRole("button", { name: "Run details", exact: true }).click();
-  await expect(
-    page.getByRole("heading", {
-      name: /Playwright evidence/
-    })
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Refresh evidence" })
-  ).toBeVisible();
+  await expect(page.locator("#chat-job-details")).toBeHidden();
+  await expect(page.getByRole("button", { name: "View screenshots" })).toBeDisabled();
   await page.getByRole("button", { name: "Chat", exact: true }).click();
   await page.getByText("Run options", { exact: true }).click();
   await expect(
@@ -912,9 +906,23 @@ test("dashboard lets users select active and queued job roadmaps", async ({
     });
   });
 
+  await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(baseUrl);
   await expect(page.locator("#chat-thread .user-message")).toContainText("Active bug");
+  await page.locator("#chat-job-details > summary").click();
+  const conversation = await page.locator("#chat-view").boundingBox();
+  const details = await page.locator("#chat-job-details").boundingBox();
+  const jobs = await page.locator("#jobs-view").boundingBox();
+  expect(details.x).toBeCloseTo(conversation.x, 0);
+  expect(details.width).toBeCloseTo(conversation.width, 0);
+  expect(conversation.y).toBeGreaterThanOrEqual(details.y + details.height - 1);
+  expect(jobs.x).toBeGreaterThanOrEqual(details.x + details.width);
+  expect(jobs.y).toBeCloseTo(details.y, 0);
+  await page.getByRole("button", { name: "Job queue", exact: true }).click();
+  await expect(page.getByRole("button", { name: /^Waiting #1/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Recent · passed/ })).toHaveCount(0);
   await page.getByRole("button", { name: "Jobs", exact: true }).click();
+  await expect(page.getByRole("button", { name: /Recent · passed/ })).toBeVisible();
   const queuedText = page.locator(".job-row").filter({
     has: page.getByRole("button", { name: /Waiting #1/ })
   });
@@ -942,6 +950,15 @@ test("dashboard lets users select active and queued job roadmaps", async ({
   await page.getByRole("button", { name: "Active bug", exact: true }).click();
   await expect(page.locator("#chat-thread .user-message")).toHaveText("YouActive bug");
   await expect(page.getByRole("heading", { name: "Add comment to current job" })).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 900 });
+  const mobileConversation = await page.locator("#chat-view").boundingBox();
+  const mobileDetails = await page.locator("#chat-job-details").boundingBox();
+  const mobileJobs = await page.locator("#jobs-view").boundingBox();
+  expect(mobileDetails.x).toBeCloseTo(mobileConversation.x, 0);
+  expect(mobileDetails.width).toBeCloseTo(mobileConversation.width, 0);
+  expect(mobileConversation.y).toBeGreaterThanOrEqual(mobileDetails.y + mobileDetails.height - 1);
+  expect(mobileJobs.y).toBeGreaterThanOrEqual(mobileConversation.y + mobileConversation.height - 1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
 test("dashboard clears the bug input after adding a job to the queue", async ({

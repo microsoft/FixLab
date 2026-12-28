@@ -23,6 +23,8 @@ for (const panel of document.querySelectorAll("[data-area]")) {
 
 const chatView = document.querySelector("#chat-view");
 const workspaceTools = document.querySelector("#workspace-tools");
+const jobOverview = document.querySelector("#job-overview");
+const chatJobDetails = document.querySelector("#chat-job-details");
 const chatThread = document.querySelector("#chat-thread");
 const chatWelcome = document.querySelector("#chat-welcome");
 const conversationState = document.querySelector("#conversation-state");
@@ -43,6 +45,9 @@ const stopJobButton = document.querySelector("#stop-job");
 const restartJobButton = document.querySelector("#restart-job");
 let heldJobs = [];
 let queuedJobIds = new Set();
+let queueOnly = false;
+let latestQueue = [];
+let latestHistory = [];
 let lifecycleBusy = false;
 let lifecycleMessageJobId = null;
 let pendingLifecycleJobId = null;
@@ -110,18 +115,23 @@ summaryDialog.addEventListener("close", () => {
 });
 
 function openWorkspaceView(viewId) {
-  const chat = viewId === "chat-view";
+  const chat = ["chat-view", "jobs-view", "details-view"].includes(viewId);
   chatView.hidden = !chat;
   workspaceTools.hidden = chat;
+  jobOverview.hidden = !chat;
+  if (viewId === "details-view") {
+    chatJobDetails.open = true;
+  }
   for (const button of workspaceNavigation) {
-    const selected = button.dataset.open === viewId;
+    const selected = button.dataset.open === viewId &&
+      (viewId !== "jobs-view" || Boolean(button.dataset.queueOnly) === queueOnly);
     if (selected) {
       button.setAttribute("aria-current", "page");
       document.querySelector("#workspace-tools-title").textContent = button.textContent;
     } else {
       button.removeAttribute("aria-current");
     }
-    if (button.dataset.open !== "chat-view") {
+    if (["connections-view", "settings-view"].includes(button.dataset.open)) {
       document.getElementById(button.dataset.open).hidden = button.dataset.open !== viewId;
     }
   }
@@ -130,7 +140,11 @@ function openWorkspaceView(viewId) {
 }
 
 for (const button of workspaceNavigation) {
-  button.addEventListener("click", () => openWorkspaceView(button.dataset.open));
+  button.addEventListener("click", () => {
+    queueOnly = button.dataset.queueOnly === "true";
+    renderQueue(activeJob, latestQueue, latestHistory, heldJobs);
+    openWorkspaceView(button.dataset.open);
+  });
 }
 document.querySelector("#close-workspace-tools").addEventListener("click", () => openWorkspaceView("chat-view"));
 document.querySelector("#navigation-toggle").addEventListener("click", (event) => {
@@ -147,6 +161,7 @@ document.querySelector("#new-conversation").addEventListener("click", () => {
 });
 
 function renderConversation(job) {
+  chatJobDetails.hidden = !job;
   summaryButton.disabled = !job?.id || !observedJobs.has(job.id);
   screenshotsButton.disabled = summaryButton.disabled;
   renderLifecycle(job);
@@ -227,7 +242,7 @@ function renderLifecycle(job) {
     [stopJobButton, actionable || waiting || held],
     [restartJobButton, ["passed", "failed", "blocked", "cancelled"].includes(job?.status) && !held && !waiting]
   ]) {
-    button.hidden = !available;
+    button.hidden = button === resumeHeldJobButton && !available;
     button.disabled = lifecycleBusy || !available;
   }
 }
@@ -1046,6 +1061,8 @@ function selectJob(jobId) {
 
 function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
   heldJobs = held;
+  latestQueue = queue;
+  latestHistory = history;
   queuedJobIds = new Set(queue.map((job) => job.id));
   const visibleIds = new Set([
     currentJob?.id,
@@ -1085,12 +1102,16 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
       job: observedJobs.get(job.id),
       label: `Waiting #${job.position}`
     })),
-    ...heldJobs.map((job) => ({ job, label: "Held" })),
-    ...recentJobs.map((job) => ({ job, label: "Recent" }))
+    ...(!queueOnly ? heldJobs.map((job) => ({ job, label: "Held" })) : []),
+    ...(!queueOnly ? recentJobs.map((job) => ({ job, label: "Recent" })) : [])
   ];
 
   queuePanel.hidden = entries.length === 0;
   document.querySelector("#jobs-empty").hidden = entries.length > 0;
+  document.querySelector("#jobs-empty").textContent = queueOnly
+    ? "No current or queued jobs."
+    : "No conversations yet. Start one from Chat.";
+  document.querySelector("#job-queue-empty").hidden = !queueOnly || queue.length > 0;
   const nextSidebarSignature = JSON.stringify([
     composingNewConversation ? null : selectedJobId,
     entries.map(({ job }) => [job.id, job.request, job.status])
@@ -1117,7 +1138,9 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
   }
   queuePanel.querySelector("h3").textContent = "Jobs";
   queueCount.textContent =
-    `${queue.length} waiting · ${heldJobs.length} held · ${recentJobs.length} recent`;
+    queueOnly
+      ? `${queue.length} waiting`
+      : `${queue.length} waiting · ${heldJobs.length} held · ${recentJobs.length} recent`;
   queueList.replaceChildren();
   for (const { job, label } of entries) {
     const item = document.createElement("li");

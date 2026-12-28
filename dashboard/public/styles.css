@@ -874,13 +874,66 @@ pre {
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 310px;
   align-content: start;
   gap: 1.8rem;
   width: 100%;
   min-width: 0;
   margin: 0;
   padding: 2rem 2.5rem 4rem;
+}
+
+.workspace > header {
+  grid-column: 1 / -1;
+  grid-row: 1;
+}
+
+.conversation-column,
+.inspector {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
+.workspace:has(#job-overview:not([hidden])) > .conversation-column {
+  grid-column: 1;
+  grid-row: 3;
+}
+
+.workspace:has(#chat-job-details[hidden]) > .conversation-column {
+  grid-row: 2;
+}
+
+#job-overview:not([hidden]) {
+  display: contents;
+}
+
+#chat-job-details {
+  grid-column: 1;
+  grid-row: 2;
+  width: min(100%, 960px);
+  min-width: 0;
+  margin: 0;
+  justify-self: center;
+}
+
+#chat-job-details > summary {
+  cursor: pointer;
+  font-weight: 650;
+}
+
+#details-view {
+  display: grid;
+  gap: 1rem;
+}
+
+#jobs-view {
+  grid-column: 2;
+  grid-row: 2 / span 2;
+  min-width: 0;
+}
+
+.test-evidence {
+  flex-wrap: wrap;
 }
 
 .workspace > header,
@@ -1068,6 +1121,26 @@ pre {
 #job-summary-content summary {
   cursor: pointer;
   font-weight: 650;
+}
+
+@media (max-width: 1250px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workspace:has(#job-overview:not([hidden])) > .conversation-column,
+  #chat-job-details,
+  #jobs-view {
+    grid-column: 1;
+  }
+
+  #jobs-view {
+    grid-row: 4;
+  }
+
+  .workspace:has(#chat-job-details[hidden]) #jobs-view {
+    grid-row: 3;
+  }
 }
 
 @media (max-width: 760px) {

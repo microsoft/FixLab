@@ -20,6 +20,7 @@
           <nav class="workspace-navigation" aria-label="Workspace sections">
             <button type="button" data-open="chat-view" aria-current="page">Chat</button>
             <button type="button" data-open="jobs-view">Jobs</button>
+            <button type="button" data-open="jobs-view" data-queue-only="true">Job queue</button>
             <button type="button" data-open="details-view">Run details</button>
             <button type="button" data-open="connections-view">Connections</button>
             <button type="button" data-open="settings-view">Settings &amp; usage</button>
@@ -42,7 +43,7 @@
         </div>
       </header>
 
-      <section id="job-lifecycle" class="panel lifecycle-panel" data-area="jobs-view" aria-label="Selected job controls" hidden>
+      <section id="job-lifecycle" class="panel lifecycle-panel" data-area="conversation-controls" aria-label="Selected job controls" hidden>
         <p id="lifecycle-selection"></p>
         <div class="button-row">
           <button id="hold-job" type="button">Hold job</button>
@@ -53,6 +54,16 @@
         <p id="lifecycle-message" class="guidance" role="status" aria-live="polite"></p>
       </section>
 
+      <div id="job-overview">
+        <details id="chat-job-details" class="panel" hidden>
+          <summary>Job details</summary>
+          <div id="details-view"></div>
+        </details>
+        <aside id="jobs-view" aria-label="Jobs">
+          <p id="jobs-empty" class="guidance">No conversations yet. Start one from Chat.</p>
+          <p id="job-queue-empty" class="guidance" hidden>No jobs are waiting in the queue.</p>
+        </aside>
+      </div>
       <div class="conversation-column" id="chat-view" tabindex="-1">
         <section class="chat-welcome" id="chat-welcome">
           <h2>What are we working on?</h2>
@@ -63,6 +74,7 @@
           <h2 id="conversation-state-title">Ready when you are</h2>
           <p id="conversation-state-detail"></p>
         </section>
+        <div id="conversation-controls"></div>
         <section id="chat-thread" class="chat-thread" aria-label="Conversation"></section>
         <div id="chat-panels"></div>
       </div>
@@ -71,10 +83,6 @@
           <h2 id="workspace-tools-title">Run details</h2>
           <button id="close-workspace-tools" type="button" class="secondary">Back to chat</button>
         </div>
-        <div id="jobs-view" hidden>
-          <p id="jobs-empty" class="guidance">No conversations yet. Start one from Chat.</p>
-        </div>
-        <div id="details-view" hidden></div>
         <div id="connections-view" hidden></div>
         <div id="settings-view" hidden></div>
       </aside>
