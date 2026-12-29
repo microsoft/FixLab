@@ -166,6 +166,7 @@ summaryDialog.addEventListener("close", () => {
 
 function openWorkspaceView(viewId) {
   const chat = ["chat-view", "jobs-view", "details-view"].includes(viewId);
+  document.body.classList.toggle("job-list-mode", viewId === "jobs-view");
   chatView.hidden = !chat;
   workspaceTools.hidden = chat;
   jobOverview.hidden = !chat;
@@ -1335,6 +1336,7 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
     button.append(summary, details);
     button.addEventListener("click", () => {
       selectJob(job.id);
+      openWorkspaceView("chat-view");
       renderQueue(currentJob, queue, history, heldJobs);
     });
     item.append(button);

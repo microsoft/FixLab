@@ -173,6 +173,14 @@ test("Jobs offers recorded reports, Word drafts, Excel test cases and retained l
   } }));
   await page.goto(baseUrl);
   await page.getByRole("button", { name: "Jobs", exact: true }).click();
+  await expect(page.locator("#chat-view")).toBeHidden();
+  const dimensions = await page.evaluate(() => ({
+    list: document.querySelector("#jobs-view").getBoundingClientRect().width,
+    workspace: document.querySelector(".workspace").getBoundingClientRect().width,
+    padding: parseFloat(getComputedStyle(document.querySelector(".workspace")).paddingLeft) +
+      parseFloat(getComputedStyle(document.querySelector(".workspace")).paddingRight)
+  }));
+  expect(dimensions.list).toBeCloseTo(dimensions.workspace - dimensions.padding, 0);
   await page.getByRole("button", { name: "View report for Investigate the empty panel." }).click();
   const dialog = page.getByRole("dialog", { name: "Job summary" });
   await expect(dialog.getByRole("link", { name: "Azure DevOps work item 42" }))

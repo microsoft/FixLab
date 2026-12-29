@@ -936,6 +936,17 @@ pre {
   min-width: 0;
 }
 
+body.job-list-mode #chat-view,
+body.job-list-mode #chat-job-details,
+body.job-list-mode #job-lifecycle {
+  display: none;
+}
+
+body.job-list-mode #jobs-view {
+  grid-column: 1 / -1;
+  grid-row: 2;
+}
+
 .test-evidence {
   flex-wrap: wrap;
 }
