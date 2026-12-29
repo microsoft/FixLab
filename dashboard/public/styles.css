@@ -541,25 +541,6 @@ button.secondary {
   gap: .4rem;
 }
 
-#jobs-dialog .history-actions button {
-  display: inline-block;
-}
-
-#jobs-dialog {
-  width: min(1600px, calc(100vw - 2rem));
-  height: calc(100vh - 2rem);
-  max-width: none;
-  max-height: none;
-  border: 1px solid #dcd5ec;
-  border-radius: 12px;
-  background: #fff;
-  color: #242438;
-}
-
-#jobs-dialog::backdrop {
-  background: rgba(25, 20, 45, .6);
-}
-
 #setup-dialog {
   min-width: 0;
   color: #242438;
@@ -684,63 +665,6 @@ button.secondary {
 #setup-dialog .setup-wizard-actions {
   justify-content: flex-end;
   margin-top: 1.25rem;
-}
-
-#jobs-dialog .queue-panel {
-  overflow-x: auto;
-}
-
-#jobs-dialog .history-head,
-#jobs-dialog .job-row {
-  display: grid;
-  grid-template-columns: minmax(200px, 2fr) minmax(130px, 1fr) minmax(90px, .7fr) minmax(100px, .8fr) minmax(100px, .8fr) minmax(180px, 2fr) minmax(175px, 1fr);
-  gap: .6rem;
-  align-items: start;
-  min-width: 1050px;
-}
-
-#jobs-dialog .history-head {
-  font-weight: 700;
-}
-
-#jobs-dialog .history-head span {
-  color: inherit;
-}
-
-#jobs-dialog .history-cell {
-  display: block;
-  overflow-wrap: anywhere;
-  padding: .6rem .25rem;
-}
-
-#jobs-dialog .history-cell a {
-  display: block;
-}
-
-#jobs-dialog .history-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .4rem;
-}
-
-#jobs-dialog .job-expand {
-  grid-column: 1;
-}
-
-@media (max-width: 1320px) {
-  #jobs-dialog .history-head {
-    display: none;
-  }
-
-  #jobs-dialog .job-row {
-    min-width: 0;
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  #jobs-dialog .history-cell::before {
-    content: attr(data-label) ": ";
-    font-weight: 600;
-  }
 }
 
 .table-scroll {
@@ -1239,6 +1163,10 @@ pre {
   padding: 2rem 2.5rem 4rem;
 }
 
+.workspace.jobs-expanded {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 420px);
+}
+
 .workspace > header {
   grid-column: 1 / -1;
   align-items: start;
@@ -1295,6 +1223,91 @@ pre {
 #job-sidebar .job-expand {
   padding: .4rem .65rem;
   font-size: .75rem;
+}
+
+.jobs-display-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-top: .75rem;
+}
+
+.jobs-display-controls button.secondary {
+  margin: 0;
+}
+
+#job-sidebar.jobs-expanded .job-row {
+  padding-bottom: .75rem;
+  border-bottom: 1px solid #eae6f2;
+}
+
+#job-sidebar.jobs-expanded .history-cell {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: 4.5rem minmax(0, 1fr);
+  gap: .15rem .5rem;
+  overflow-wrap: anywhere;
+  font-size: .82rem;
+}
+
+#job-sidebar.jobs-expanded .history-cell::before {
+  content: attr(data-label);
+  color: #625a78;
+  font-weight: 700;
+}
+
+#job-sidebar.jobs-expanded .history-cell a {
+  grid-column: 2;
+}
+
+#job-sidebar.jobs-expanded .history-actions {
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+}
+
+#job-sidebar.jobs-expanded .history-actions button {
+  display: inline-block;
+}
+
+#job-sidebar.jobs-table #jobs-history {
+  overflow-x: auto;
+}
+
+#job-sidebar.jobs-table .history-head,
+#job-sidebar.jobs-table .job-row {
+  display: grid;
+  grid-template-columns: minmax(200px, 2fr) minmax(135px, 1fr) minmax(90px, .7fr) minmax(130px, 1fr) minmax(110px, .8fr) minmax(180px, 2fr) minmax(180px, 1fr);
+  gap: .6rem;
+  min-width: 1100px;
+}
+
+#job-sidebar.jobs-table .history-head {
+  margin-top: .75rem;
+  color: #625a78;
+  font-size: .8rem;
+  font-weight: 700;
+}
+
+#job-sidebar.jobs-table .job-selector,
+#job-sidebar.jobs-table .history-cell,
+#job-sidebar.jobs-table .history-actions {
+  grid-column: auto;
+}
+
+#job-sidebar.jobs-table .history-cell {
+  display: block;
+}
+
+#job-sidebar.jobs-table .history-cell::before {
+  content: none;
+}
+
+#job-sidebar.jobs-table .history-cell a {
+  display: block;
+}
+
+#job-sidebar.jobs-table .job-expand {
+  grid-column: 1;
 }
 
 .workspace > .inspector {
@@ -1660,7 +1673,8 @@ pre {
 }
 
 @media (max-width: 1250px) {
-  .workspace {
+  .workspace,
+  .workspace.jobs-expanded {
     grid-template-columns: minmax(0, 1fr);
     padding-inline: 1.5rem;
   }
@@ -1833,10 +1847,6 @@ pre {
 #job-summary-dialog::backdrop,
 #job-audit-dialog::backdrop {
   background: rgb(20 18 40 / 45%);
-}
-
-#current-job-dialog #queue-panel {
-  display: none;
 }
 
 #current-job-dialog > .section-heading {

@@ -1594,8 +1594,13 @@ function renderSummary() {
   }
 }
 
+let summaryReturnFocus = null;
 function openJobSummary(jobId) {
   if (!observedJobs.has(jobId)) {return;}
+  summaryReturnFocus = {
+    element: document.activeElement,
+    reportJobId: document.activeElement.dataset.reportJobId
+  };
   selectJob(jobId);
   summarySelection = { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId };
   renderSummary();
@@ -1676,8 +1681,13 @@ document.querySelector("#job-summary-close").addEventListener("click", () => sum
 summaryDialog.addEventListener("close", () => {
   summarySelection = null;
   summaryContent.replaceChildren();
-  (document.querySelector("#jobs-dialog").open
-    ? document.querySelector("#jobs-close") : summaryButton).focus();
+  const replacement = summaryReturnFocus?.reportJobId
+    ? [...queueList.querySelectorAll("[data-report-job-id]")].find(
+      (button) => button.dataset.reportJobId === summaryReturnFocus.reportJobId
+    )
+    : null;
+  (summaryReturnFocus?.element.isConnected ? summaryReturnFocus.element : replacement ?? summaryButton).focus();
+  summaryReturnFocus = null;
 });
 const auditButton = document.querySelector("#job-audit-open");
 const diagnosticsDownload = document.querySelector("#job-diagnostics-download");
@@ -1838,16 +1848,35 @@ for (const panel of document.querySelectorAll("[data-area]")) {
 document.querySelector("#chat-panels").append(document.querySelector("#new-job-panel"));
 const jobSidebar = document.querySelector("#job-sidebar");
 jobSidebar.append(queuePanel);
+const jobsToggle = document.querySelector("#jobs-toggle");
+const jobsTableToggle = document.querySelector("#jobs-table-toggle");
+function setJobsTableView(table) {
+  jobSidebar.classList.toggle("jobs-table", table);
+  jobsTableToggle.setAttribute("aria-pressed", String(table));
+  jobsTableToggle.textContent = table ? "Card view" : "Table view";
+  document.querySelector("#jobs-table-hint").hidden = !table;
+  document.querySelector("#jobs-history").tabIndex = table ? 0 : -1;
+}
+function setJobsExpanded(expanded) {
+  jobSidebar.classList.toggle("jobs-expanded", expanded);
+  document.querySelector(".workspace").classList.toggle("jobs-expanded", expanded);
+  jobsToggle.setAttribute("aria-expanded", String(expanded));
+  jobsToggle.textContent = expanded ? "Show less" : "Show history details";
+  jobsTableToggle.hidden = !expanded;
+  if (!expanded) { setJobsTableView(false); }
+}
+jobsToggle.addEventListener("click", () => {
+  setJobsExpanded(jobsToggle.getAttribute("aria-expanded") !== "true");
+});
+jobsTableToggle.addEventListener("click", () => {
+  setJobsTableView(jobsTableToggle.getAttribute("aria-pressed") !== "true");
+});
 chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel);
 
 export function openWorkspaceSection(id) {
   if (!document.querySelector("#setup-dialog").hidden) { setDashboardMode("workspace"); }
   if (id === "queue-panel") {
-    const dialog = document.querySelector("#jobs-dialog");
-    document.querySelector("#jobs-dialog-content").append(queuePanel);
-    if (!dialog.open) {dialog.showModal();}
-    setNavigationExpanded(false);
-    return;
+    setJobsExpanded(true);
   }
   const section = document.getElementById(id);
   if (!section) {
@@ -1868,8 +1897,8 @@ export function openWorkspaceSection(id) {
       ancestor.open = true;
     }
   }
-  const navigationId = id === "details-group" ? id : workspaceTools.contains(section)
-    ? id === "queue-panel" ? id : section.closest(".inspector-group")?.id
+  const navigationId = id === "details-group" || id === "queue-panel" ? id : workspaceTools.contains(section)
+    ? section.closest(".inspector-group")?.id
     : "chat-view";
   for (const button of document.querySelectorAll(".workspace-navigation [data-open]")) {
     if (button.dataset.open === navigationId) {
@@ -1890,11 +1919,6 @@ export function openWorkspaceSection(id) {
   section.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-document.querySelector("#jobs-close").addEventListener("click", () => document.querySelector("#jobs-dialog").close());
-document.querySelector("#jobs-dialog").addEventListener("close", () => {
-  jobSidebar.append(queuePanel);
-  document.querySelector('[data-open="queue-panel"]').focus();
-});
 document.querySelector("#close-workspace-tools").addEventListener("click", () => {
   workspaceTools.hidden = true;
   for (const group of workspaceTools.querySelectorAll(".inspector-group")) {
@@ -3143,6 +3167,7 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     reportButton.type = "button";
     reportButton.className = "secondary";
     reportButton.textContent = "View report";
+    reportButton.dataset.reportJobId = job.id;
     reportButton.setAttribute("aria-label", `View report for ${job.request}`);
     reportButton.addEventListener("click", () => openJobSummary(job.id));
     actions.append(reportButton);
@@ -3153,9 +3178,6 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     openDetails.setAttribute("aria-label", `Open details for ${job.request}`);
     openDetails.addEventListener("click", () => {
       selectJob(job.id);
-      if (document.querySelector("#jobs-dialog").open) {
-        document.querySelector("#jobs-dialog").close();
-      }
       openWorkspaceSection("details-group");
     });
     actions.append(openDetails);

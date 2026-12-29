@@ -580,8 +580,15 @@
             <h3>Running queue</h3>
             <span id="queue-count"></span>
           </div>
-          <div class="history-head" aria-hidden="true"><span>Job</span><span>Date</span><span>Status</span><span>ADO</span><span>PR</span><span>Summary</span><span>Actions</span></div>
-          <ol id="queue-list"></ol>
+          <div class="jobs-display-controls">
+            <button id="jobs-toggle" type="button" class="secondary" aria-expanded="false" aria-controls="jobs-history">Show history details</button>
+            <button id="jobs-table-toggle" type="button" class="secondary" aria-pressed="false" hidden>Table view</button>
+          </div>
+          <p id="jobs-table-hint" class="guidance" hidden>Scroll horizontally to see all columns.</p>
+          <div id="jobs-history" role="region" aria-label="Job history" tabindex="-1">
+            <div class="history-head" aria-hidden="true"><span>Job</span><span>Date</span><span>Status</span><span>ADO</span><span>PR</span><span>Summary</span><span>Actions</span></div>
+            <ol id="queue-list"></ol>
+          </div>
         </div>
         <div class="job-controls">
           <div class="section-heading">
@@ -980,13 +987,6 @@
         <button id="job-report-download" type="button">Download Word report</button>
       </div>
       <article id="job-summary-content"></article>
-    </dialog>
-    <dialog id="jobs-dialog" aria-labelledby="jobs-dialog-title">
-      <div class="section-heading">
-        <h2 id="jobs-dialog-title">Jobs</h2>
-        <button id="jobs-close" type="button">Close jobs</button>
-      </div>
-      <div id="jobs-dialog-content"></div>
     </dialog>
     <dialog id="job-audit-dialog" aria-labelledby="job-audit-title">
       <div class="section-heading">

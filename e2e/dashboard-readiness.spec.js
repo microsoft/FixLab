@@ -3839,9 +3839,11 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   await mockChatWorkspace(page, { history: [old, recorded] });
   await page.goto(baseUrl);
   await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
-  const jobs = page.getByRole("dialog", { name: "Jobs" });
+  const jobs = page.locator("#job-sidebar");
   await expect(jobs).toBeVisible();
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
   const row = jobs.locator(".job-row").filter({ hasText: recorded.request });
+  await expect(row.locator('[data-label="Date"]')).toBeVisible();
   await expect(row.locator('[data-label="Date"]')).not.toHaveText("Not recorded");
   await expect(row.locator('[data-label="Status"]')).toHaveText("blocked");
   await expect(row.locator('[data-label="ADO"] a')).toHaveCount(2);
@@ -3851,6 +3853,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   await expect(row.locator('[data-label="PR"] a').first()).toHaveAttribute("href", recorded.pullRequestLinks[0]);
   await expect(row.locator('[data-label="PR"] a').last()).toHaveAttribute("href", recorded.pullRequestLinks[1]);
   await expect(row.locator('[data-label="Summary"]')).toHaveText("Recorded diagnosis");
+  await page.screenshot({ path: test.info().outputPath("jobs-sidebar.png"), fullPage: true });
   const oldRow = jobs.locator(".job-row").filter({ hasText: old.request });
   await expect(oldRow.locator('[data-label="ADO"]')).toHaveText("Not recorded");
   await expect(oldRow.locator('[data-label="PR"]')).toHaveText("Not recorded");
@@ -3858,7 +3861,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   await expect(oldRow.locator('[data-label="Summary"]')).toHaveText("Not recorded");
   await expect(jobs.getByRole("button", { name: /technical spec|test cases|test draft/iu })).toHaveCount(0);
   await row.getByRole("button", { name: `Open details for ${recorded.request}` }).click();
-  await expect(jobs).toBeHidden();
+  await expect(jobs).toBeVisible();
   const details = page.locator("#job-detail-documents");
   await expect(details).toContainText(recorded.request);
   for (const [label, extension, marker] of [
@@ -3904,7 +3907,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   recorded.status = "completed";
   await expect(row.locator('[data-label="Status"]')).toHaveText("completed");
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(jobs.locator(".history-head")).toBeHidden();
+  await expect(row.locator('[data-label="Summary"]')).toBeVisible();
   expect(await row.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
   await row.getByRole("button", { name: `View report for ${recorded.request}` }).click();
   const summary = page.getByRole("dialog", { name: "Job summary" });
@@ -3919,7 +3922,10 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   for (const text of ["FixLab job report", "Root cause: Missing state guard", "Code fix: Guard empty state", "Gate unit: passed"]) {
     expect(reportBytes.includes(Buffer.from(text))).toBe(true);
   }
+  recorded.status = "blocked";
+  await expect(row.locator('[data-label="Status"]')).toHaveText("blocked");
   await summary.getByRole("button", { name: "Close summary" }).click();
+  await expect(row.getByRole("button", { name: `View report for ${recorded.request}` })).toBeFocused();
   await oldRow.getByRole("button", { name: `View report for ${old.request}` }).click();
   await expect(summary).toContainText("Detailed code-change explanation was not retained");
   await expect(summary).toContainText("No executor-backed gate results recorded.");
@@ -4301,7 +4307,7 @@ test("chat keeps manual permissions inline and mobile layout within the viewport
   await page.screenshot({ path: test.info().outputPath("chat-workspace-mobile.png"), fullPage: true });
 });
 
-test("Jobs navigation opens full-screen history without changing jobs", async ({ page }) => {
+test("Jobs navigation expands history in the sidebar without changing jobs", async ({ page }) => {
   let posts = 0;
   page.on("request", (request) => { if (request.method() === "POST") { posts++; } });
   const job = { id: "queue-current", request: "Synthetic blocked browser check",
@@ -4311,19 +4317,51 @@ test("Jobs navigation opens full-screen history without changing jobs", async ({
     id: "queue-next", request: "Synthetic next bug", requestType: "bug-fix",
     mode: "playwright-only", status: "queued", position: 1, bugCount: 1
   }] });
+  await page.setViewportSize({ width: 1500, height: 1000 });
   await page.goto(baseUrl);
+  await page.locator("#request").fill("Keep this draft");
   await expect(page.locator("#queue-nav-count")).toHaveText("1");
   await expect(page.locator("#details-group")).not.toHaveAttribute("open");
   await page.locator("[data-open=queue-panel]").click();
-  await expect(page.getByRole("dialog", { name: "Jobs" })).toBeVisible();
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
   await expect(page.locator("#queue-panel")).toBeInViewport();
-  await expect(page.locator("#jobs-dialog-content > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#job-sidebar > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "true");
+  const conversation = await page.locator("#chat-view").boundingBox();
+  const sidebar = await page.locator("#job-sidebar").boundingBox();
+  expect(sidebar.x).toBeGreaterThanOrEqual(conversation.x + conversation.width - 1);
   await expect(page.locator("#queue-list")).toHaveJSProperty("tagName", "OL");
   await expect(page.locator("#queue-list > li")).toHaveCount(2);
   await expect(page.locator("#queue-list")).toContainText("Waiting #1");
   await expect(page.locator("#queue-list")).toContainText("Synthetic next bug");
-  await page.locator("#jobs-close").click();
-  await expect(page.locator("#job-sidebar > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeVisible();
+  await page.locator("#jobs-table-toggle").click();
+  await expect(page.locator("#jobs-table-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#jobs-table-hint")).toBeVisible();
+  await expect(page.locator("#jobs-history")).toHaveAttribute("tabindex", "0");
+  await expect(page.locator("#jobs-history .history-head")).toBeVisible();
+  await expect(page.locator("#jobs-history .history-head")).toContainText("Date");
+  await expect(page.locator("#jobs-history .history-head")).toContainText("Summary");
+  const dateCell = await page.locator('#queue-list .job-row').first().locator('[data-label="Date"]').boundingBox();
+  const statusCell = await page.locator('#queue-list .job-row').first().locator('[data-label="Status"]').boundingBox();
+  expect(statusCell.x).toBeGreaterThan(dateCell.x + dateCell.width - 1);
+  expect(statusCell.y).toBe(dateCell.y);
+  expect(await page.locator("#jobs-history").evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("jobs-table-sidebar.png"), fullPage: true });
+  await page.locator("#jobs-table-toggle").click();
+  await expect(page.locator("#jobs-history .history-head")).toBeHidden();
+  await page.locator("#jobs-toggle").click();
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeHidden();
+  await expect(page.locator("#request")).toHaveValue("Keep this draft");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("#navigation-toggle").click();
+  await page.locator("[data-open=queue-panel]").click();
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
   expect(posts).toBe(0);
 });
 
