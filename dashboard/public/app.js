@@ -2004,18 +2004,24 @@ function renderRepositoryCatalog() {
   }
   const listed = new Set([...repositories.keys()].map((path) => path.toLowerCase()));
   for (const saved of savedWorkspaces) {
-    if (saved.current || listed.has(saved.path.toLowerCase())) { continue; }
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "repository-link";
-    button.title = saved.path;
+    if (listed.has(saved.path.toLowerCase())) { continue; }
+    const item = document.createElement(saved.current ? "a" : "button");
+    item.className = "repository-link";
+    item.title = saved.path;
     const name = document.createElement("strong");
     name.textContent = saved.name;
     const status = document.createElement("small");
-    status.textContent = "Saved, open on demand";
-    button.append(name, status);
-    button.addEventListener("click", () => openWorkspace(saved.path, button));
-    list.append(button);
+    status.textContent = saved.current ? "Current workspace" : "Saved, open on demand";
+    item.append(name, status);
+    if (saved.current) {
+      item.href = "/";
+      item.setAttribute("aria-current", "page");
+      list.prepend(item);
+    } else {
+      item.type = "button";
+      item.addEventListener("click", () => openWorkspace(saved.path, item));
+      list.append(item);
+    }
   }
 }
 

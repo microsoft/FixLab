@@ -119,9 +119,15 @@ test("same-folder admission prepares and persists the branch before executor sta
   };
   assert.equal(await prepareSameFolderAdmission(options), true);
   events.push("executor");
-  assert.deepEqual(events, ["owners", "reserve", "pending", "prepare", "confirmed", "release", "executor"]);
+  assert.deepEqual(events, ["pending", "owners", "reserve", "prepare", "confirmed", "release", "executor"]);
   assert.deepEqual(job.sameFolderBranch, { ...receipt, status: "confirmed" });
   assert.equal(job.sameFolderPreparationPending, false);
+
+  delete job.sameFolderBranch;
+  await assert.rejects(prepareSameFolderAdmission({
+    ...options, inspectOwners: async () => [{ id: "stale", available: false }]
+  }), { code: "FIXLAB_BRANCH_RESOURCES_RUNNING" });
+  assert.equal(await prepareSameFolderAdmission({ ...options, resume: true }), true);
 });
 
 test("same-folder admission blocks ambiguous, dirty and published work before executor start", async () => {
@@ -147,7 +153,7 @@ test("same-folder admission blocks ambiguous, dirty and published work before ex
       return true;
     });
     assert.equal(job.sameFolderBranch, undefined);
-    assert.deepEqual(events, reason === "ambiguous" ? [] : ["owners", "reserve", "persist", "prepare", "release"]);
+    assert.deepEqual(events, reason === "ambiguous" ? [] : ["persist", "owners", "reserve", "prepare", "release"]);
   }
 });
 
@@ -168,7 +174,7 @@ test("same-folder admission retains uncertain switch receipts and requires revie
   }), /uncertain/);
   assert.deepEqual(job.sameFolderBranch, { ...receipt, status: "uncertain" });
   assert.match(job.recoveryError, /review/i);
-  assert.deepEqual(events, ["reserve", "pending", "uncertain", "release"]);
+  assert.deepEqual(events, ["pending", "reserve", "uncertain", "release"]);
 });
 
 test("same-folder admission preserves verified resumes and skips explicit worktree modes", async () => {

@@ -197,6 +197,9 @@ export async function prepareSameFolderAdmission({
       code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
     });
   }
+  // Marked before the resource checks so a retry after they fail can prepare the branch.
+  job.sameFolderPreparationPending = true;
+  persistState();
   const owners = await inspectOwners();
   if (owners.some((owner) => !owner.available || (owner.id !== ownerId &&
       (owner.frontend?.running || owner.authentication?.running))) || resourcesRunning()) {
@@ -206,8 +209,6 @@ export async function prepareSameFolderAdmission({
   }
   await reserveTesting(job);
   try {
-    job.sameFolderPreparationPending = true;
-    persistState();
     if (job.reviewedRemoteDefault && resolveDefaultBranch(repository) !== job.baseBranch) {
       throw Object.assign(new Error("Origin's default branch changed since review. Review a new branch plan."), {
         code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
@@ -6562,7 +6563,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     }
 
     if (request.method === "GET" && requestUrl.pathname === "/api/provider-capabilities") {
-      const profile = loadRepositoryProfile(resolvedRepository);
+      // A repository that has not been onboarded has no profile yet.
+      const profile = existsSync(join(resolvedRepository, profileRelativePath))
+        ? loadRepositoryProfile(resolvedRepository) : {};
       const sapAvailable = isSapWorkspace(profile);
       sendJson(response, 200, {
         workspaceType: ["repository", "connected-system", "hybrid"].includes(profile.workspaceType)

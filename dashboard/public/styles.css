@@ -1847,6 +1847,17 @@ label[hidden] + .option-help {
   .run-options {
     margin: .5rem 0;
   }
+
+  .intake-choice label {
+    display: inline-block;
+    margin-right: 1rem;
+  }
+
+  /* Keeps Start job reachable without scrolling on phones. */
+  #request {
+    height: 4rem;
+    min-height: 4rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

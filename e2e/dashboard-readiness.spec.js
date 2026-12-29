@@ -2303,7 +2303,6 @@ test("dashboard exposes repository readiness through the running server", async 
     "DEV",
     "SIT"
   ]);
-  await page.getByText("Run options", { exact: true }).click();
   await expect(
     page.locator('input[name="recordPlaywrightVideo"]')
   ).toBeVisible();
@@ -4808,6 +4807,8 @@ test("local repository chat onboarding and settings require a reviewed apply and
       await expect(page.locator("#repository-onboarding-label")).toHaveText(field.label);
       if (field.key === "name" || field.key === "branchUserId") {
         await page.locator("#repository-onboarding-answer").fill(field.key === "name" ? "Configured in chat" : "synthetic-user");
+        await page.locator("#repository-onboarding-form button[type=submit]").click();
+      } else if (field.optional && field.type === "text") {
         await page.locator("#repository-onboarding-form button[type=submit]").click();
       } else {
         await page.locator("#repository-onboarding-suggested").click();

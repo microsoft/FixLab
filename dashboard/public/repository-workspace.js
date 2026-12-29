@@ -124,7 +124,7 @@ function question() {
       appendMessage("FixLab", `${field.label}${hint ? ` Suggested: ${hint}` : ""}`);
       document.querySelector("#repository-onboarding-label").textContent = field.label;
       wizardAnswer.value = "";
-      wizardAnswer.placeholder = hint;
+      wizardAnswer.placeholder = hint || (field.optional ? "Optional: leave blank and submit to skip" : "");
       suggested.hidden = !hint;
       wizardAnswer.focus();
       return;
