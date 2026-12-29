@@ -70,8 +70,9 @@ rerun the test or create replacement evidence.
 For a new repository fix branch, use `fixlab sync-base --fetch-only` with the
 selected base branch, or omit it for the remote default. Create a branch in the
 same folder directly from the returned commit. For an existing job or PR
-branch, run `fixlab sync-base` in that folder to rebase onto the base before
-new implementation or PR updates. Do not sync read-only work. For uncommitted
+branch, run `fixlab sync-base` in that folder before new implementation or PR
+updates. Never rebase a published branch; offer a non-rewriting merge plan when
+it needs synchronization. Do not sync read-only work. For uncommitted
 changes, offer a stash plan for explicit approval or let the user handle them,
 then resume the same job. Never stash credentials or local FixLab configuration,
 reset, force-push, or overwrite work. Explain conflicts and fetch failures;

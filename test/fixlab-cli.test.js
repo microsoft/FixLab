@@ -61,12 +61,18 @@ test("sync-base rebases from the selected or default base and preserves local co
     writeFileSync(join(repo, "base.txt"), "job change\n");
     git(repo, "add", "base.txt");
     git(repo, "commit", "-m", "job change");
+    git(repo, "push", "origin", "job");
+    git(repo, "branch", "job-unpublished");
     git(repo, "checkout", "main");
     writeFileSync(join(repo, "base.txt"), "base change\n");
     git(repo, "add", "base.txt");
     git(repo, "commit", "-m", "base change");
     git(repo, "push");
     git(repo, "checkout", "job");
+    const before = git(repo, "rev-parse", "HEAD");
+    assert.throws(() => syncExistingBranch(repo), /published.*merge plan/);
+    assert.equal(git(repo, "rev-parse", "HEAD"), before);
+    git(repo, "checkout", "job-unpublished");
     assert.throws(() => syncExistingBranch(repo), /resolve conflicts/);
     assert.match(readFileSync(join(repo, "base.txt"), "utf8"), /<<<<<<< /);
     assert.equal(readFileSync(join(repo, ".github", "fixlab", "profile.json"), "utf8"), "{}");
@@ -1052,6 +1058,10 @@ test("test runner plans without execution and propagates real Node test results"
       id: "unit", framework: "node", workingDirectory: ".",
       command: { executable: "node", args: ["--test"] },
       testPatterns: ["*.test.cjs"]
+    }, {
+      id: "browser", framework: "playwright", workingDirectory: ".",
+      command: { executable: "node", args: ["browser.js"] },
+      testPatterns: ["browser.js"]
     });
     writeFileSync(profilePath, JSON.stringify(profile));
     writeFileSync(join(repository, "passing.test.cjs"), [
@@ -1078,6 +1088,20 @@ test("test runner plans without execution and propagates real Node test results"
     const unknown = run(["test", repository, "--runner", "missing", "--yes"], repository);
     assert.equal(unknown.status, 1);
     assert.match(unknown.stderr, /runnerId/);
+    const disabled = run(["test", repository, "--runner", "browser", "--yes"], repository);
+    assert.equal(disabled.status, 1);
+    assert.match(disabled.stderr, /unavailable under the current live-test policy/);
+    const disabledRun = run(["run", repository, "--runner", "browser", "--", "Validate"], repository);
+    assert.equal(disabledRun.status, 1);
+    assert.match(disabledRun.stderr, /browser automation is disabled/);
+    profile.browserAutomation.enabled = true;
+    profile.browserAutomation.mode = "api";
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const apiRun = run(["run", repository, "--", "Validate"], repository);
+    assert.equal(apiRun.status, 1);
+    assert.match(apiRun.stderr, /API-only live execution is not supported/);
+    const apiRunner = run(["test", repository, "--runner", "browser", "--yes"], repository);
+    assert.equal(apiRunner.status, 1);
   } finally {
     rmSync(repository, { recursive: true, force: true });
   }

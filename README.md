@@ -34,6 +34,17 @@ The dashboard reports actual runtime token usage and initial prompt bytes.
 Missing usage is unavailable, not zero. Stage loading reduces initial context,
 but total token savings depend on caching and tool use, not prompt size alone.
 
+Open **Jobs** to select a job and view its recorded analysis, changes, and
+available work-item and pull-request links. On request, download a Word job
+report or technical-specification draft, or an Excel test-case draft. These
+documents use recorded evidence only; missing details require human review.
+The available log is bounded and historical logs may no longer be retained.
+
+**Settings & usage** can discover local browser and API application candidates
+without running them. Suggestions fill empty fields only and must be reviewed
+and saved explicitly. API-only settings can be saved, but API-only live
+execution remains blocked in this version.
+
 Repository-defined `testing.runners` support language-independent execution:
 
 ```shell

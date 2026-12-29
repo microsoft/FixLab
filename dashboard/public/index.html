@@ -20,7 +20,6 @@
           <nav class="workspace-navigation" aria-label="Workspace sections">
             <button type="button" data-open="chat-view" aria-current="page">Chat</button>
             <button type="button" data-open="jobs-view">Jobs</button>
-            <button type="button" data-open="jobs-view" data-queue-only="true">Job queue</button>
             <button type="button" data-open="details-view">Run details</button>
             <button type="button" data-open="connections-view">Connections</button>
             <button type="button" data-open="settings-view">Settings &amp; usage</button>
@@ -97,6 +96,56 @@
           <button id="playwright-check" type="button">Check status</button>
           <button id="playwright-connect" type="button">Connect Playwright</button>
         </div>
+      </section>
+
+      <section class="panel" data-area="settings-view">
+        <div class="section-heading">
+          <h2>Live-test setup</h2>
+          <button id="live-config-reload" type="button">Reload setup</button>
+        </div>
+        <p class="guidance">Find local applications and Playwright scripts without running them. Select suggestions to fill empty fields, then review and save. Authentication state is not created by discovery.</p>
+        <p class="guidance">API-only settings may be saved for later, but API-only live execution is not yet supported and will be blocked.</p>
+        <form id="live-config-form">
+          <label for="live-config-mode">Live-test type</label>
+          <select id="live-config-mode"><option value="browser">Browser</option><option value="api">API only (configuration only)</option></select>
+          <div class="button-row"><button id="live-config-discover" type="button">Find repository settings</button></div>
+          <label for="live-config-app-suggestion">Application suggestion</label>
+          <select id="live-config-app-suggestion"><option value="">Select an application</option></select>
+          <label for="live-config-runner-suggestion">Playwright suggestion</label>
+          <select id="live-config-runner-suggestion"><option value="">Select a runner</option></select>
+          <button id="live-config-apply" type="button">Use selected suggestions</button>
+          <p id="live-config-discovery-message" class="guidance" role="status"></p>
+          <label for="live-config-app-directory">Application directory</label>
+          <input id="live-config-app-directory" type="text" maxlength="500" required>
+          <label for="live-config-app-command">Application startup command</label>
+          <input id="live-config-app-command" type="text" maxlength="1000" required>
+          <label for="live-config-port">Application port</label>
+          <input id="live-config-port" type="number" min="1" max="65535" required>
+          <label for="live-config-health">Local health URL</label>
+          <input id="live-config-health" type="url" required>
+          <label for="live-config-test-directory">Playwright directory</label>
+          <input id="live-config-test-directory" type="text" maxlength="500" required>
+          <label for="live-config-test-command">Playwright test command</label>
+          <input id="live-config-test-command" type="text" maxlength="1000" required>
+          <label for="live-config-auth-required">Authentication required?</label>
+          <select id="live-config-auth-required" required>
+            <option value="">Select an option</option><option value="yes">Yes</option><option value="no">No</option>
+          </select>
+          <div id="live-config-auth-fields" hidden>
+            <label for="live-config-auth-command">Sign-in command</label>
+            <input id="live-config-auth-command" type="text" maxlength="1000">
+            <label for="live-config-auth-paths">Authentication status paths, one per line</label>
+            <textarea id="live-config-auth-paths"></textarea>
+          </div>
+          <div id="live-config-api-fields" hidden>
+            <label for="live-config-proof">API authentication proof command (when authentication is required)</label>
+            <input id="live-config-proof" type="text" maxlength="1000">
+            <label for="live-config-origins">Approved non-production API origins, one per line</label>
+            <textarea id="live-config-origins"></textarea>
+          </div>
+          <button id="live-config-save" type="submit" disabled>Save live-test setup</button>
+        </form>
+        <p id="live-config-message" class="guidance" role="status" aria-live="polite"></p>
       </section>
 
       <section id="live-test-settings" class="panel" data-area="settings-view">
@@ -222,7 +271,7 @@
           </fieldset>
           <label for="base-branch">Base branch (optional)</label>
           <input id="base-branch" name="baseBranch" type="text" maxlength="200" placeholder="Repository default, for example main or develop">
-          <p class="guidance">New fix branches start from the latest base in this folder. Existing job branches rebase onto it. FixLab will help you resolve local changes or conflicts and resume.</p>
+          <p class="guidance">New fix branches start from the latest base in this folder. Unpublished branches can rebase; published branches require a non-rewriting sync plan. FixLab helps you resolve local changes or conflicts and resume.</p>
           <label for="target-environment">Validation environment</label>
           <select id="target-environment" name="targetEnvironment">
             <option value="">Profile default</option>
@@ -379,6 +428,12 @@
         <button id="job-summary-close" type="button">Close summary</button>
       </div>
       <p class="guidance">Recorded results for the selected job, refreshed while open. Opening this summary makes no AI call and does not run tests or change the job. Missing findings remain unverified.</p>
+      <div class="button-row">
+        <button id="job-report-download" type="button">Download job report (.docx)</button>
+        <button id="job-spec-download" type="button">Create technical spec (.docx)</button>
+        <button id="job-tests-download" type="button">Create test cases (.xlsx)</button>
+        <button id="job-logs-open" type="button">View retained logs</button>
+      </div>
       <article id="job-summary-content"></article>
     </dialog>
     <script type="module" src="/app.js"></script>

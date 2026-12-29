@@ -1,5 +1,6 @@
 import { buildAdoTestFile } from "./test-specifications.js";
 import { jobSummarySections, summaryText } from "./job-summary.js";
+import { createJobWordDocument, createTestCaseWorkbook, relatedJobLinks } from "./office-documents.js";
 
 const stageNames = [
   "intake",
@@ -66,8 +67,9 @@ function renderSummary() {
     return;
   }
   const sections = jobSummarySections(job, stageNames);
+  const links = relatedJobLinks(job);
   const logs = (job.logs ?? []).slice(-200).map((entry) => summaryText(entry.message));
-  const signature = JSON.stringify([sections, logs, job.droppedLogs]);
+  const signature = JSON.stringify([sections, links, logs, job.droppedLogs]);
   if (signature === summarySignature) { return; }
   summarySignature = signature;
   const logsOpen = summaryContent.querySelector("details")?.open ?? false;
@@ -84,6 +86,27 @@ function renderSummary() {
     }
     summaryContent.append(heading, list);
   }
+  const linkHeading = document.createElement("h3");
+  linkHeading.textContent = "Related work items and pull requests";
+  summaryContent.append(linkHeading);
+  if (links.length) {
+    const list = document.createElement("ul");
+    for (const link of links) {
+      const item = document.createElement("li");
+      const anchor = document.createElement("a");
+      anchor.href = link.url;
+      anchor.textContent = link.label;
+      anchor.target = "_blank";
+      anchor.rel = "noopener noreferrer";
+      item.append(anchor);
+      list.append(item);
+    }
+    summaryContent.append(list);
+  } else {
+    const missing = document.createElement("p");
+    missing.textContent = "No work-item or pull-request links were recorded.";
+    summaryContent.append(missing);
+  }
   const details = document.createElement("details");
   details.open = logsOpen;
   const label = document.createElement("summary");
@@ -99,12 +122,39 @@ function renderSummary() {
   summaryDialog.scrollTop = scrollTop;
 }
 
-summaryButton.addEventListener("click", () => {
-  if (composingNewConversation || !observedJobs.has(selectedJobId)) { return; }
-  summarySelection = { repository: dashboardRepository, jobId: selectedJobId };
+function openJobSummary(jobId) {
+  if (!observedJobs.has(jobId)) { return; }
+  selectJob(jobId);
+  summarySelection = { repository: dashboardRepository, jobId };
   summarySignature = "";
   renderSummary();
   summaryDialog.showModal();
+}
+summaryButton.addEventListener("click", () => {
+  if (composingNewConversation) { return; }
+  openJobSummary(selectedJobId);
+});
+function downloadJobDocument(kind) {
+  const job = summarySelection?.repository === dashboardRepository
+    ? observedJobs.get(summarySelection.jobId) : null;
+  if (!job) { return; }
+  const file = kind === "tests" ? createTestCaseWorkbook(job) : createJobWordDocument(job, stageNames, kind);
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.${kind === "tests" ? "xlsx" : "docx"}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+document.querySelector("#job-report-download").addEventListener("click", () => downloadJobDocument("report"));
+document.querySelector("#job-spec-download").addEventListener("click", () => downloadJobDocument("spec"));
+document.querySelector("#job-tests-download").addEventListener("click", () => downloadJobDocument("tests"));
+document.querySelector("#job-logs-open").addEventListener("click", () => {
+  if (!summarySelection || summarySelection.repository !== dashboardRepository) { return; }
+  selectJob(summarySelection.jobId);
+  summaryDialog.close();
+  openWorkspaceView("details-view");
+  document.querySelector("#logs").scrollIntoView({ block: "nearest" });
 });
 document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
 summaryDialog.addEventListener("close", () => {
@@ -451,6 +501,126 @@ liveAccessForm.addEventListener("submit", async (event) => {
   }
 });
 document.querySelector("#live-access-reload").addEventListener("click", refreshBrowserSettings);
+
+const liveConfigForm = document.querySelector("#live-config-form");
+const liveConfigMode = document.querySelector("#live-config-mode");
+const liveConfigMessage = document.querySelector("#live-config-message");
+const liveDiscoveryMessage = document.querySelector("#live-config-discovery-message");
+const liveConfigSave = document.querySelector("#live-config-save");
+const liveConfigFields = {
+  appDirectory: "#live-config-app-directory", appCommand: "#live-config-app-command",
+  port: "#live-config-port", healthUrl: "#live-config-health",
+  testDirectory: "#live-config-test-directory", testCommand: "#live-config-test-command",
+  authRequired: "#live-config-auth-required", authCommand: "#live-config-auth-command",
+  authPaths: "#live-config-auth-paths", proofCommand: "#live-config-proof", apiOrigins: "#live-config-origins"
+};
+const liveConfigDrafts = new Map();
+let liveConfigRevision = null;
+let liveConfigPreviousMode = "browser";
+let liveSuggestions = { applications: [], runners: [] };
+
+function liveConfigInput() {
+  const values = Object.fromEntries(Object.entries(liveConfigFields).map(([name, selector]) =>
+    [name, document.querySelector(selector).value.trim()]));
+  return {
+    ...values, mode: liveConfigMode.value,
+    authRequired: values.authRequired === "" ? null : values.authRequired === "yes",
+    authPaths: values.authPaths.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
+    apiOrigins: values.apiOrigins.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean)
+  };
+}
+
+function renderLiveConfigFields(configuration = {}) {
+  for (const [name, selector] of Object.entries(liveConfigFields)) {
+    let value = configuration[name] ?? "";
+    if (name === "authRequired") { value = value === true ? "yes" : value === false ? "no" : ""; }
+    if (Array.isArray(value)) { value = value.join("\n"); }
+    document.querySelector(selector).value = String(value);
+  }
+  document.querySelector("#live-config-auth-fields").hidden =
+    document.querySelector("#live-config-auth-required").value !== "yes";
+  document.querySelector("#live-config-api-fields").hidden = liveConfigMode.value !== "api";
+}
+
+function renderLiveSuggestions() {
+  for (const [selector, entries, placeholder] of [
+    ["#live-config-app-suggestion", liveSuggestions.applications, "Select an application"],
+    ["#live-config-runner-suggestion", liveSuggestions.runners, "Select a runner"]
+  ]) {
+    const select = document.querySelector(selector);
+    select.replaceChildren(new Option(placeholder, ""), ...entries.map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.kind === liveConfigMode.value || entry.kind === "both")
+      .map(({ entry, index }) => new Option(`${entry.directory} — ${entry.command} (${entry.source})`, String(index))));
+  }
+}
+
+async function refreshLiveConfig() {
+  liveConfigSave.disabled = true;
+  try {
+    const result = await fetchJson("/api/live-test-configuration");
+    liveConfigRevision = result.revision;
+    liveConfigMode.value = result.configuration.mode;
+    liveConfigPreviousMode = result.configuration.mode;
+    liveConfigDrafts.clear();
+    renderLiveConfigFields(result.configuration);
+    renderLiveSuggestions();
+    liveConfigSave.disabled = false;
+    liveConfigMessage.textContent = "Settings loaded. Changes are saved only when you choose Save.";
+  } catch (error) { liveConfigMessage.textContent = error.message; }
+}
+
+document.querySelector("#live-config-reload").addEventListener("click", refreshLiveConfig);
+document.querySelector("#live-config-auth-required").addEventListener("change", () => {
+  document.querySelector("#live-config-auth-fields").hidden =
+    document.querySelector("#live-config-auth-required").value !== "yes";
+});
+liveConfigMode.addEventListener("change", () => {
+  const previous = liveConfigInput();
+  previous.mode = liveConfigPreviousMode;
+  liveConfigDrafts.set(liveConfigPreviousMode, previous);
+  liveConfigPreviousMode = liveConfigMode.value;
+  renderLiveConfigFields(liveConfigDrafts.get(liveConfigMode.value));
+  renderLiveSuggestions();
+});
+document.querySelector("#live-config-discover").addEventListener("click", async () => {
+  try {
+    liveSuggestions = await fetchJson("/api/live-test-discovery");
+    renderLiveSuggestions();
+    liveDiscoveryMessage.textContent = `Found ${liveSuggestions.applications.length} applications and ${liveSuggestions.runners.length} runners. Review each choice.`;
+  } catch (error) { liveDiscoveryMessage.textContent = error.message; }
+});
+document.querySelector("#live-config-apply").addEventListener("click", () => {
+  const appIndex = document.querySelector("#live-config-app-suggestion").value;
+  const runnerIndex = document.querySelector("#live-config-runner-suggestion").value;
+  const app = appIndex === "" ? null : liveSuggestions.applications[Number(appIndex)];
+  const runner = runnerIndex === "" ? null : liveSuggestions.runners[Number(runnerIndex)];
+  if (!app && !runner) { liveDiscoveryMessage.textContent = "Select an application or runner first."; return; }
+  for (const [name, value] of Object.entries({
+    appDirectory: app?.directory, appCommand: app?.command, port: app?.port,
+    healthUrl: app?.healthUrl, testDirectory: runner?.directory, testCommand: runner?.command
+  })) {
+    const field = document.querySelector(liveConfigFields[name]);
+    if (!field.value && value !== undefined && value !== null) { field.value = String(value); }
+  }
+  liveDiscoveryMessage.textContent = "Suggestions filled empty fields only. Review all values and authentication.";
+});
+liveConfigForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  liveConfigSave.disabled = true;
+  try {
+    const result = await fetchJson("/api/live-test-configuration", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: liveConfigRevision, configuration: liveConfigInput() })
+    });
+    liveConfigRevision = result.revision;
+    renderLiveConfigFields(result.configuration);
+    liveConfigMessage.textContent = result.configuration.mode === "api"
+      ? "API settings saved. API-only live execution remains unsupported and blocked."
+      : "Live-test setup saved for this repository. No sign-in or tests were run.";
+    await refresh();
+  } catch (error) { liveConfigMessage.textContent = error.message; }
+  finally { liveConfigSave.disabled = false; }
+});
 
 browserTargetSelect.addEventListener("change", () => {
   const target = browserTargets.find((entry) => entry.id === browserTargetSelect.value);
@@ -1168,6 +1338,13 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
       renderQueue(currentJob, queue, history, heldJobs);
     });
     item.append(button);
+    const reportButton = document.createElement("button");
+    reportButton.type = "button";
+    reportButton.className = "secondary";
+    reportButton.textContent = "View report";
+    reportButton.setAttribute("aria-label", `View report for ${job.request}`);
+    reportButton.addEventListener("click", () => openJobSummary(job.id));
+    item.append(reportButton);
     if (job.request.length > 160) {
       const expandButton = document.createElement("button");
       const expanded = expandedJobIds.has(job.id);
@@ -1989,6 +2166,7 @@ refreshPlaywrightStatus();
 refreshPlaywrightEvidence();
 refreshOnboarding();
 refreshBrowserSettings();
+refreshLiveConfig();
 setInterval(refresh, 1000);
 setInterval(refreshMetrics, 5000);
 setInterval(refreshPlaywrightStatus, 5000);

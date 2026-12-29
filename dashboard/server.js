@@ -46,6 +46,9 @@ import {
 } from "./testing.js";
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
+import { discoverLiveTests } from "./live-discovery.js";
+import { liveConfigurationView, updateLiveConfiguration } from "./live-configuration.js";
+import { safeJobLink } from "./public/office-documents.js";
 import {
   browserTargetWriteMode,
   configuredBrowserTargets,
@@ -125,6 +128,7 @@ const staticFiles = new Map([
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
   ["/job-summary.js", "job-summary.js"],
+  ["/office-documents.js", "office-documents.js"],
   ["/test-specifications.js", "test-specifications.js"],
   ["/styles.css", "styles.css"]
 ]);
@@ -133,7 +137,6 @@ const contentTypes = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8"
 };
-
 export function validatePort(value) {
   const text = String(value);
   if (!/^\d+$/.test(text)) {
@@ -147,6 +150,9 @@ export function validatePort(value) {
 }
 
 export function validateLiveTestProfile(profile, repository, { skipLiveTest = false } = {}) {
+  if (!skipLiveTest && profile?.browserAutomation?.mode === "api") {
+    return { ok: false, detail: "API-only live execution is not supported by this FixLab version; use browser mode or explicitly skip live validation" };
+  }
   if (skipLiveTest || profile?.browserAutomation?.enabled === false) {
     try {
       const idleTimeout = profile?.validation?.agentIdleTimeoutMinutes;
@@ -326,6 +332,7 @@ function publicQueue(jobs) {
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
     skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -375,6 +382,7 @@ function dashboardSnapshot(job, placement = "history") {
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
     skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
@@ -397,6 +405,7 @@ function dashboardSnapshot(job, placement = "history") {
     branchNaming: job.branchNaming ?? null,
     baseBranch: job.baseBranch ?? "",
     branchSyncIssue: job.branchSyncIssue ?? null,
+    pullRequestLinks: (job.pullRequestLinks ?? []).map((url) => safeJobLink(url, "pr")).filter(Boolean),
     intakeSource: job.intakeSource,
     workItem: persistedWorkItem(job.workItem),
     workItems: job.workItems.map(persistedWorkItem),
@@ -419,6 +428,7 @@ function dashboardSnapshot(job, placement = "history") {
     ),
     bugs: job.bugs.map((bug) => ({
       id: bug.id,
+      url: safeJobLink(bug.url, "ado"),
       outcome: bug.outcome,
       owner: safePersistedSummary(bug.owner),
       summary: safePersistedSummary(bug.summary)
@@ -432,6 +442,8 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
   const profile = loadRepositoryProfile(repository);
   const restored = {
     ...snapshot,
+    browserEnabled: snapshot.browserEnabled ??
+      (!snapshot.skipLiveTest && profile.browserAutomation?.enabled !== false),
     placement: snapshot.placement ?? "active",
     intakeRetained: snapshot.intakeRetained === true,
     workItem: snapshot.workItem ?? null,
@@ -501,7 +513,7 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
     });
     try {
       const testingInput = normalizeTestingInput({}, repository, profile);
-      if (restored.skipLiveTest) {
+      if (restored.skipLiveTest || profile.browserAutomation?.enabled === false) {
         testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
       }
       restored.stageInputs = storeJobStageInputs(
@@ -1545,12 +1557,17 @@ function createExecutor({ command, packageRoot, buildInvocation }) {
     );
     child.stdin.end(invocation.input);
 
-    const completion = createProcessCompletion(child, onOutput);
+    let termination = Promise.resolve();
+    const completion = createProcessCompletion(child, onOutput)
+      .then(async (result) => {
+        await termination;
+        return result;
+      });
 
     return {
       completion,
       terminate() {
-        terminateOwnedExecutor(child, {
+        termination = terminateOwnedExecutor(child, {
           onError: (error) => onOutput("stderr", `Could not force-stop the owned executor: ${error.message}\n`)
         });
       }
@@ -1562,28 +1579,44 @@ export function terminateOwnedExecutor(child, {
   graceMs = 5000,
   platform = process.platform,
   kill = process.kill,
+  pollMs = 100,
   onError = (error) => process.stderr.write(`Could not force-stop the owned executor: ${error.message}\n`)
 } = {}) {
-  if (child.exitCode !== null || child.signalCode !== null) { return; }
   if (!child.pid) { throw new Error("The owned executor has no process ID to stop."); }
   if (platform === "win32") {
+    if (child.exitCode !== null || child.signalCode !== null) { return Promise.resolve(); }
     const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
       windowsHide: true, stdio: "ignore"
     });
     if (result.error || result.status !== 0) {
       throw result.error ?? new Error(`Could not stop the owned executor tree (exit ${result.status}).`);
     }
-  } else {
-    try { kill(-child.pid, "SIGTERM"); }
-    catch (error) { if (error.code !== "ESRCH") { throw error; } return; }
-    const timer = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) { return; }
-      try { kill(-child.pid, "SIGKILL"); }
-      catch (error) { if (error.code !== "ESRCH") { onError(error); } }
-    }, graceMs);
-    timer.unref?.();
-    child.once("exit", () => clearTimeout(timer));
+    return Promise.resolve();
   }
+  try { kill(-child.pid, "SIGTERM"); }
+  catch (error) { if (error.code !== "ESRCH") { throw error; } return Promise.resolve(); }
+  return new Promise((resolveTermination) => {
+    const deadline = Date.now() + graceMs;
+    let escalated = false;
+    const inspect = () => {
+      try { kill(-child.pid, 0); }
+      catch (error) {
+        if (error.code === "ESRCH") { resolveTermination(); return; }
+        onError(error);
+        setTimeout(inspect, pollMs);
+        return;
+      }
+      if (!escalated && Date.now() >= deadline) {
+        try { kill(-child.pid, "SIGKILL"); escalated = true; }
+        catch (error) {
+          if (error.code === "ESRCH") { resolveTermination(); return; }
+          onError(error);
+        }
+      }
+      setTimeout(inspect, pollMs);
+    };
+    inspect();
+  });
 }
 
 export function createProcessCompletion(
@@ -1666,10 +1699,12 @@ function publicJob(job) {
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
     skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
     browserAttempt: job.browserAttempt ?? 0,
     targetEnvironment: job.targetEnvironment,
     baseBranch: job.baseBranch ?? "",
     branchSyncIssue: job.branchSyncIssue ?? null,
+    pullRequestLinks: job.pullRequestLinks ?? [],
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
     holdForManualLiveTest: job.holdForManualLiveTest,
@@ -1749,7 +1784,7 @@ function persistedWorkItem(workItem) {
   return {
     ...summary,
     title: safePersistedSummary(summary.title),
-    webUrl: "",
+    webUrl: safeJobLink(summary.webUrl, "ado"),
     commentsWarning: safePersistedSummary(summary.commentsWarning)
   };
 }
@@ -1920,6 +1955,15 @@ function appendLine(job, stream, line) {
   if (line.trim() === "FIXLAB_BRANCH|uncommitted") {
     job.branchSyncIssue = "uncommitted";
   }
+  for (const candidate of line.match(/https:\/\/[^\s<>"']+/giu) ?? []) {
+    const url = safeJobLink(candidate.replace(/[).,;]+$/u, ""), "pr");
+    if (url) {
+      job.pullRequestLinks ??= [];
+      if (!job.pullRequestLinks.includes(url) && job.pullRequestLinks.length < 10) {
+        job.pullRequestLinks.push(url);
+      }
+    }
+  }
   const activityMarker = line.match(/^FIXLAB_ACTIVITY\|([^|]+)\|(.*)$/);
   if (activityMarker) {
     const [, stage, message] = activityMarker;
@@ -1965,7 +2009,7 @@ function appendLine(job, stream, line) {
     /^FIXLAB_TEST\|([^|]+)\|([^|]+)\|(.*)$/
   );
   if (testMarker) {
-    if (job.skipLiveTest) {
+    if (job.skipLiveTest || job.browserEnabled === false) {
       pushLog(job, {
         index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
         message: "Ignored browser evidence while live validation is explicitly skipped."
@@ -2008,7 +2052,7 @@ function appendLine(job, stream, line) {
     });
     return;
   }
-  if (job.skipLiveTest && ["local-stack", "live-test"].includes(stage)) {
+  if ((job.skipLiveTest || job.browserEnabled === false) && ["local-stack", "live-test"].includes(stage)) {
     pushLog(job, {
       index: job.nextLogIndex,
       timestamp: new Date().toISOString(),
@@ -2113,7 +2157,7 @@ function buildResumePrompt(job, { action, details }) {
 User action: ${action}
 User input:
 ${details}
-${job.skipLiveTest
+${job.skipLiveTest || job.browserEnabled === false
   ? "Live validation remains explicitly skipped. Do not generate or run live-test/browser scripts, start live applications, sign in, or discover live test data. Continue focused local unit/regression checks and required type-checks/builds. Preserve local-stack and live-test as skipped with the unverified live-app risk."
   : job.browserTarget && job.browserTarget !== "local"
   ? `Application target: ${job.browserTarget}. Use only its profile-approved deployed origin with FIXLAB_BROWSER_TARGET=${job.browserTarget} and FIXLAB_TARGET_ENVIRONMENT=${job.targetEnvironment}. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use the current profile's explicit update scope, not stale mutation guidance.`
@@ -2126,7 +2170,7 @@ ${job.mode === "fix-and-validate" ? `- ${branchSyncInstructions(job.baseBranch ?
 - Re-read repository instructions and the effective diff only when the new input changes them.
 - Continue from the blocked or failed stage, or treat this as a focused addition to the completed job.
 - Do not repeat completed investigation, dependency installation, broad tests, or builds without new risk evidence.
-${job.skipLiveTest ? "" : browserRecoveryGuidance}
+${job.skipLiveTest || job.browserEnabled === false ? "" : browserRecoveryGuidance}
 - If the user selected skip, mark only the affected gate skipped, preserve the risk, and continue safe remaining work.
 - Emit one updated FIXLAB_BUG line for every expected bug before finishing. Expected IDs: ${expectedBugs || "none"}.
 - Emit terminal FIXLAB_STAGE lines for every stage before finishing.
@@ -2149,7 +2193,7 @@ function requiresFreshRetry(job, action) {
   return (
     action === "retry" &&
     FIXLAB_STAGES.every((stage) => job.stages[stage].status === "pending" ||
-      (job.skipLiveTest && ["local-stack", "live-test"].includes(stage) && job.stages[stage].status === "skipped")) &&
+      ((job.skipLiveTest || job.browserEnabled === false) && ["local-stack", "live-test"].includes(stage) && job.stages[stage].status === "skipped")) &&
     job.usage.inputTokens === 0 &&
     job.usage.outputTokens === 0
   );
@@ -2165,24 +2209,24 @@ function isContainedPath(root, candidate) {
   );
 }
 
-function resolveContainedPath(root, candidate, label, { mustExist = false } = {}) {
+export function resolveContainedPath(root, candidate, label, { mustExist = false } = {}) {
   const resolvedRoot = resolve(root);
   const resolvedCandidate = resolve(resolvedRoot, candidate);
   if (!isContainedPath(resolvedRoot, resolvedCandidate)) {
     throw new Error(`${label} must stay within ${resolvedRoot}`);
   }
-  if (!existsSync(resolvedCandidate)) {
-    if (mustExist) {
-      throw new Error(`${label} does not exist`);
-    }
-    return resolvedCandidate;
-  }
-  const realRoot = realpathSync(resolvedRoot);
-  const realCandidate = realpathSync(resolvedCandidate);
-  if (!isContainedPath(realRoot, realCandidate)) {
+  let existingRoot = resolvedRoot;
+  while (!existsSync(existingRoot) && dirname(existingRoot) !== existingRoot) { existingRoot = dirname(existingRoot); }
+  const realRoot = resolve(realpathSync(existingRoot), relative(existingRoot, resolvedRoot));
+  let existing = resolvedCandidate;
+  while (!existsSync(existing) && dirname(existing) !== existing) { existing = dirname(existing); }
+  if (mustExist && existing !== resolvedCandidate) { throw new Error(`${label} does not exist`); }
+  const realExisting = realpathSync(existing);
+  const rootAncestor = isContainedPath(existing, resolvedRoot);
+  if (!(rootAncestor ? isContainedPath(realExisting, realRoot) : isContainedPath(realRoot, realExisting))) {
     throw new Error(`${label} resolves outside ${realRoot}`);
   }
-  return realCandidate;
+  return existing === resolvedCandidate ? realExisting : resolvedCandidate;
 }
 
 function playwrightAuthenticationConfig(repository, job) {
@@ -2290,10 +2334,18 @@ function jobEvidenceDirectory(repository, jobId) {
   return ownedJobArtifactDirectory(repository, jobId, true);
 }
 
-function playwrightArtifactRoots(repository, jobId, legacyOnly = false) {
+function playwrightArtifactRoots(repository, jobId, legacyOnly = false, artifactDirectory = null) {
   const legacyRoot = { root: ownedJobArtifactDirectory(repository, jobId), label: "job-output", legacy: true };
+  const actualRoot = artifactDirectory
+    ? ownedJobArtifactDirectory(repository, basename(artifactDirectory)) : null;
+  if (actualRoot && resolve(actualRoot) !== resolve(artifactDirectory)) {
+    throw new Error("Job browser evidence must use owned artifact storage");
+  }
+  const privateRoots = actualRoot && actualRoot !== legacyRoot.root
+    ? [legacyRoot, { root: actualRoot, label: "recovered-output", legacy: true }]
+    : [legacyRoot];
   if (legacyOnly) {
-    return existsSync(legacyRoot.root) ? [legacyRoot] : [];
+    return privateRoots.filter(({ root }) => existsSync(root));
   }
   const configuration = playwrightAuthenticationConfig(repository);
   const roots = ["test-results", "playwright-report", "artifacts"]
@@ -2306,7 +2358,7 @@ function playwrightArtifactRoots(repository, jobId, legacyOnly = false) {
     )
     .concat([
       { root: jobEvidenceDirectory(repository, jobId), label: "job-evidence" },
-      legacyRoot
+      ...privateRoots
     ]);
   return roots.filter(({ root }) => existsSync(root));
 }
@@ -2381,8 +2433,8 @@ function artifactCaptureWindows(job, active = false) {
   }));
 }
 
-function listPlaywrightArtifacts(repository, { jobId, since = null, windows = [], legacyOnly = false, temporaryOnly = false } = {}) {
-  const artifacts = playwrightArtifactRoots(repository, jobId, legacyOnly)
+function listPlaywrightArtifacts(repository, { jobId, artifactDirectory = null, since = null, windows = [], legacyOnly = false, temporaryOnly = false } = {}) {
+  const artifacts = playwrightArtifactRoots(repository, jobId, legacyOnly, artifactDirectory)
     .filter(({ label }) => !temporaryOnly || label !== "job-evidence")
     .flatMap(({ root, label, legacy }) =>
       collectPlaywrightArtifacts(root)
@@ -2432,7 +2484,7 @@ function resetJobForResume(job) {
       job.stages[stage] = { status: "pending", message: "" };
     }
   }
-  if (job.skipLiveTest) {
+  if (job.skipLiveTest || job.browserEnabled === false) {
     for (const stage of ["local-stack", "live-test"]) {
       job.stages[stage] = { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." };
     }
@@ -2612,8 +2664,9 @@ export function createDashboardServer({
   }
 
   function preserveJobEvidence(job) {
+    if (job.skipLiveTest || job.browserEnabled === false) { return; }
     const artifacts = listPlaywrightArtifacts(resolvedRepository, {
-      jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+      jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
       windows: artifactCaptureWindows(job), temporaryOnly: true
     });
     const root = jobEvidenceDirectory(resolvedRepository, job.id);
@@ -2655,11 +2708,13 @@ export function createDashboardServer({
         job.stages[stage] = { status: "blocked", message: "Execution stopped before this stage was verified." };
       }
     }
-    if (action === "hold" && job.status === "failed") {
+    const failed = job.heldOutcome === "failed" || job.status === "failed" ||
+      Object.values(job.stages).some((stage) => stage.status === "failed");
+    if (action === "hold" && failed) {
       job.heldOutcome = "failed";
       job.heldFinishedAt = job.finishedAt;
     }
-    job.status = action === "hold" ? "held" : (job.heldOutcome === "failed" || job.status === "failed" ? "failed" : "cancelled");
+    job.status = action === "hold" ? "held" : (failed ? "failed" : "cancelled");
     job.finishedAt = action === "hold" ? null : job.heldFinishedAt ?? job.finishedAt ?? new Date().toISOString();
     if (action !== "hold") {
       retireJob(job);
@@ -2705,7 +2760,18 @@ export function createDashboardServer({
       throw new Error("Cannot refresh expired private testing inputs. Submit a new job with the original material.");
     }
     const input = normalizeTestingInput(job.restartInput?.testing ?? {}, resolvedRepository, profile);
-    if (job.skipLiveTest) { input.runners = input.runners.filter((runner) => runner.framework !== "playwright"); }
+    if (job.skipLiveTest || profile.browserAutomation?.enabled === false) {
+      input.runners = input.runners.filter((runner) => runner.framework !== "playwright");
+    }
+    if (!job.artifactDirectory ||
+        resolve(ownedJobArtifactDirectory(resolvedRepository, basename(job.artifactDirectory))) !== resolve(job.artifactDirectory) ||
+        lstatSync(job.artifactDirectory).isSymbolicLink()) {
+      throw new Error("Refreshed stage policies require owned artifact storage");
+    }
+    const policyRoot = join(job.artifactDirectory, "policies");
+    if (existsSync(policyRoot) && lstatSync(policyRoot).isSymbolicLink()) {
+      throw new Error("Refreshed stage policies cannot use symbolic links");
+    }
     const directory = resolveContainedPath(job.artifactDirectory, join("policies", randomUUID()), "Refreshed stage policies");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     const options = {
@@ -2725,6 +2791,13 @@ export function createDashboardServer({
 
   function startJob(job, prompt, resume = false) {
     const profile = loadRepositoryProfile(resolvedRepository);
+    if (!job.skipLiveTest && profile.browserAutomation?.mode === "api") {
+      throw new Error("API-only live execution is not supported by this FixLab version");
+    }
+    if (job.browserEnabled !== undefined &&
+        job.browserEnabled !== (!job.skipLiveTest && profile.browserAutomation?.enabled !== false)) {
+      throw new Error("Browser policy changed since this job started; restart it with the current configuration.");
+    }
     const target = selectedBrowserTarget(profile, job.browserTarget, job.targetEnvironment, job.mode, resolvedRepository);
     if (job.cacheContext && job.cacheContext.profileHash !== hash(readFileSync(join(resolvedRepository, profileRelativePath)))) {
       job.cacheContext = createCacheContext(resolvedRepository, stateNamespace);
@@ -2956,6 +3029,52 @@ export function createDashboardServer({
         metrics: summarizeMetrics(metricsRecords, period),
         warning: metricsWarning
       });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/live-test-discovery") {
+      try { sendJson(response, 200, discoverLiveTests(resolvedRepository)); }
+      catch (error) { sendJson(response, 400, { error: error.message }); }
+      return;
+    }
+
+    if (["GET", "POST"].includes(request.method) && requestUrl.pathname === "/api/live-test-configuration") {
+      try {
+        const profilePath = resolveContainedPath(resolvedRepository, profileRelativePath, "repository profile", { mustExist: true });
+        const current = readFileSync(profilePath, "utf8");
+        let profile = JSON.parse(current);
+        if (request.method === "POST") {
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test settings." });
+            return;
+          }
+          if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+            throw new Error("Content-Type must be application/json");
+          }
+          const body = await readJsonBody(request);
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test settings." });
+            return;
+          }
+          if (typeof body.revision !== "string" || body.revision !== hash(current) ||
+              readFileSync(profilePath, "utf8") !== current) {
+            sendJson(response, 409, { error: "Repository settings changed. Reload live-test settings before saving." });
+            return;
+          }
+          if (lstatSync(join(resolvedRepository, profileRelativePath)).isSymbolicLink()) {
+            throw new Error("Live-test settings cannot replace a linked profile.");
+          }
+          profile = updateLiveConfiguration(profile, body.configuration, resolvedRepository, resolveContainedPath);
+          const temporaryPath = `${profilePath}.${randomUUID()}.tmp`;
+          writeFileSync(temporaryPath, `${JSON.stringify(profile, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+          try { renameSync(temporaryPath, profilePath); }
+          finally { if (existsSync(temporaryPath)) { unlinkSync(temporaryPath); } }
+        }
+        sendJson(response, 200, {
+          revision: hash(readFileSync(profilePath)), configuration: liveConfigurationView(profile),
+          apiExecution: false, saved: request.method === "POST"
+        });
+      } catch (error) { sendJson(response, 400, { error: error.message }); }
       return;
     }
 
@@ -3547,7 +3666,7 @@ export function createDashboardServer({
         }
         body = restartSource.restartInput ? structuredClone(restartSource.restartInput) : Object.fromEntries([
           "request", "mode", "requestType", "pullRequestStrategy", "runAllUiScenarios",
-          "targetEnvironment", "browserTarget", "recordPlaywrightVideo", "holdForManualLiveTest",
+          "targetEnvironment", "baseBranch", "browserTarget", "recordPlaywrightVideo", "holdForManualLiveTest",
           "intakeSource", "workItem", "workItems"
         ].map((key) => [key, restartSource[key]]));
       }
@@ -3616,7 +3735,7 @@ export function createDashboardServer({
             (body.mode === "playwright-only" || body.recordPlaywrightVideo || body.holdForManualLiveTest || body.runAllUiScenarios)) {
           throw new Error("browser-only options require browser automation to be enabled; this dashboard may skip live validation");
         }
-        if (skipLiveTest) {
+        if (skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) {
           if (testingInput.runners.some((runner) => runner.id === testingInput.runnerId && runner.framework === "playwright")) {
             throw new Error("A browser runner cannot be selected while live validation is skipped.");
           }
@@ -3786,6 +3905,7 @@ export function createDashboardServer({
         pullRequestStrategy,
         runAllUiScenarios,
         skipLiveTest,
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false,
         targetEnvironment,
         browserTarget: hostedTarget?.id ?? "local",
         recordPlaywrightVideo,
@@ -3818,7 +3938,7 @@ export function createDashboardServer({
         stages: Object.fromEntries(
           FIXLAB_STAGES.map((stage) => [
             stage,
-            skipLiveTest && ["local-stack", "live-test"].includes(stage)
+            (skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) && ["local-stack", "live-test"].includes(stage)
               ? { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." }
               : { status: "pending", message: "" }
           ])
@@ -3964,7 +4084,7 @@ export function createDashboardServer({
       let artifacts;
       try {
         artifacts = listPlaywrightArtifacts(resolvedRepository, {
-          jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+          jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
           windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
         });
       } catch (error) {
@@ -4002,7 +4122,7 @@ export function createDashboardServer({
           .find((entry) => entry?.id === artifact.jobId);
         artifact = job && (job.browserAttempt ?? 0) === artifact.browserAttempt
           ? listPlaywrightArtifacts(resolvedRepository, {
-            jobId: job.id, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+            jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
             windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
           }).find((entry) => entry.id === artifact.id)
           : null;
@@ -4060,6 +4180,10 @@ export function createDashboardServer({
       request.method === "POST" &&
       requestUrl.pathname === "/api/playwright/connect"
     ) {
+      if (loadRepositoryProfile(resolvedRepository).browserAutomation?.mode === "api") {
+        sendJson(response, 400, { error: "API-only live execution and authentication are not supported by this FixLab version." });
+        return;
+      }
       if (playwrightConnection.handle) {
         sendJson(response, 409, {
           error: "Playwright authentication is already running"

@@ -52,7 +52,12 @@ queued or historical job: diagnosis/RCA stage messages, changes, browser
 evidence, gaps and retained logs. It renders existing data without an AI call
 or job action, stays bound to that job while refreshing, and labels missing
 historical evidence as unavailable. Summary text omits sensitive details and
-URLs; raw retained logs remain under **Run details**. It does not reconstruct
+unvalidated URLs; validated work-item and pull-request links are retained for
+job reports. Raw retained logs remain under **Run details** and may be absent
+after a restart. Report and technical-specification Word downloads and
+test-case Excel downloads are generated locally only on request, using recorded
+evidence with missing fields labelled for review. They do not generate code,
+run tests, or create Azure DevOps records. The view does not reconstruct
 missing findings or claim agent-reported messages are independent runner proof.
 
 Selected-job controls sit above the full **Jobs** list, apply only to the

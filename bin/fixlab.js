@@ -910,6 +910,10 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
     );
     return 1;
   }
+  if (profile.browserAutomation?.mode === "api") {
+    console.error("API-only live execution is not supported by this FixLab version. Configure browser mode before running an agent.");
+    return 1;
+  }
 
   let selectedEnvironment;
   let testingInput;
@@ -924,6 +928,12 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
       runnerId: testing.runnerId ?? "",
       files: (testing.files ?? []).map((path) => ({ path }))
     }, repository, profile);
+    if (profile.browserAutomation?.enabled === false) {
+      if (testingInput.runners.some((runner) => runner.id === testingInput.runnerId && runner.framework === "playwright")) {
+        throw new Error("A browser runner cannot be selected while browser automation is disabled.");
+      }
+      testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
+    }
   } catch (validationError) {
     console.error(validationError.message);
     return 1;
@@ -1130,6 +1140,10 @@ function executeTests(args) {
   const runner = input.runners.find((candidate) => candidate.id === runnerId);
   if (!runner) {
     throw new Error("test requires --runner selecting a repository-configured runner");
+  }
+  if (runner.framework === "playwright" &&
+      (profile.browserAutomation?.enabled === false || profile.browserAutomation?.mode === "api")) {
+    throw new Error("The selected browser runner is unavailable under the current live-test policy.");
   }
   const cwd = resolve(repository, runner.workingDirectory);
   const selections = files.map((path) =>

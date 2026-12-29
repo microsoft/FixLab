@@ -84,6 +84,8 @@ textarea {
 }
 
 input[type="text"],
+input[type="number"],
+input[type="url"],
 input[type="file"],
 select {
   width: 100%;
@@ -443,7 +445,7 @@ button.secondary {
 
 .job-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: stretch;
   gap: .5rem;
 }
@@ -644,6 +646,8 @@ button.secondary,
 
 textarea,
 input[type="text"],
+input[type="number"],
+input[type="url"],
 input[type="file"],
 select,
 .intake-box,

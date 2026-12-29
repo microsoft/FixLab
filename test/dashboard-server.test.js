@@ -25,6 +25,7 @@ import {
   createProcessCompletion,
   terminateOwnedExecutor,
   recoverInterruptedDashboardJob,
+  resolveContainedPath,
   FIXLAB_STAGES,
   inspectRepository,
   MAX_JOB_ACTIVITY_ENTRIES,
@@ -39,6 +40,7 @@ import {
 import { removeArtifactDirectory, resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
 import { configuredBrowserTargets, configuredBrowserWriteScopes, updateBrowserSettings } from "../dashboard/browser-targets.js";
 import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
+import { createJobWordDocument, createTestCaseWorkbook, relatedJobLinks, safeJobLink } from "../dashboard/public/office-documents.js";
 
 const packageRoot = new URL("..", import.meta.url).pathname.replace(
   /^\/([A-Za-z]:)/,
@@ -76,6 +78,42 @@ test("job summaries preserve recorded failures and missing RCA without inventing
   for (const value of ["X-API-Key: synthetic-value", "api_key=synthetic-value", "API KEY: synthetic-value"]) {
     assert.equal(summaryText(value), "[Sensitive detail omitted]");
   }
+});
+
+test("job documents include only recorded evidence and validated work-item links", async () => {
+  const job = {
+    id: "job-1", status: "blocked", request: "Investigate the empty panel.",
+    stages: { diagnosis: { status: "passed", message: "Recorded analysis" }, fix: { status: "blocked", message: "No changes recorded" } },
+    testEvidence: { reported: false, scenario: "Unverified scenario", source: "synthetic-intercepted" },
+    workItem: { id: 42, webUrl: "https://dev.azure.com/example/project/_workitems/edit/42" },
+    pullRequestLinks: ["https://github.com/example/project/pull/12", "https://evil.example/pull/12?token=secret"]
+  };
+  assert.equal(relatedJobLinks(job).length, 2);
+  assert.equal(safeJobLink("https://github.com/example/project/pull/12?token=secret", "pr"), "");
+  const contents = async (blob) => {
+    const bytes = Buffer.from(await blob.arrayBuffer());
+    const files = {};
+    for (let offset = 0; bytes.readUInt32LE(offset) === 0x04034b50;) {
+      const length = bytes.readUInt32LE(offset + 18);
+      const nameLength = bytes.readUInt16LE(offset + 26);
+      const extraLength = bytes.readUInt16LE(offset + 28);
+      const name = bytes.subarray(offset + 30, offset + 30 + nameLength).toString();
+      const start = offset + 30 + nameLength + extraLength;
+      files[name] = bytes.subarray(start, start + length).toString();
+      offset = start + length;
+    }
+    return files;
+  };
+  const word = await contents(createJobWordDocument(job, FIXLAB_STAGES, "spec"));
+  assert.match(word["word/document.xml"], /Technical specification draft/);
+  assert.match(word["word/document.xml"], /Recorded analysis/);
+  assert.match(word["word/document.xml"], /not stored/);
+  assert.doesNotMatch(word["word/document.xml"], /Unverified scenario|evil\.example/);
+  assert.match(word["word/_rels/document.xml.rels"], /github\.com\/example\/project\/pull\/12/);
+  const excel = await contents(createTestCaseWorkbook(job));
+  assert.match(excel["xl/worksheets/sheet1.xml"], /No scenario recorded/);
+  assert.match(excel["xl/worksheets/sheet1.xml"], /not a test result/);
+  assert.doesNotMatch(excel["xl/worksheets/sheet1.xml"], /Unverified scenario|<f>/);
 });
 
 test("Agency executor keeps long prompts out of process arguments", () => {
@@ -129,22 +167,28 @@ test("executor completion settles after process exit when inherited pipes remain
   assert.deepEqual(output, []);
 });
 
-test("owned POSIX executor termination escalates but cancels escalation after confirmed exit", async () => {
-  for (const exitsEarly of [false, true]) {
+test("owned POSIX executor termination waits for the process group, not just its leader", async () => {
+  for (const groupExitsEarly of [false, true]) {
     const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null, signalCode: null });
     const signals = [];
-    terminateOwnedExecutor(child, {
-      platform: "linux", graceMs: 10,
-      kill: (pid, signal) => signals.push({ pid, signal })
+    let alive = true;
+    let settled = false;
+    const termination = terminateOwnedExecutor(child, {
+      platform: "linux", graceMs: 50, pollMs: 2,
+      kill: (pid, signal) => {
+        assert.equal(pid, -12345);
+        if (signal === 0 && !alive) { throw Object.assign(new Error("gone"), { code: "ESRCH" }); }
+        if (signal !== 0) { signals.push(signal); }
+        if (signal === "SIGKILL") { alive = false; }
+      }
     });
-    if (exitsEarly) {
-      child.signalCode = "SIGTERM";
-      child.emit("exit", null, "SIGTERM");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    assert.deepEqual(signals, (exitsEarly ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"])
-      .map((signal) => ({ pid: -12345, signal })));
-    child.emit("exit", null, exitsEarly ? "SIGTERM" : "SIGKILL");
+    termination.then(() => { settled = true; });
+    child.signalCode = "SIGTERM";
+    child.emit("exit", null, "SIGTERM");
+    assert.equal(settled, false);
+    if (groupExitsEarly) { alive = false; }
+    await termination;
+    assert.deepEqual(signals, groupExitsEarly ? ["SIGTERM"] : ["SIGTERM", "SIGKILL"]);
   }
 });
 
@@ -200,8 +244,8 @@ test("owned executor termination stops its real child process tree", async () =>
   try {
     const [ready] = await once(child, "message", { signal: AbortSignal.timeout(5000) });
     descendantPid = ready.descendant;
-    terminateOwnedExecutor(child);
-    await completion;
+    const termination = terminateOwnedExecutor(child);
+    await Promise.all([completion, termination]);
     assert.throws(() => process.kill(descendantPid, 0), { code: "ESRCH" });
     assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
   } finally {
@@ -512,7 +556,7 @@ test("job controls hold active and queued jobs, resume their session, end safely
     mkdirSync(evidenceDirectory);
     writeFileSync(join(evidenceDirectory, "first.png"), Buffer.from("synthetic image"));
     runs[0].onOutput("stdout", "FIXLAB_STAGE|intake|passed|Recorded intake.\nFIXLAB_STAGE|diagnosis|running|Inspecting.\n");
-    const second = await postJson(url, "/api/jobs", { request: "Second lifecycle job", mode: "validate-only" });
+    const second = await postJson(url, "/api/jobs", { request: "Second lifecycle job", mode: "validate-only", baseBranch: "develop" });
     const secondId = second.body.queuedJob.id;
     const heldQueued = await postJson(url, "/api/jobs/hold", { jobId: secondId });
     assert.equal(heldQueued.response.status, 202);
@@ -565,6 +609,7 @@ test("job controls hold active and queued jobs, resume their session, end safely
     const restarted = await postJson(url, "/api/jobs/restart", { jobId: secondId });
     assert.equal(restarted.response.status, 202, JSON.stringify(restarted.body));
     assert.notEqual(restarted.body.restartedJobId, secondId);
+    assert.equal(restarted.body.job.baseBranch, "develop");
     assert.equal(runs[3].sessionId, restarted.body.restartedJobId);
     assert.equal(runs[3].resume, false);
     assert.match(runs[3].prompt, /Second lifecycle job/);
@@ -2408,6 +2453,8 @@ test("dashboard restores private job summaries and PR readiness after restart", 
       "stdout",
       "FIXLAB_STAGE|pr|blocked|Approval is required before creating the pull request.\n"
     );
+    onOutput("stdout", "Draft: https://github.com/example/project/pull/12\n");
+    onOutput("stdout", "Unsafe: https://github.com/example/project/pull/13?token=private\n");
     return { completion: Promise.resolve({ code: 0 }), terminate() {} };
   };
   const first = await startDashboard(repository, executor);
@@ -2418,7 +2465,7 @@ test("dashboard restores private job summaries and PR readiness after restart", 
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        request: "Azure DevOps Bug 17032997: Persist this bug",
+        request: "Azure DevOps Bug 17032997: Persist this bug\nURL: https://dev.azure.com/example/project/_workitems/edit/17032997",
         requestType: "bug-fix",
         mode: "fix-and-validate"
       })
@@ -2444,6 +2491,8 @@ test("dashboard restores private job summaries and PR readiness after restart", 
     assert.equal(status.body.job.id, jobId);
     assert.equal(status.body.job.canResume, true);
     assert.equal(status.body.job.bugs[0].id, "17032997");
+    assert.equal(status.body.job.bugs[0].url, "https://dev.azure.com/example/project/_workitems/edit/17032997");
+    assert.deepEqual(status.body.job.pullRequestLinks, ["https://github.com/example/project/pull/12"]);
     assert.equal(
       status.body.job.pullRequestReadiness.status,
       "approval-required"
@@ -2458,7 +2507,7 @@ test("dashboard restores private job summaries and PR readiness after restart", 
     assert.match(persisted, /Persist this bug/);
     assert.doesNotMatch(
       persisted,
-      /logs|screenshots|authentication|source content/
+      /logs|screenshots|authentication|source content|token=private/
     );
   } finally {
     await second.dashboard.close();
@@ -3358,6 +3407,71 @@ test("live-test settings reject a linked profile without changing its destinatio
   }
 });
 
+test("live setup discovers candidates without executing and guards API-only execution", async () => {
+  const repository = createRepository();
+  const frontend = join(repository, "web");
+  const api = join(repository, "api");
+  const outside = mkdtempSync(join(tmpdir(), "fixlab-discovery-outside-"));
+  mkdirSync(frontend);
+  mkdirSync(api);
+  writeFileSync(join(frontend, "package.json"), JSON.stringify({
+    dependencies: { react: "1", "@playwright/test": "1" },
+    scripts: { start: "never-execute-private-sentinel", "test:e2e": "playwright test" }
+  }));
+  writeFileSync(join(api, "Api.csproj"), '<Project Sdk="Microsoft.NET.Sdk.Web"></Project>');
+  writeFileSync(join(outside, "package.json"), JSON.stringify({
+    dependencies: { react: "1" }, scripts: { start: "private-outside-sentinel" }
+  }));
+  symlinkSync(outside, join(repository, "linked-discovery"), process.platform === "win32" ? "junction" : "dir");
+  let launches = 0;
+  const { dashboard, url } = await startDashboard(repository, () => {
+    launches += 1;
+    throw new Error("Discovery must not launch anything");
+  });
+  try {
+    const discovered = await jsonRequest(url, "/api/live-test-discovery");
+    assert.equal(discovered.response.status, 200);
+    assert.ok(discovered.body.applications.some((app) => app.kind === "browser" && app.directory === "web"));
+    assert.ok(discovered.body.applications.some((app) => app.kind === "api" && app.directory === "api"));
+    assert.ok(discovered.body.runners.some((runner) => runner.directory === "web"));
+    assert.doesNotMatch(JSON.stringify(discovered.body), /private-sentinel|outside-sentinel|linked-discovery/);
+    assert.equal(launches, 0);
+    const initial = await jsonRequest(url, "/api/live-test-configuration");
+    const configuration = {
+      mode: "api", appDirectory: "api", appCommand: "dotnet run --project Api.csproj",
+      port: 5000, healthUrl: "http://127.0.0.1:5000/health", testDirectory: "web",
+      testCommand: "npm run test:e2e", authRequired: false,
+      authPaths: [], apiOrigins: ["https://dev.example.test"]
+    };
+    const invalid = await postJson(url, "/api/live-test-configuration", {
+      revision: initial.body.revision, configuration: { ...configuration, appDirectory: "linked-discovery" }
+    });
+    assert.equal(invalid.response.status, 400);
+    const saved = await postJson(url, "/api/live-test-configuration", {
+      revision: initial.body.revision, configuration
+    });
+    assert.equal(saved.response.status, 200, JSON.stringify(saved.body));
+    assert.equal(saved.body.apiExecution, false);
+    const persisted = JSON.parse(readFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), "utf8"));
+    assert.equal(persisted.browserAutomation.mode, "api");
+    assert.equal(persisted.applications.backend.workingDirectory, "api");
+    assert.equal(persisted.applications.frontend.command, "npm start");
+    assert.deepEqual(persisted.browserAutomation.dataSafety.allowedMethods, ["GET", "HEAD", "OPTIONS"]);
+    assert.equal((await postJson(url, "/api/live-test-configuration", {
+      revision: initial.body.revision, configuration
+    })).response.status, 409);
+    const job = await postJson(url, "/api/jobs", { request: "Run live validation.", mode: "validate-only" });
+    assert.equal(job.response.status, 400);
+    assert.match(job.body.error, /API-only live execution is not supported/);
+    assert.equal((await postJson(url, "/api/playwright/connect", {})).response.status, 400);
+    assert.equal(launches, 0);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("stage inputs stay out of intake, history and cache while reported usage remains visible", async () => {
   const repository = createGitRepository();
   let prompt;
@@ -3429,6 +3543,9 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
     writeFileSync(join(repository, "invalid.txt"), Buffer.from([0xc3, 0x28]));
     writeFileSync(join(repository, "binary.txt"), "case\u0000data");
     writeFileSync(join(repository, "url.txt"), "https://user:password@app.example.test");
+    writeFileSync(join(repository, "user.json"), JSON.stringify({
+      cookies: [{ name: "session", value: "private-cookie" }], origins: []
+    }));
     for (const files of [
       [{ path: "..\\test_escape.py" }],
       [{ path: "linked/test_external.py" }],
@@ -3440,6 +3557,9 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ path: "invalid.txt" }],
       [{ path: "binary.txt" }],
       [{ path: "url.txt" }],
+      [{ path: "user.json" }],
+      [{ name: "user.json", content: JSON.stringify({ cookies: [{ name: "session", value: "private-cookie" }], origins: [] }) }],
+      [{ name: "user.json", content: JSON.stringify({ cookies: [], origins: [{ origin: "https://example.test", localStorage: [{ name: "token", value: "private-token" }] }] }) }],
       [{ name: "fixture.json", content: "x".repeat(65537) }],
       [{ name: "storage-state.json", content: "{}" }],
       [{ name: "cases.txt", content: "Bearer abcdefghijklmnopqrstuvwxyz" }],
@@ -3448,6 +3568,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
     ]) {
       assert.throws(() => normalizeTestingInput({ files }, repository, profile));
     }
+    assert.equal(normalizeTestingInput({ files: [{ name: "fixture.json", content: '{"cookies":"synthetic"}' }] }, repository, profile).files.length, 1);
     const { dashboard, url } = await startDashboard(repository, () => {
       assert.fail("invalid inputs must not launch the executor");
     });
@@ -3552,6 +3673,72 @@ test("dashboard live-test opt-out keeps local checks and persists explicit skipp
   }
 });
 
+test("disabled browser policy excludes runners and recovery guidance and does not require browser directories", async () => {
+  const repository = createRepository();
+  const profile = validProfile({
+    testing: { runners: [
+      { id: "unit", framework: "node", workingDirectory: ".", command: { executable: "node", args: ["--test"] } },
+      { id: "browser", framework: "playwright", workingDirectory: ".", command: { executable: "node", args: ["browser.js"] } }
+    ] }
+  });
+  profile.browserAutomation.enabled = false;
+  profile.browserAutomation.workingDirectory = "missing-browser-directory";
+  writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
+  const prompts = [];
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompts.push(stagePrompt(input.prompt));
+    input.onOutput("stdout", "FIXLAB_STAGE|diagnosis|blocked|Need input\n");
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  });
+  try {
+    const rejected = await postJson(url, "/api/jobs", {
+      request: "Check locally", mode: "validate-only", testing: { runnerId: "browser" }
+    });
+    assert.equal(rejected.response.status, 400);
+    const started = await postJson(url, "/api/jobs", { request: "Check locally", mode: "validate-only" });
+    assert.equal(started.response.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.doesNotMatch(prompts[0], /"id":"browser"/);
+    const retry = await postJson(url, "/api/job/input", { action: "retry", details: "Retry local checks." });
+    assert.equal(retry.response.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.doesNotMatch(prompts[1], /Check the selected target's authentication state|run the profile-defined frontend command/);
+    assert.match(prompts[1], /live validation.*skip/i);
+    const ended = await postJson(url, "/api/job/stop", { jobId: started.body.job.id });
+    assert.equal(ended.response.status, 202, JSON.stringify(ended.body));
+    assert.ok((await jsonRequest(url, "/api/status")).body.history.some((job) => job.id === started.body.job.id));
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("stopping or holding then ending a job retains failed stage outcomes", async () => {
+  for (const holdFirst of [false, true]) {
+    const repository = createRepository();
+    const { runs, execute } = controlledExecutor();
+    const { dashboard, url } = await startDashboard(repository, execute);
+    try {
+      const started = await postJson(url, "/api/jobs", { request: "Check failures", mode: "validate-only" });
+      const id = started.body.job.id;
+      runs[0].onOutput("stdout", "FIXLAB_STAGE|diagnosis|failed|Failure already recorded\n");
+      await postJson(url, holdFirst ? "/api/jobs/hold" : "/api/job/stop", { jobId: id });
+      runs[0].complete({ code: null, signal: "SIGTERM" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      if (holdFirst) {
+        assert.equal((await jsonRequest(url, "/api/status")).body.held[0].status, "held");
+        await postJson(url, "/api/job/stop", { jobId: id });
+      }
+      const history = (await jsonRequest(url, "/api/status")).body.history;
+      assert.equal(history.find((job) => job.id === id).status, "failed");
+      assert.equal(history.find((job) => job.id === id).stages.diagnosis.status, "failed");
+    } finally {
+      await dashboard.close();
+      rmSync(repository, { recursive: true, force: true });
+    }
+  }
+});
+
 test("pytest profiles allow non-browser jobs and reject incompatible browser options", async () => {
   const repository = createRepository();
   const profile = JSON.parse(readFileSync(new URL("../examples/python-repository-profile.json", import.meta.url), "utf8"));
@@ -3646,6 +3833,19 @@ test("stage storage rejects a linked artifact parent and read-only policies proh
   }
 });
 
+test("refreshed policy paths reject an escaping linked ancestor before creation", () => {
+  const root = mkdtempSync(join(tmpdir(), "fixlab-policy-root-"));
+  const outside = mkdtempSync(join(tmpdir(), "fixlab-policy-outside-"));
+  try {
+    symlinkSync(outside, join(root, "policies"), process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => resolveContainedPath(root, join("policies", "new-policy"), "Refreshed stage policies"), /outside/);
+    assert.equal(existsSync(join(outside, "new-policy")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test("restart regenerates default stage policies before resuming the same job", async () => {
   const repository = createGitRepository();
   const first = await startDashboard(repository, ({ onOutput }) => {
@@ -3659,9 +3859,10 @@ test("restart regenerates default stage policies before resuming the same job", 
     });
     await first.dashboard.close();
     let resumedPrompt;
+    let finishResumed;
     const second = await startDashboard(repository, ({ prompt }) => {
       resumedPrompt = prompt;
-      return { completion: new Promise(() => {}), terminate() {} };
+      return { completion: new Promise((resolve) => { finishResumed = resolve; }), terminate() {} };
     });
     try {
       const resumed = await jsonRequest(second.url, "/api/job/input", {
@@ -3673,6 +3874,14 @@ test("restart regenerates default stage policies before resuming the same job", 
       assert.match(resumedPrompt, /regenerated policy references/);
       const testingPath = JSON.parse(resumedPrompt.match(/^testing: (".*")$/mu)[1]);
       assert.equal(existsSync(testingPath), true);
+      writeFileSync(join(dirname(testingPath), "recovered-capture.png"), Buffer.from("synthetic capture"));
+      const currentArtifacts = await jsonRequest(second.url, `/api/playwright/artifacts?jobId=${submitted.body.job.id}`);
+      assert.ok(currentArtifacts.body.artifacts.some((artifact) => artifact.name === "recovered-capture.png"));
+      await postJson(second.url, "/api/job/stop", { jobId: submitted.body.job.id });
+      finishResumed({ code: null, signal: "SIGTERM" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const retained = await jsonRequest(second.url, `/api/playwright/artifacts?jobId=${submitted.body.job.id}`);
+      assert.ok(retained.body.artifacts.some((artifact) => artifact.name === "recovered-capture.png"));
     } finally {
       await second.dashboard.close();
     }

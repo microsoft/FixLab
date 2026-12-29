@@ -160,6 +160,88 @@ function summaryJob(id, request) {
   };
 }
 
+test("Jobs offers recorded reports, Word drafts, Excel test cases and retained logs", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const job = {
+    ...summaryJob("report-job", "Investigate the empty panel."),
+    workItem: { id: 42, webUrl: "https://dev.azure.com/example/project/_workitems/edit/42" },
+    pullRequestLinks: ["https://github.com/example/project/pull/12"],
+    logs: [{ stream: "stdout", message: "Recorded log line." }]
+  };
+  await page.route("**/api/status", (route) => route.fulfill({ json: {
+    ...baseline, job, queue: [], held: [], history: []
+  } }));
+  await page.goto(baseUrl);
+  await page.getByRole("button", { name: "Jobs", exact: true }).click();
+  await page.getByRole("button", { name: "View report for Investigate the empty panel." }).click();
+  const dialog = page.getByRole("dialog", { name: "Job summary" });
+  await expect(dialog.getByRole("link", { name: "Azure DevOps work item 42" }))
+    .toHaveAttribute("href", job.workItem.webUrl);
+  await expect(dialog.getByRole("link", { name: "Pull request" }))
+    .toHaveAttribute("href", job.pullRequestLinks[0]);
+  for (const [label, extension, marker] of [
+    ["Download job report (.docx)", ".docx", "FixLab job report"],
+    ["Create technical spec (.docx)", ".docx", "Technical specification draft"],
+    ["Create test cases (.xlsx)", ".xlsx", "Draft - review; not a test result"]
+  ]) {
+    const pending = page.waitForEvent("download");
+    await dialog.getByRole("button", { name: label }).click();
+    const download = await pending;
+    expect(download.suggestedFilename()).toMatch(new RegExp(`${extension.replace(".", "\\.")}$`));
+    const bytes = readFileSync(await download.path());
+    expect(bytes.includes(Buffer.from(marker))).toBe(true);
+    for (let offset = 0; bytes.readUInt32LE(offset) === 0x04034b50;) {
+      const length = bytes.readUInt32LE(offset + 18);
+      const nameLength = bytes.readUInt16LE(offset + 26);
+      const name = bytes.subarray(offset + 30, offset + 30 + nameLength).toString();
+      const start = offset + 30 + nameLength + bytes.readUInt16LE(offset + 28);
+      const xml = bytes.subarray(start, start + length).toString();
+      const valid = await page.evaluate((text) =>
+        !new DOMParser().parseFromString(text, "application/xml").querySelector("parsererror"), xml);
+      expect(valid, `${name} should be valid XML`).toBe(true);
+      offset = start + length;
+    }
+  }
+  await dialog.getByRole("button", { name: "View retained logs" }).click();
+  await expect(page.locator("#logs")).toContainText("Recorded log line.");
+});
+
+test("live setup fills only empty fields and saves only after review", async ({ page }) => {
+  let saved = null;
+  const configuration = {
+    mode: "browser", appDirectory: "", appCommand: "npm run custom", port: "",
+    healthUrl: "", testDirectory: "", testCommand: "", authRequired: null,
+    authCommand: "", authPaths: [], proofCommand: "", apiOrigins: []
+  };
+  await page.route("**/api/live-test-configuration", async (route) => {
+    if (route.request().method() === "POST") {
+      saved = route.request().postDataJSON().configuration;
+      await route.fulfill({ json: { revision: "two", configuration: saved, apiExecution: false, saved: true } });
+    } else {
+      await route.fulfill({ json: { revision: "one", configuration, apiExecution: false } });
+    }
+  });
+  await page.route("**/api/live-test-discovery", (route) => route.fulfill({ json: {
+    applications: [{ kind: "browser", directory: "web", command: "npm run start", port: 3000, healthUrl: "", source: "web package" }],
+    runners: [{ kind: "both", directory: "web", command: "npm run test:e2e", source: "web package" }]
+  } }));
+  await page.goto(baseUrl);
+  await page.getByRole("button", { name: "Settings & usage" }).click();
+  await page.locator("#live-config-discover").click();
+  await page.locator("#live-config-app-suggestion").selectOption("0");
+  await page.locator("#live-config-runner-suggestion").selectOption("0");
+  await page.locator("#live-config-apply").click();
+  await expect(page.locator("#live-config-app-directory")).toHaveValue("web");
+  await expect(page.locator("#live-config-app-command")).toHaveValue("npm run custom");
+  expect(saved).toBeNull();
+  await page.locator("#live-config-health").fill("http://127.0.0.1:3000");
+  await page.locator("#live-config-auth-required").selectOption("no");
+  await page.locator("#live-config-save").click();
+  await expect(page.locator("#live-config-message")).toContainText("No sign-in or tests were run");
+  expect(saved.appCommand).toBe("npm run custom");
+  expect(saved.testCommand).toBe("npm run test:e2e");
+});
+
 test("branch recovery plan is reviewed before any input is sent", async ({ page, request }) => {
   const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
   const job = {
@@ -941,10 +1023,8 @@ test("dashboard lets users select active and queued job roadmaps", async ({
   expect(conversation.y).toBeGreaterThanOrEqual(details.y + details.height - 1);
   expect(jobs.x).toBeGreaterThanOrEqual(details.x + details.width);
   expect(jobs.y).toBeCloseTo(details.y, 0);
-  await page.getByRole("button", { name: "Job queue", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^Waiting #1/ })).toBeVisible();
-  await expect(page.getByRole("button", { name: /Recent · passed/ })).toHaveCount(0);
   await page.getByRole("button", { name: "Jobs", exact: true }).click();
+  await expect(page.getByRole("button", { name: /^Waiting #1/ })).toBeVisible();
   await expect(page.getByRole("button", { name: /Recent · passed/ })).toBeVisible();
   const queuedText = page.locator(".job-row").filter({
     has: page.getByRole("button", { name: /Waiting #1/ })

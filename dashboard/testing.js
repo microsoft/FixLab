@@ -45,6 +45,21 @@ function testFileName(value) {
   return name;
 }
 
+function rejectBrowserState(content) {
+  let value;
+  try { value = JSON.parse(content); } catch { return; }
+  if (!value || typeof value !== "object" || Array.isArray(value)) { return; }
+  if (Array.isArray(value.cookies) && Array.isArray(value.origins) ||
+    Array.isArray(value.cookies) && value.cookies.some((cookie) =>
+    cookie && typeof cookie === "object" && ("value" in cookie || "name" in cookie)) ||
+    Array.isArray(value.origins) && value.origins.some((origin) =>
+      origin && typeof origin === "object" &&
+      (Array.isArray(origin.localStorage) && origin.localStorage.length > 0 ||
+       Array.isArray(origin.indexedDB) && origin.indexedDB.length > 0))) {
+    throw new Error("test files cannot contain browser authentication state");
+  }
+}
+
 export function repositoryTestFile(repository, value, profile) {
   const path = containedPath(repository, value, "test file");
   const local = relative(realpathSync.native(repository), path);
@@ -74,6 +89,7 @@ export function repositoryTestFile(repository, value, profile) {
   }
   const content = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
   boundedText(content, "test file", MAX_TEST_FILE_BYTES);
+  rejectBrowserState(content);
   if (!content.trim()) {
     throw new Error("test file must contain nonempty UTF-8 text");
   }
@@ -146,6 +162,7 @@ export function normalizeTestingInput(value = {}, repository, profile) {
     const name = testFileName(file.name);
     boundedText(file.content, `test file ${name}`, MAX_TEST_FILE_BYTES);
     const content = file.content;
+    rejectBrowserState(content);
     if (!content.trim() || Buffer.byteLength(content) > MAX_TEST_FILE_BYTES) {
       throw new Error(`test file ${name} must contain at most ${MAX_TEST_FILE_BYTES} bytes of nonempty text`);
     }
