@@ -2,8 +2,124 @@
 
 All notable changes to FixLab are documented in this file.
 
-## Unreleased
+## 0.7.4 - Unreleased
 
+- Add an optional plan-first Agency watcher for explicitly tagged ADO tickets
+  under reviewed area paths, with draft-PR-or-Discussion outcomes, verified
+  PR linkage and restart deduplication. Onboarding never starts the watcher.
+- Recover stopped permission requests with fresh, single-executor tool
+  consent, either alongside reviewed folder access or without new folders.
+  Bind approval to the exact instance/job/request and expire it on stop.
+- Keep persistent browser-profile directories in ownership checks without
+  rejecting authenticated readiness proof. Require a regular status file and
+  a successful signed-in browser check; directory existence is never login proof.
+- Make browser-only reproduction and deployed-result checks existing-application
+  first, with mode-aware runner/authentication preflight instead of unused
+  backend toolchain requirements. Preserve target, commit and data-safety
+  boundaries and native Copilot reasoning/tools across entry points.
+- Default new editing jobs to focused checks and a ready-for-review PR, with
+  broader local unit tests afterward and optional builds saved once in
+  Repository Settings. Preserve explicit required checks and strict delivery.
+- Keep optional validation pending, failed or stale honestly; retain legacy
+  saved-job policy until an explicitly confirmed stopped-job migration.
+- Add reviewed, persistent job-bound source/test read-write trust and narrowly
+  owned validation-gate/output access without granting secrets, arbitrary shell
+  commands, other jobs or managed-approval exceptions.
+- Classify JavaScript/TypeScript `auth.spec` and `auth.test` source as tests
+  under reviewed file trust, without admitting saved authentication state,
+  sensitive directories, credential markers or configured protected paths.
+- Keep the permission display limit from invalidating reviewed source-edit
+  trust; larger writes require bounded full-content safety scanning and retain
+  all job, checkout, path, managed-policy and sandbox boundaries.
+- Hide input-token budget controls by default behind a Show budget checkbox;
+  preserve existing limits, usage reporting and stopped-job review.
+- Simplify the dashboard around chat, with advanced controls in Run options and
+  the sidebar, responsive navigation, and preserved unsent messages.
+- Limit fullscreen header requests to two visible lines while retaining the
+  complete title on hover and keeping the exit control accessible.
+- Recover stopped shared-worktree jobs through an explicitly reviewed,
+  fingerprint-bound stash of eligible untracked source files and a new job
+  branch from the latest configured base. Preserve the previous branch, job,
+  and verified stash without automatically restoring files or reusing grants.
+
+- Keep managed frontend input open so React-style development servers do not
+  stop on EOF; preserve one-shot helper behavior and owned process cleanup.
+
+- Add approved, configuration-only worktree onboarding with `--from`, preserved
+  custom files, missing-browser-config preflight, and reviewed exact-directory
+  grants for linked dependencies; keep credentials and MFA human-controlled.
+- Make chat detect incomplete profiles, open an explicit interactive setup
+  request, and verify Doctor before launching a new dashboard.
+
+- Give Windows tooling descendants one inherited hidden console while retaining
+  captured input/output, Job Object containment, and termination proofs.
+- Publish authorized pull requests after required local validation and approval,
+  verify draft status is cleared, and leave publication-triggered remote builds
+  pending rather than waiting for them before publication.
+
+## 0.7.3 - 2026-10-05
+
+- Wait for the native keep-awake inhibitor to become ready before reporting
+  success, and fail explicitly when Windows cannot acquire or release its
+  execution-state request.
+
+## 0.7.2 - 2026-10-05
+
+- Add a bounded `fixlab keep-awake --minutes <minutes>` command and
+  `dashboard --keep-awake-minutes <minutes>` option that prevent system sleep
+  without permanently changing the machine power plan.
+
+## 0.7.1 - 2026-10-05
+
+- Refresh plugin discovery metadata for the GitHub Copilot marketplace with
+  product-neutral React/.NET positioning and focused agent-tooling keywords.
+
+## 0.7.0 - 2026-10-05
+
+- Make **Copilot Default** the dashboard model selector's initial choice and
+  expose **HydraFusion** as an explicit research-preview alternative.
+- Require the first FixLab stage marker before any model tool call so
+  HydraFusion reports dashboard stage progress instead of batching it at the
+  end of its orchestration.
+- Parse adjacent rendered FixLab markers independently so model output
+  coalescing cannot hide later stages or make completed jobs appear incomplete.
+- Add an Agency-like `fixlab <repository>` interactive entry point for
+  conversational setup, diagnosis, repair, and validation.
+- Add `fixlab chat` as a terminal client for the active dashboard session,
+  including live output, status, evidence, PR, resume, retry, and owned-executor
+  stop commands.
+- Let `fixlab chat` select the repository and start the loopback dashboard
+  automatically when no dashboard is already running.
+- Keep the interactive `fixlab>` input visible and preserve partially typed
+  text while dashboard activity and logs stream.
+- Confirm the connected repository when chat starts and allow an alternate
+  repository to launch automatically on the next available loopback port.
+- Recognize common chat operations in plain English so dashboard, status, logs,
+  evidence, pull-request, help, and repository switching do not require slash
+  syntax.
+- Let `new bug <details>` and `add a bug: <details>` create a separate
+  dashboard job instead of commenting on the active job.
+- Let users remove waiting jobs by queue position or job ID from terminal chat
+  or the dashboard while preserving cancelled history and cleaning queued
+  screenshot artifacts.
+- Buffer background activity while the user is typing so Windows terminal
+  redraws cannot split one instruction into repeated partial comments.
+- Document the simplified chat-first installation, onboarding, UI-bug, API-bug,
+  end-to-end validation, recovery, and pull-request workflow.
+- Show periodic dashboard activity heartbeats while long-running builds,
+  tests, and browser validation are quiet without resetting the idle watchdog.
+- Add a packaged, plan-first `fixlab onboard` command so users can initialize,
+  review, prepare, authenticate, verify, and start a repository without a
+  machine-specific helper script.
+- Add a plan-first, checksum-verified portable Node.js repair for incoherent
+  NVM installations without changing NVM or the permanent system `PATH`.
+- Refuse to execute unowned portable runtimes, verify `npm.cmd` with a real
+  operation, and keep portable-repair fallback commands directly runnable.
+- Add `fixlab dashboard --stop` with an instance-specific local control token
+  and symlink-safe control record so users can gracefully stop only the
+  FixLab-owned dashboard.
+- Keep the Node 18 compatibility test suite runnable on the declared minimum
+  runtime while using a newer supported runtime for development Playwright.
 - Keep backend-first validation and transient synthesized-Playwright cleanup
   guidance aligned across dashboard, CLI, packaged-agent, and initialized-agent
   entry points.
@@ -19,6 +135,12 @@ All notable changes to FixLab are documented in this file.
   administrator bypass for the repository owner's own validated changes.
 - Clarify that request-bearing CLI runs forward prompts through stdin while
   request-free runs inherit terminal input and remain interactive.
+- Add command-aware Node/TAP summaries with persisted context metrics so
+  agents receive compact results while redacted raw evidence remains available.
+- Sanitize command labels, report exact emitted-summary bytes, and keep timeout
+  enforcement reliable when a child process never closes its output streams.
+- Replace pilot-specific documentation and test fixtures with reusable
+  React/.NET examples suitable for the public repository.
 
 ## 0.6.1 - 2026-09-21
 

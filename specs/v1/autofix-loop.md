@@ -35,8 +35,15 @@ and pull-request policy.
    pull request after the scoped change and smallest focused regression checks
    pass, while independent required validation continues. It MUST reuse the
    same branch and draft, keep pending or failed gates visible, and MUST NOT
-   mark the pull request ready or the PR stage passed before the required gates
-   reach an accepted terminal outcome.
+   mark the pull request ready or the PR stage passed before required local
+   validation and approval gates reach an accepted terminal outcome.
+10. It MUST then publish the authorized pull request by clearing draft status
+    and verify the provider reports `isDraft=false` before reporting the PR
+    stage passed. It MUST NOT wait for remote PR CI or build completion before
+    publication, because publication may trigger those checks. Pending remote
+    checks MUST remain reported as pending; review and merge policies still
+    apply. Failed publication or state verification MUST block or fail the PR
+    stage.
 
 ## Safety
 
@@ -45,3 +52,16 @@ review controls, expose credentials or private data, terminate unrelated
 processes, or broaden the change to unrelated components. Commit, push,
 deployment, and pull-request publication require the permissions and approval
 defined by the repository profile.
+
+For an unambiguous new default-mode dashboard job, prepare the branch in the
+existing checkout from the fetched selected base, or the remote default when
+none is selected, without an unnecessary per-job review. If the branch intent
+is ambiguous, require a decision instead of guessing whether the request
+targets an existing PR. Preserve untracked local FixLab configuration. Block on other
+uncommitted changes, an active Git operation, or active local testing or
+authentication resources. Offer a reviewed stash plan or manual handling; never
+stash automatically. A different current branch or commits outside the fetched
+base require manual handling rather than silently treating them as a new task
+or an existing PR; reviewing new-branch intent does not override those checks.
+Never overwrite an existing or published job branch. Resumed or explicitly
+reviewed work retains its existing branch and review workflow.

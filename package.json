@@ -1,15 +1,15 @@
 {
   "name": "@fixlab/cli",
-  "version": "0.6.1",
+  "version": "0.7.4",
   "description": "Copilot-powered CLI and plugin for evidence-backed React and .NET defect validation.",
   "license": "MIT",
-  "homepage": "https://github.com/MonaDevAI/FixLab#readme",
+  "homepage": "https://github.com/microsoft/FixLab#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/MonaDevAI/FixLab.git"
+    "url": "git+https://github.com/microsoft/FixLab.git"
   },
   "bugs": {
-    "url": "https://github.com/MonaDevAI/FixLab/issues"
+    "url": "https://github.com/microsoft/FixLab/issues"
   },
   "type": "module",
   "bin": {
@@ -26,17 +26,25 @@
     "dashboard",
     "docs",
     "examples",
+    "core",
+    "integrations",
+    "onboarding",
+    "runners",
+    "security",
+    "testing",
+    "installation.md",
     "LICENSE",
     "mcp",
     "plugin.json",
     "prompts",
     "README.md",
     "scripts/install-fixlab.ps1",
+    "scripts/repair-node-runtime.ps1",
     "specs",
     "templates"
   ],
   "scripts": {
-    "test": "node --test",
+    "test": "node --test --test-concurrency=2",
     "test:ci": "node scripts/ci/run-tests-with-containment.mjs",
     "test:e2e": "playwright test",
     "lint": "eslint . && node scripts/ci/lint.mjs",
@@ -48,11 +56,11 @@
     "policy:check": "node scripts/ci/check-policy.mjs",
     "self-healing:verify": "node scripts/ci/verify-self-healing.mjs",
     "cleanup": "node scripts/maintenance/cleanup.mjs",
-    "pack:check": "npm pack --dry-run",
+    "pack:check": "node scripts/ci/check-package-contents.mjs",
     "validate": "npm run lint && npm run typecheck && npm run format:check && npm run docs:check && npm run agent-rules:check && npm run policy:check && npm run self-healing:verify && npm test && npm run test:e2e && npm run pack:check"
   },
   "engines": {
-    "node": ">=18"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "publishConfig": {
     "access": "public",
@@ -61,16 +69,22 @@
   "keywords": [
     "agency",
     "copilot",
+    "github-copilot",
+    "ai-agent",
+    "developer-tools",
     "testing",
     "playwright",
     "react",
     "dotnet"
   ],
+  "dependencies": {
+    "@microsoft/copilot-sdk": "2.0.0"
+  },
   "devDependencies": {
-    "@playwright/test": "^1.55.0",
+    "@playwright/test": "^1.65.1",
     "@types/node": "^22.18.3",
     "eslint": "^9.35.0",
     "globals": "^16.3.0",
-    "typescript": "^5.9.2"
+    "typescript": "^7.0.2"
   }
 }

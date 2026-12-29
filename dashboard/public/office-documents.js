@@ -125,14 +125,66 @@ export function createJobWordDocument(job, stageNames, kind = "report") {
 
 export function createTestCaseWorkbook(job) {
   const links = relatedJobLinks(job);
+  const requirement = summaryText(job.request);
+  const scenario = job.testEvidence?.reported && job.testEvidence.scenario
+    ? summaryText(job.testEvidence.scenario)
+    : "Not recorded - identify the affected feature and navigation before execution.";
+  const workItems = [...(job.workItems ?? []), ...(job.workItem ? [job.workItem] : [])];
+  const requestCriteria = typeof job.request === "string"
+    ? /^\s*(?:acceptance criteria|expected behavior)\s*:\s*([\s\S]*?)(?=^\s*(?:description|reproduction|comments?|steps to reproduce|reproduction steps|test steps|validation steps)\s*:|(?![\s\S]))/imu.exec(job.request)?.[1]
+    : "";
+  const requestSteps = typeof job.request === "string"
+    ? /^\s*(?:steps to reproduce|reproduction steps|test steps|validation steps)\s*:\s*([\s\S]*?)(?=^\s*(?:description|acceptance criteria|expected behavior|comments?)\s*:|(?![\s\S]))/imu.exec(job.request)?.[1]
+    : "";
+  const recordedSteps = String(requestSteps ?? "").split(/\r?\n/u)
+    .map((step) => step.trim().replace(/^(?:\d+[.)]|[-*])\s*/u, ""))
+    .filter(Boolean).slice(0, 20).map(summaryText)
+    .filter((step) => step !== "[Sensitive detail omitted]" && step !== "Not recorded");
+  const expectedValue = [
+    job.engineeringSummary?.expectedBehavior,
+    job.expectedBehavior,
+    job.acceptanceCriteria,
+    ...workItems.map((item) => item?.acceptanceCriteria),
+    requestCriteria
+  ].find((value) => typeof value === "string" && value.trim());
+  const expected = expectedValue
+    ? summaryText(expectedValue)
+    : "Not recorded - add the expected behavior and acceptance criteria before execution.";
+  const evidence = summaryText(job.stages?.["live-test"]?.message);
+  const steps = [
+    [
+      "Choose an approved non-production environment and suitable test data. Confirm the change is available in the build being tested.",
+      "The target, test data, and build are identified and safe to use."
+    ],
+    [
+      `Open the affected feature and prepare the recorded scenario: ${scenario}`,
+      "The relevant feature is accessible. Fill in any missing navigation or prerequisites before running."
+    ],
+    ...recordedSteps.map((step) => [`Perform the recorded step: ${step}`, expected]),
+    [
+      `Exercise the job requirement: ${requirement}`,
+      expected
+    ],
+    [
+      "Compare the observed behavior with each recorded acceptance criterion and check the affected change.",
+      expected
+    ],
+    [
+      "Record the actual result and pass/fail for each criterion, and attach the relevant evidence.",
+      "Results and evidence accurately reflect what was run; leave the case not run until execution."
+    ]
+  ];
   const rows = [
-    ["Test case", "Scenario", "Preconditions", "Steps", "Expected result", "Recorded evidence", "Status", "Work item", "Pull request"],
-    ["1", job.testEvidence?.reported ? summaryText(job.testEvidence.scenario) : "No scenario recorded",
-      "Not recorded - add before execution", "Not recorded - add before execution",
-      "Not recorded - add before execution", summaryText(job.stages?.["live-test"]?.message),
-      "Draft - review; not a test result",
+    ["Test case", "Requirement", "Scenario", "Environment / preconditions", "Step", "Action", "Expected result", "Recorded evidence", "Status", "Work item", "Pull request"],
+    ...steps.map(([action, result], index) => [
+      "1", requirement, scenario,
+      `Approved non-production target; recorded environment: ${summaryText(job.targetEnvironment)}. Confirm access and test data.`,
+      String(index + 1), action, result,
+      evidence === "Not recorded" ? evidence : `Previously recorded: ${evidence}`,
+      "Draft - review; not a test result; not run",
       links.find((entry) => entry.label.startsWith("Azure"))?.url ?? "",
-      links.find((entry) => entry.label === "Pull request")?.url ?? ""]
+      links.find((entry) => entry.label === "Pull request")?.url ?? ""
+    ])
   ];
   const sheet = `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>${rows.map((row, index) => `<row r="${index + 1}">${row.map((value, column) => `<c r="${String.fromCharCode(65 + column)}${index + 1}" t="inlineStr"><is><t xml:space="preserve">${escapeXml(value)}</t></is></c>`).join("")}</row>`).join("")}</sheetData></worksheet>`;
   return zip([

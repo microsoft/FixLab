@@ -7,83 +7,132 @@
     <link rel="stylesheet" href="/styles.css">
   </head>
   <body>
-    <div class="app-shell">
+    <main id="setup-only-landing" class="setup-only-landing">
+      <h1>FixLab setup</h1>
+      <p id="setup-only-status" role="status" aria-live="polite">Connecting to the local dashboard…</p>
+      <button id="setup-only-open" type="button" hidden>Choose a repository</button>
+      <button id="setup-only-retry" type="button" class="secondary" hidden>Retry connection</button>
+    </main>
+    <div class="app-shell" hidden inert>
       <aside class="repository-sidebar" aria-label="Repository navigation">
         <div class="sidebar-top">
-          <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span>FixLab</a>
+          <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span><span>FixLab</span></a>
           <button id="navigation-toggle" type="button" class="secondary" aria-controls="repository-navigation" aria-expanded="false">Menu</button>
         </div>
         <div id="repository-navigation">
-          <button id="new-conversation" class="new-conversation" type="button">+ New conversation</button>
-          <h2 class="sidebar-heading">Repository</h2>
-          <p id="sidebar-repository" class="repository-link" aria-current="page">Connecting…</p>
-          <nav class="workspace-navigation" aria-label="Workspace sections">
-            <button type="button" data-open="chat-view" aria-current="page">Chat</button>
-            <button type="button" data-open="jobs-view">Jobs</button>
-            <button type="button" data-open="details-view">Run details</button>
-            <button type="button" data-open="connections-view">Connections</button>
-            <button type="button" data-open="settings-view">Settings &amp; usage</button>
-          </nav>
-          <h2 class="sidebar-heading">Conversations</h2>
-          <div id="sidebar-conversations"></div>
-          <p class="sidebar-note">Runs locally on your machine.</p>
+        <button id="new-conversation" class="new-conversation" type="button">+ New conversation</button>
+        <div class="sidebar-heading"><h2>Repositories</h2><button id="repositories-refresh" class="icon-button" type="button" aria-label="Refresh repositories">↻</button></div>
+        <nav id="repository-list" aria-label="Local repositories"></nav>
+        <button id="add-local-repository" type="button" class="secondary">+ Add repository</button>
+        <p id="repositories-message" class="sidebar-note" role="status"></p>
+        <button id="setup-wizard-open" type="button" class="secondary">Guided setup</button>
+        <div id="workspace-switcher" hidden>
+          <label for="workspace-select">Switch workspace</label>
+          <select id="workspace-select"><option value="">Select a repository</option></select>
+          <button id="workspace-add" type="button" class="secondary">Add workspace</button>
+          <div id="workspace-add-form" hidden><input id="workspace-add-path" type="text" maxlength="1000" aria-label="Workspace path"><button id="workspace-open" type="button">Open workspace</button></div>
+          <p id="workspace-switcher-message" class="guidance" role="status"></p>
+        </div>
+        <nav class="workspace-navigation" aria-label="Workspace sections">
+          <button type="button" data-open="chat-view" aria-current="page">Chat</button>
+          <button type="button" data-open="queue-panel">Jobs <span id="queue-nav-count">0</span></button>
+          <button type="button" data-open="details-group">Run details</button>
+          <button type="button" data-open="watcher-group">Watcher jobs</button>
+          <button type="button" data-open="memory-group">Repository memory</button>
+          <button type="button" data-open="connections-group">Connections</button>
+          <button type="button" data-open="settings-group">Settings</button>
+        </nav>
+        <div id="sidebar-conversations"></div>
         </div>
       </aside>
     <main class="workspace">
       <header>
         <div>
-          <h1>FixLab</h1>
+          <h1 id="workspace-title">FixLab</h1>
           <p id="workspace-repository" class="summary">Connecting to your local repository</p>
         </div>
         <div id="readiness" class="readiness">Checking repository…</div>
-        <div class="button-row">
-          <button id="job-summary-open" type="button" disabled>View summary</button>
-          <button id="job-screenshots-open" type="button" disabled>View screenshots</button>
-        </div>
+        <button id="current-job-fullscreen" type="button" disabled>Current job full screen</button>
+        <button id="job-summary-open" type="button" disabled>View summary</button>
+        <button id="job-audit-open" type="button" disabled hidden>View audit trail</button>
+        <a id="job-diagnostics-download" hidden>Download diagnostics ZIP</a>
       </header>
 
-      <section id="job-lifecycle" class="panel lifecycle-panel" data-area="conversation-controls" aria-label="Selected job controls" hidden>
-        <p id="lifecycle-selection"></p>
-        <div class="button-row">
-          <button id="hold-job" type="button">Hold job</button>
-          <button id="resume-held-job" type="button">Resume held job</button>
-          <button id="stop-job" type="button">Stop / End job</button>
-          <button id="restart-job" type="button">Restart job</button>
-        </div>
-        <p id="lifecycle-message" class="guidance" role="status" aria-live="polite"></p>
-      </section>
-
-      <div id="job-overview">
-        <details id="chat-job-details" class="panel" hidden>
-          <summary>Job details</summary>
-          <div id="details-view"></div>
-        </details>
-        <aside id="jobs-view" aria-label="Jobs">
-          <p id="jobs-empty" class="guidance">No conversations yet. Start one from Chat.</p>
-          <p id="job-queue-empty" class="guidance" hidden>No jobs are waiting in the queue.</p>
-        </aside>
-      </div>
       <div class="conversation-column" id="chat-view" tabindex="-1">
+        <div class="section-heading conversation-heading">
+          <h2 id="conversation-title">Conversation</h2>
+          <div class="conversation-actions">
+            <button id="conversation-collapse" type="button" class="secondary" aria-controls="conversation-content" aria-expanded="true">Collapse conversation</button>
+            <button id="conversation-fullscreen" type="button" class="secondary">Expand conversation to full screen</button>
+          </div>
+        </div>
+        <div id="conversation-content">
         <section class="chat-welcome" id="chat-welcome">
           <h2>What are we working on?</h2>
-          <p>Describe a bug, change, or browser check.</p>
+          <p id="welcome-guidance">Describe a bug, change, or browser check.</p>
+          <button id="welcome-add-repository" type="button" hidden>Set up a repository</button>
+          <div class="suggestion-grid">
+            <button type="button" data-suggestion="browser">Validate a browser workflow</button>
+            <button type="button" data-suggestion="bug">Investigate a bug</button>
+            <button type="button" data-open="memory-group">Pick up previous work</button>
+          </div>
         </section>
-        <section id="conversation-state" class="conversation-state" aria-live="polite" hidden>
+        <section id="conversation-state" class="conversation-state" aria-live="polite">
           <span id="job-status" class="badge">Not started</span>
           <h2 id="conversation-state-title">Ready when you are</h2>
-          <p id="conversation-state-detail"></p>
+          <p id="conversation-state-detail">Choose a repository and describe what you want to accomplish.</p>
+          <button id="needs-response" type="button" hidden>Review and respond</button>
         </section>
-        <div id="conversation-controls"></div>
         <section id="chat-thread" class="chat-thread" aria-label="Conversation"></section>
         <div id="chat-panels"></div>
+        </div>
       </div>
-      <aside id="workspace-tools" class="inspector" aria-label="Workflow details" hidden>
-        <div class="section-heading">
-          <h2 id="workspace-tools-title">Run details</h2>
+      <aside id="workspace-tools" class="inspector" aria-label="Repository context and workflow details" hidden>
+        <div class="section-heading tools-heading">
+          <h2>Workspace tools</h2>
           <button id="close-workspace-tools" type="button" class="secondary">Back to chat</button>
         </div>
-        <div id="connections-view" hidden></div>
-        <div id="settings-view" hidden></div>
+        <details id="memory-group" class="inspector-group">
+          <summary>Repository memory <span class="detail-hint">Saved work</span></summary>
+          <section id="repository-memory" aria-label="Repository memory">
+            <p class="guidance">Saved outcomes do not grant permissions or approve business data.</p>
+            <ol id="repository-memory-list"></ol>
+            <p id="repository-memory-empty" class="guidance">No saved runs yet.</p>
+          </section>
+        </details>
+        <details id="details-group" class="inspector-group">
+          <summary>Run details <span class="detail-hint">Stages &amp; evidence</span></summary>
+          <div id="details-view"></div>
+        </details>
+        <details id="connections-group" class="inspector-group">
+          <summary>Connections <span class="detail-hint">Browser &amp; sessions</span></summary>
+          <div id="connections-view"></div>
+        </details>
+        <details id="watcher-group" class="inspector-group">
+          <summary>Watcher jobs <span class="detail-hint">Status &amp; history</span></summary>
+          <section aria-label="Tagged-ticket watcher history">
+            <p id="watcher-status" class="guidance" role="status">Loading watcher history.</p>
+            <p class="guidance">Read-only monitoring. Opening this view does not start or retry work, approve access, or run tests. Last reported status is not a process health check.</p>
+            <p id="watcher-empty" class="guidance" hidden>No watcher jobs recorded yet.</p>
+            <div id="watcher-grid" class="table-scroll" role="region" aria-label="Watcher job history" tabindex="0" hidden>
+              <table aria-label="Watcher jobs">
+                <thead>
+                  <tr>
+                    <th scope="col">Work item</th>
+                    <th scope="col">Title</th>
+                    <th scope="col">Status</th>
+                  </tr>
+                </thead>
+                <tbody id="watcher-attempts"></tbody>
+              </table>
+            </div>
+            <p class="guidance">Finished means feedback was recorded, not that tests passed. Check and scenario messages are agent-reported, not independent runner proof. Detailed history is bounded to recent attempts; older attempts may have basic status only. See each work item's Discussion for published feedback.</p>
+          </section>
+        </details>
+        <details id="settings-group" class="inspector-group">
+          <summary>Settings <span class="detail-hint">Repository setup &amp; usage</span></summary>
+          <div id="settings-view"></div>
+        </details>
       </aside>
 
       <section class="panel connection-panel" data-area="connections-view">
@@ -92,10 +141,109 @@
           <span id="playwright-status" class="badge">Checking…</span>
         </div>
         <p id="playwright-guidance" class="guidance">Checking the repository-owned browser authentication state.</p>
+        <label for="playwright-target">Authentication target</label>
+        <select id="playwright-target">
+          <option value="local">Local application</option>
+        </select>
         <div class="button-row">
           <button id="playwright-check" type="button">Check status</button>
           <button id="playwright-connect" type="button">Connect Playwright</button>
         </div>
+      </section>
+
+      <section class="panel connection-panel" data-area="connections-view">
+        <div class="section-heading">
+          <h2>React frontend</h2>
+          <span id="frontend-status" class="badge">Checking…</span>
+        </div>
+        <p id="frontend-guidance" class="guidance">Start the profile-defined React frontend ahead of time so Playwright authentication and live tests reuse it instead of waiting for a cold compile.</p>
+        <div class="button-row">
+          <button id="frontend-start" type="button">Start React now</button>
+          <button id="frontend-stop" type="button" class="secondary">Stop React</button>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="linked-applications-heading" data-area="connections-view">
+        <div class="section-heading">
+          <h2 id="linked-applications-heading">Linked applications</h2>
+          <button id="linked-applications-load" type="button">Load linked applications</button>
+        </div>
+        <p class="guidance">Open a configured application's own repository workspace. Its frontend, authentication, tests, permissions and pull requests remain separate. Opening a link does not start commands or prove integration readiness.</p>
+        <p id="linked-applications-message" class="guidance" role="status"></p>
+        <div id="linked-applications-list"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="session-heading" data-area="connections-view">
+        <div class="section-heading">
+          <h2 id="session-heading">Session controls</h2>
+          <button id="sessions-refresh" type="button" class="secondary">Refresh sessions</button>
+        </div>
+        <p class="guidance">Start a job below or use Start React. Reconnect to a live dashboard, resume saved job context, or stop a confirmed FixLab owner. Shutdown sessions stops that dashboard's agent, React and authentication sessions; the dashboard remains available to resume.</p>
+        <p id="sessions-message" class="guidance" role="status"></p>
+        <div id="sessions-list"></div>
+      </section>
+
+      <section class="panel" data-area="settings-view">
+        <div class="section-heading">
+          <h2>Repository-level settings</h2>
+          <button id="repository-settings-load" type="button">Load repository settings</button>
+        </div>
+        <p class="guidance">Edit this repository's paths, commands, browser sign-in configuration, environments and branch settings. No credentials belong here. Preview before saving; active resources are never stopped to apply settings.</p>
+        <form id="repository-settings-form" hidden>
+          <div id="repository-settings-fields" class="onboarding-grid"></div>
+          <button type="submit">Preview repository settings</button>
+        </form>
+        <div id="repository-settings-review" hidden>
+          <pre id="repository-settings-plan"></pre>
+          <button id="repository-settings-apply" type="button">Apply reviewed settings</button>
+        </div>
+        <p id="repository-settings-message" class="guidance" role="status"></p>
+      </section>
+
+      <section id="repository-onboarding-chat" class="panel" data-area="chat-panels" hidden>
+        <div class="section-heading">
+          <h2>Set up a local repository</h2>
+          <button id="repository-onboarding-close" type="button" class="secondary">Close setup</button>
+        </div>
+        <p class="guidance">A guided setup conversation, with no AI calls. Nothing is written until you review and apply the plan. Never enter passwords, tokens, cookies or authentication-file contents.</p>
+        <div id="repository-onboarding-messages" class="chat-thread" role="log" aria-live="polite"></div>
+        <form id="repository-onboarding-form">
+          <label id="repository-onboarding-label" for="repository-onboarding-answer">Local repository folder</label>
+          <input id="repository-onboarding-answer" type="text" maxlength="2048" autocomplete="off">
+          <div class="button-row">
+            <button type="submit">Send answer</button>
+            <button id="repository-onboarding-suggested" type="button" class="secondary" hidden>Use suggested answer</button>
+          </div>
+        </form>
+        <div id="repository-onboarding-review" hidden>
+          <pre id="repository-onboarding-plan"></pre>
+          <button id="repository-onboarding-apply" type="button">Apply reviewed setup</button>
+          <button id="repository-onboarding-reload" type="button" class="secondary">Reload settings and review again</button>
+          <button id="repository-onboarding-open" type="button" hidden>Open repository workspace</button>
+        </div>
+        <p id="repository-onboarding-message" class="guidance" role="status"></p>
+      </section>
+
+      <section class="panel" data-area="settings-view">
+        <div class="section-heading">
+          <h2>Azure DevOps intake (optional)</h2>
+          <span id="onboarding-status" class="badge">Checking…</span>
+        </div>
+        <p class="guidance">Load work items using this repository's Azure DevOps settings. Defaults come from Git when available.</p>
+        <div class="onboarding-grid">
+          <label for="onboarding-organization">
+            Azure DevOps organization
+            <input id="onboarding-organization" type="text" maxlength="100">
+          </label>
+          <label for="onboarding-project">
+            Azure DevOps project
+            <input id="onboarding-project" type="text" maxlength="100">
+          </label>
+        </div>
+        <div class="button-row">
+          <button id="onboarding-save" type="button">Save onboarding settings</button>
+        </div>
+        <p id="onboarding-message" class="guidance" role="status" aria-live="polite"></p>
       </section>
 
       <section class="panel" data-area="settings-view">
@@ -104,10 +252,10 @@
           <button id="live-config-reload" type="button">Reload setup</button>
         </div>
         <p class="guidance">Find local applications and Playwright scripts without running them. Select suggestions to fill empty fields, then review and save. Authentication state is not created by discovery.</p>
-        <p class="guidance">API-only settings may be saved for later, but API-only live execution is not yet supported and will be blocked.</p>
+        <p class="guidance">Saving API settings does not run or verify API checks; review the applicable readiness and validation gates.</p>
         <form id="live-config-form">
           <label for="live-config-mode">Live-test type</label>
-          <select id="live-config-mode"><option value="browser">Browser</option><option value="api">API only (configuration only)</option></select>
+          <select id="live-config-mode"><option value="browser">Browser</option><option value="api">API only</option></select>
           <div class="button-row"><button id="live-config-discover" type="button">Find repository settings</button></div>
           <label for="live-config-app-suggestion">Application suggestion</label>
           <select id="live-config-app-suggestion"><option value="">Select an application</option></select>
@@ -153,8 +301,8 @@
           <h2>Live-test access</h2>
           <button id="live-access-reload" type="button">Reload settings</button>
         </div>
-        <p class="guidance">Configure DEV, SIT and UAT here. Choose read-only checks or allow record updates within explicit API bases. These settings are saved for this repository and reused on future runs and retries, without a permission prompt for each test.</p>
-        <p class="guidance">Updates allow only the displayed POST, PUT and PATCH methods. Production and DELETE are not enabled. Repository browser helpers must enforce the selected environment and API scope; saving settings does not rewrite incompatible tests.</p>
+        <p class="guidance">Saving an enabled DEV, SIT or UAT update scope authorizes hosted browser-only jobs for that target to update the listed API bases and methods without another per-job grant, unless the run or a stricter policy is read-only. Authentication, runtime permissions and organization restrictions still apply.</p>
+        <p class="guidance">Production, DELETE, other environments and undeclared APIs are not authorized. The repository's reviewed browser helper must enforce the selected scope; FixLab does not enforce network requests. Saving settings does not rewrite or verify helpers or tests.</p>
         <form id="live-access-form">
           <div id="live-access-environments"></div>
           <button id="live-access-save" type="submit" disabled>Save live-test settings</button>
@@ -162,40 +310,87 @@
         <p id="live-access-message" class="guidance" role="status" aria-live="polite"></p>
       </section>
 
-      <section class="panel" data-area="settings-view">
-        <div class="section-heading">
-          <h2>Repository onboarding</h2>
-          <span id="onboarding-status" class="badge">Checking…</span>
-        </div>
-        <p class="guidance">Configure Azure DevOps intake for this repository. Values are detected from the Git origin when possible and saved only to the repository-owned FixLab profile.</p>
-        <div class="onboarding-grid">
-          <label for="onboarding-organization">
-            Azure DevOps organization
-            <input id="onboarding-organization" type="text" maxlength="100">
-          </label>
-          <label for="onboarding-project">
-            Azure DevOps project
-            <input id="onboarding-project" type="text" maxlength="100">
-          </label>
-        </div>
-        <div class="button-row">
-          <button id="onboarding-save" type="button">Save onboarding settings</button>
-        </div>
-        <p id="onboarding-message" class="guidance" role="status" aria-live="polite"></p>
-      </section>
-
-      <section class="panel composer-panel" data-area="chat-panels">
+      <section class="panel composer-panel" data-area="chat-panels" id="new-job-panel">
+        <div class="composer-heading"><h2>Message FixLab</h2><span>New job</span></div>
         <form id="job-form">
-          <div class="composer-heading">
-            <h2>Message FixLab</h2>
-            <span>Issue first. Review and test guidance only when needed.</span>
-          </div>
-          <p id="live-validation-policy" class="guidance" hidden>Live-app validation is off for new jobs. Focused unit/regression checks still run; live results will be marked skipped.</p>
-          <label for="request">Bug or required enhancement</label>
+          <p id="composer-question" class="guidance" hidden></p>
+          <p id="watcher-handoff-notice" class="guidance" role="status" hidden></p>
+          <label for="request" class="visually-hidden">Bug or required enhancement</label>
           <textarea id="request" name="request" rows="3" maxlength="10000" required
-            placeholder="Describe what you want to fix, change, or test…"></textarea>
-          <details class="run-options">
-            <summary>Intake options</summary>
+            aria-describedby="composer-question composer-reply-result"
+            placeholder="Describe what you want to fix or check."></textarea>
+          <label for="screenshots">Images (optional)</label>
+          <input id="screenshots" name="screenshots" type="file"
+            accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple>
+          <details class="help-note">
+            <summary>Paste with Ctrl+V · Image limits</summary>
+            <p class="guidance">Up to 5 PNG, JPEG or WebP files; 2 MiB each, 8 MiB total. Images stay local and are removed when replaced or when the dashboard stops.</p>
+          </details>
+          <ul id="screenshot-list" class="file-list"></ul>
+          <p id="screenshot-message" class="guidance" role="status" aria-live="polite"></p>
+          <details id="run-options" class="run-options">
+            <summary>Run options <span class="detail-hint">Mode, environment &amp; evidence</span></summary>
+          <details>
+            <summary>Review instructions (optional)</summary>
+            <label for="review-instructions">Review focus</label>
+            <textarea id="review-instructions" name="reviewInstructions" rows="3" maxlength="4000"></textarea>
+          </details>
+          <details>
+            <summary>Test instructions and reusable files (optional)</summary>
+            <label for="testing-instructions">Testing guidance</label>
+            <textarea id="testing-instructions" name="testingInstructions" rows="3" maxlength="4000"></textarea>
+            <label for="ado-test-source">ADO test-case ID or test-suite link (optional)</label>
+            <input id="ado-test-source" type="text" maxlength="2000">
+            <label><input id="ado-test-children" type="checkbox" checked> Include child suites</label>
+            <div class="button-row">
+              <button id="ado-test-load" type="button">Read ADO test cases</button>
+              <button id="ado-test-clear" type="button" class="secondary">Clear ADO cases</button>
+            </div>
+            <p class="guidance">Uses your existing Azure CLI sign-in. Select up to 20 cases; reading does not run tests or publish results. Imported specifications count as one test file.</p>
+            <p id="ado-test-message" class="guidance" role="status" aria-live="polite"></p>
+            <ul id="ado-test-cases" class="work-item-list"></ul>
+            <label for="testing-runner">Repository test runner</label>
+            <select id="testing-runner" name="testingRunner"><option value="">Select from relevant repository tests</option></select>
+            <label for="test-paths">Existing test or fixture paths (one per line, repository-relative)</label>
+            <textarea id="test-paths" name="testPaths" rows="2" maxlength="2500"></textarea>
+            <label for="test-files">Test-case documents, scripts, or synthetic fixtures</label>
+            <input id="test-files" type="file" multiple accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.cs,.java,.kt,.go,.rs,.feature,.md,.txt,.json,.csv,.yaml,.yml">
+            <p class="guidance">Up to five files and references combined, 64 KiB per file. Uploaded inputs stay local and must be resubmitted after restart.</p>
+          </details>
+          <label id="model-control" for="model" hidden>
+            Copilot model
+            <select id="model" name="model" disabled>
+              <option value="">Copilot default</option>
+              <option value="hydrafusion">HydraFusion (research preview)</option>
+            </select>
+          </label>
+          <button id="refresh-models" type="button" class="secondary">Refresh available models</button>
+          <p id="model-status" class="guidance" role="status">Use the configured default, or refresh available models.</p>
+          <label><input id="use-model-preference" name="useModelPreference" type="checkbox" disabled> Use saved model preference for this job</label>
+          <p class="guidance">When available, the task preference takes precedence over the profile default. A model you explicitly select for this job takes precedence over both.</p>
+          <label for="task-type">Task model preference</label>
+          <select id="task-type" name="taskType" disabled>
+            <option value="">Profile default</option>
+            <option id="sap-task-option" value="sapDevelopment" hidden disabled>SAP development</option>
+            <option value="browserValidation">Browser validation</option>
+            <option value="securityRemediation">Security remediation</option>
+          </select>
+          <div id="job-target-field" hidden>
+            <label for="job-target">Job target</label>
+            <select id="job-target" name="jobTarget" disabled><option value="repository">Repository</option><option value="sap">SAP connection</option></select>
+          </div>
+          <div id="sap-context-grid" hidden>
+            <label for="sap-system">Connected system</label><input id="sap-system" name="sapSystem" type="text" maxlength="200" disabled>
+            <label for="sap-client">Client</label><input id="sap-client" name="sapClient" type="text" maxlength="200" disabled>
+            <label for="sap-package">Package or scope</label><input id="sap-package" name="sapPackage" type="text" maxlength="200" disabled>
+            <label for="sap-transport">Transport</label><input id="sap-transport" name="sapTransport" type="text" maxlength="200" disabled>
+            <label for="sap-object">Object reference</label><input id="sap-object" name="sapObject" type="text" maxlength="200" disabled>
+          </div>
+          <p id="provider-capabilities-status" class="guidance" role="status">Checking provider capabilities…</p>
+          <label class="checkbox-row">
+            <input name="prestartFrontend" type="checkbox" checked>
+            Warm React in parallel when a local job starts
+          </label>
           <fieldset>
             <legend>Intake</legend>
             <label><input type="radio" name="intakeSource" value="manual" checked> Enter manually</label>
@@ -206,97 +401,106 @@
             <div class="inline-input">
               <textarea id="work-item" rows="3" autocomplete="off"
                 placeholder="123, 456, or one URL/ID per line"></textarea>
-              <button id="load-work-item" type="button">Load bugs</button>
+              <button id="load-work-item" type="button">Load work items</button>
             </div>
-            <p class="guidance">Load up to 20 unique bugs in one authenticated batch. ID-only lookup uses Azure DevOps settings from the repository profile. Up to five attached or embedded images are loaded locally; non-image attachments are not downloaded.</p>
+            <p class="guidance">Load up to 20 Bugs, User Stories, Tasks, or Features in one authenticated batch. Descriptions, acceptance criteria, comments, and bounded images are included. ID-only lookup uses this repository's Azure DevOps settings. Select Small enhancement for scoped story, task, or feature implementation; child work items are not loaded automatically.</p>
             <div id="work-item-summary" class="loaded-summary" hidden>
               <strong id="work-item-count"></strong>
               <ul id="work-item-list" class="work-item-list"></ul>
             </div>
           </div>
-          <p class="guidance">Repository-defined validation context is loaded automatically. Intake needs only the issue and expected outcome. Never submit credentials or private records.</p>
-          </details>
-          <details class="run-options">
-            <summary>Review instructions (optional)</summary>
-            <label for="review-instructions">Review focus</label>
-            <textarea id="review-instructions" name="reviewInstructions" rows="3" maxlength="4000"
-              placeholder="Areas or acceptance criteria to check during diff review. Loaded only at review."></textarea>
-          </details>
-          <details class="run-options">
-            <summary>Test instructions and reusable files (optional)</summary>
-            <label for="testing-instructions">Testing guidance</label>
-            <textarea id="testing-instructions" name="testingInstructions" rows="3" maxlength="4000"
-              placeholder="Scenarios, assertions, or synthetic fixture guidance. Loaded only when testing."></textarea>
-            <label for="ado-test-source">ADO test-case ID or test-suite link (optional)</label>
-            <input id="ado-test-source" type="text" maxlength="2000"
-              placeholder="Test Case ID, work-item URL, or Azure Test Plans suite URL">
-            <label><input id="ado-test-children" type="checkbox" checked> Include child suites</label>
-            <div class="button-row">
-              <button id="ado-test-load" type="button">Read ADO test cases</button>
-              <button id="ado-test-clear" type="button" class="secondary">Clear ADO cases</button>
-            </div>
-            <p class="guidance">Uses your existing Azure CLI sign-in. Both dev.azure.com and organization.visualstudio.com links are supported. Read and select up to 20 cases; larger suites require a smaller child suite. A provided source is read before submission. Imported specifications count as one test file (64 KiB maximum), stay local to the job, and are loaded only for testing. Reading cases never runs tests, changes environments, or publishes ADO results.</p>
-            <p id="ado-test-message" class="guidance" role="status" aria-live="polite"></p>
-            <ul id="ado-test-cases" class="work-item-list"></ul>
-            <label for="testing-runner">Repository test runner</label>
-            <select id="testing-runner" name="testingRunner"><option value="">Select from relevant repository tests</option></select>
-            <label for="test-paths">Existing test or fixture paths (one per line, repository-relative)</label>
-            <textarea id="test-paths" name="testPaths" rows="2" maxlength="2500"></textarea>
-            <label for="test-files">Test-case documents, scripts, or synthetic fixtures</label>
-            <input id="test-files" type="file" multiple
-              accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.cs,.java,.kt,.go,.rs,.feature,.md,.txt,.json,.csv,.yaml,.yml">
-            <p class="guidance">Up to five files and repository references combined; 64 KiB per file. Scripts are inspected before execution, not run on upload. Existing tests are reused before generating missing coverage. Uploaded inputs remain local and are not saved in job history; resubmit them after a restart. Generated browser scripts stay temporary unless permanent coverage is requested.</p>
-          </details>
-          <details class="run-options">
-          <summary>Screenshots (optional)</summary>
-          <label for="screenshots">Attach screenshots</label>
-          <input id="screenshots" name="screenshots" type="file"
-            accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" multiple>
-          <p class="guidance">Copy an image and press Ctrl+V anywhere on this page, or select up to 5 PNG, JPEG, or WebP files; 2 MiB each and 8 MiB total. Other clipboard image formats are converted to PNG. Files remain local and are removed when replaced or when the dashboard stops.</p>
-          <ul id="screenshot-list" class="file-list"></ul>
-          <p id="screenshot-message" class="guidance" role="status" aria-live="polite"></p>
-          </details>
-          <details class="run-options">
-          <summary>Run options</summary>
           <fieldset>
             <legend>Request type</legend>
             <label><input type="radio" name="requestType" value="bug-fix" checked> Bug fix</label>
             <label><input type="radio" name="requestType" value="small-enhancement"> Small enhancement</label>
+            <label><input type="radio" name="requestType" value="feature"> Scoped feature / cross-team work</label>
           </fieldset>
           <fieldset>
             <legend>Mode</legend>
             <label><input type="radio" name="mode" value="fix-and-validate" checked> Fix and validate</label>
             <label><input type="radio" name="mode" value="validate-only"> Validate only</label>
-            <label><input type="radio" name="mode" value="playwright-only"> Playwright validation only</label>
+            <label><input type="radio" name="mode" value="playwright-only"> Browser reproduction / result check only</label>
           </fieldset>
-          <label for="base-branch">Base branch (optional)</label>
-          <input id="base-branch" name="baseBranch" type="text" maxlength="200" placeholder="Repository default, for example main or develop">
-          <p class="guidance">New fix branches start from the latest base in this folder. Unpublished branches can rebase; published branches require a non-rewriting sync plan. FixLab helps you resolve local changes or conflicts and resume.</p>
+          <p class="guidance">Browser-only requests first reuse an approved existing application and validation session when supported. No fix, commit, PR or broad unit/build run is required merely to check deployed behavior. Testing a local fix or PR still requires its matching source/application.</p>
+          <label class="checkbox-row">
+            <input name="deferValidation" type="checkbox">
+            Create an unverified draft PR without running checks
+          </label>
+          <p class="guidance">For code-work jobs only. Review the diff and create the authorized draft without local checks, application startup or live tests. Report all checks as not run or their actual outcome; this does not authorize ready-for-review or merge.</p>
+          <label class="checkbox-row">
+            <input name="skipLiveTests" type="checkbox">
+            Defer live/browser/API tests for this draft
+          </label>
+          <p class="guidance">Local checks remain available. Local API startup and live integration are not prerequisites for draft creation; unavailable or deferred integration stays unverified.</p>
+          <label for="validation-intent">Validation coverage</label>
+          <select id="validation-intent" name="validationIntent">
+            <option value="">Profile default</option>
+            <option value="affected">Change-aware checks</option>
+            <option value="full">All configured checks</option>
+            <option value="scoped">Focused iteration (not PR-ready)</option>
+          </select>
+          <p class="guidance">Change-aware checks use reviewed API-only or component path-to-gate policies. Contracts, shared files, unknown impact, or All configured checks require every gate. Previously executed gates stay required.</p>
+          <div id="input-budget-control" hidden>
+            <label for="input-token-limit">Input-token ceiling (Copilot jobs)</label>
+            <input id="input-token-limit" name="inputTokenLimit" type="number" min="0" max="9007199254740991" step="1" value="0">
+            <p class="guidance">0 means unlimited. Includes cached input and usage already consumed on retries. A positive ceiling pauses after a usage report reaches it; an in-flight model call or compaction can exceed it. This is not a hard billing cap.</p>
+          </div>
           <label for="target-environment">Validation environment</label>
           <select id="target-environment" name="targetEnvironment">
             <option value="">Profile default</option>
           </select>
+          <label for="base-branch">Base branch (optional)</label>
+          <input id="base-branch" name="baseBranch" type="text" maxlength="200" placeholder="Repository default">
           <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back.</p>
-          <label for="browser-target">Application to test</label>
-          <select id="browser-target" name="browserTarget">
-            <option value="">Match supplied test URL (otherwise local)</option>
-            <option value="local">Local frontend</option>
+          <label class="checkbox-row">
+            <input name="useDeployedBackend" type="checkbox">
+            Use the deployed non-production backend, not local .NET
+          </label>
+          <p class="guidance">Select DEV, SIT, UAT or PPE. Use only reviewed API targets and genuine SSO; do not start a local backend or Key Vault merely for portal validation. Existing access and data-safety guards remain. A deployed API does not validate unpublished backend changes.</p>
+          <label for="job-test-mutation-mode">Request interception for this run</label>
+          <select id="job-test-mutation-mode" name="testMutationMode">
+            <option value="">Profile default</option>
+            <option value="intercepted">Intercept mutating requests</option>
+            <option value="none">Live read-only (no added interception)</option>
           </select>
-          <p class="guidance">Live sites come from the repository profile, not arbitrary URLs. Selecting a live site uses Playwright validation only and separate sign-in state. It tests the deployed site read-only, not unpublished local changes. If a supplied scenario requires another site, FixLab must block rather than silently test localhost.</p>
+          <p class="guidance">This choice applies only to this job. Live read-only prohibits writes; intercepted mode can keep permitted reads real. For a hosted target, Profile default can allow updates already authorized by the saved target scope. A reviewed repository helper must enforce that scope.</p>
+          <p id="hosted-browser-guidance" class="guidance" role="status" hidden></p>
+          <label><input id="allow-post-requests" type="checkbox" name="allowPostRequests"> <span id="post-writes-label">Allow POST writes for this job in the selected environment</span></label>
+          <p id="post-requests-guidance" class="guidance">Separate local-job grant for native Copilot, DEV/SIT/UAT/PPE only; off by default. With reviewed dataSafety.post environment baseUrls, approval authorizes all POST requests, including writes to any path/record within the selected API base, without endpoint/test-record lists or repeat confirmation. It does not authorize PUT, PATCH or DELETE. Legacy endpoint/test-record configuration retains its narrower scope. Existing authentication helper required. If unchecked, writes need separate approval. Approval expires on stop, hold, completion or restart; configuration changes require a newly reviewed job. Explicit read-only/intercepted modes and production remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Browser guards are not disabled.</p>
+          <label><input id="allow-dev-writes" type="checkbox" name="allowDevWrites"> <span id="origin-writes-label">Allow all DEV API writes for this job</span></label>
+          <p id="dev-writes-guidance" class="guidance">Separate local-job grant for native Copilot and DEV/PPE only. PPE defaults on only when PPE origins are configured; uncheck to opt out. DEV remains off by default. Authorizes POST, PUT, PATCH and DELETE to any path on the selected environment's reviewed dataSafety.devWrite or dataSafety.ppeWrite HTTPS origins, affecting any record your account can access. DEV and PPE grants are separate. No endpoint/test-record list or repeat confirmation. Existing SSO helper required. Expires on stop, hold, completion or restart. Other environments, explicit read-only/intercepted modes and browser-guard bypass remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Separate from Allow all tools.</p>
           <fieldset>
             <legend>Batch completion</legend>
             <label><input type="checkbox" name="separatePullRequests"> Create a separate PR per bug</label>
             <label><input type="checkbox" name="runAllUiScenarios"> Run UI tests for all scenarios at the end</label>
             <label><input type="checkbox" name="recordPlaywrightVideo"> Record Playwright video evidence</label>
-            <label><input type="checkbox" name="holdForManualLiveTest"> Hold after Playwright for manual local testing</label>
+            <label><input type="checkbox" name="manualLocalhostTest"> Open React localhost for manual validation</label>
           </fieldset>
           <p class="guidance">By default, FixLab implements all selected bug fixes first, runs shared validation once, and prepares one common PR. Select separate PRs to isolate each bug's fix and evidence.</p>
-          <p class="guidance">When manual local testing is selected, FixLab keeps its local frontend running after Playwright and pauses before PR creation until you provide the manual result.</p>
+          <p class="guidance">Manual localhost validation is separate from Playwright. FixLab opens the healthy profile-defined React frontend in your default browser, keeps it running, and pauses before completion until you confirm Passed or Failed.</p>
           <p class="guidance">Video evidence records only the application journey and remains local under repository-owned Playwright artifact directories. Screenshots are still required for lightweight review evidence.</p>
           <p class="guidance">Playwright validation only skips source diagnosis, implementation, review, and pull-request work. It performs required profile setup, reuses browser authentication, starts required applications, and runs the focused browser journey.</p>
           </details>
+          <section aria-labelledby="live-validation-heading">
+            <h3 id="live-validation-heading" class="visually-hidden">Live validation and execution access</h3>
+            <p id="live-validation-plan" class="guidance" hidden></p>
+            <p id="dev-api-policy" class="guidance" hidden></p>
+            <label class="checkbox-row">
+              <input name="allowAllTools" type="checkbox">
+              Auto-approve eligible native tools
+            </label>
+          </section>
+          <label><input type="checkbox" name="routineFileAccess" checked> Allow routine source access and checks for this job</label>
+          <details class="help-note">
+            <summary>Access scope</summary>
+            <p class="guidance">Secrets, external access and publication still need review.</p>
+            <p class="guidance">Native-tool preauthorization is reviewed at submission, before execution: commands and file changes may run without individual prompts. This is separate from DEV business-write access. Organization policy, sensitive or escalated requests, sign-in, publication consent and required checks remain separate. Expires when the executor stops; retries and new jobs do not inherit it.</p>
+            <p class="guidance">Staged validation is opt-in. Configure its npm scripts and reviewed DEV read/write access in Repository settings. Synthetic checks never authorize writes or prove saved business state.</p>
+            <p class="guidance">Submission binds consent to the new job and canonical checkout, including resumes. Fix mode permits source edits; read-only modes permit reads only. Secrets, protected configuration, arbitrary commands, external access, managed approvals and publication remain separately reviewed.</p>
+            <p class="guidance">FixLab proceeds autonomously and asks for authentication, unsafe-data approval, deployment or PR approval, or a genuine blocker.</p>
+          </details>
           <button id="start-button" type="submit">Start job</button>
-          <p class="guidance">FixLab proceeds autonomously. It asks for human input only for authentication, unsafe-data approval, deployment or PR approval, or a genuine blocker.</p>
+          <p id="composer-reply-result" class="guidance" role="status" aria-live="polite" hidden></p>
           <p id="form-error" class="error" role="alert"></p>
         </form>
       </section>
@@ -304,7 +508,14 @@
       <section class="panel" data-area="details-view">
         <div class="section-heading">
           <h2>Job</h2>
-          <span>Stages &amp; evidence</span>
+        </div>
+        <div id="job-detail-documents">
+          <p id="job-detail-document-context" class="guidance">Select a job to download drafts.</p>
+          <div class="button-row">
+            <button id="job-spec-download" type="button" disabled>Download Word technical spec</button>
+            <button id="job-tests-download" type="button" disabled>Download Excel test draft</button>
+          </div>
+          <p class="guidance">Drafts use recorded requirements and evidence. They do not run tests; missing details require review.</p>
         </div>
         <div id="test-evidence" class="test-evidence" hidden>
           <div>
@@ -319,14 +530,76 @@
           </div>
         </div>
         <div id="stages" class="stages"></div>
-      </section>
-
-      <section id="queue-panel" class="panel queue-panel" data-area="jobs-view" hidden>
+        <section id="job-file-access-panel" hidden aria-labelledby="job-file-access-heading">
+          <h3 id="job-file-access-heading">This job's repository file trust</h3>
+          <p id="job-file-access-summary" class="guidance"></p>
+          <div id="source-edit-review" hidden>
+            <p id="source-edit-review-summary" class="guidance"></p>
+            <button id="source-edit-review-open" type="button">Review source-edit access</button>
+          </div>
+          <label for="job-file-access-mode">Reviewed access for this job, including resumes</label>
+          <select id="job-file-access-mode">
+            <option value="manual">Individual approvals</option>
+            <option value="source-read">Read non-sensitive source/test files</option>
+            <option value="source-read-write">Read and edit non-sensitive source/test files</option>
+          </select>
+          <label><input id="job-file-access-gates" type="checkbox"> Also allow this job's dashboard-owned validation gates</label>
+          <button id="job-file-access-save" type="button">Update stopped job file trust</button>
+          <p class="guidance">Bound to this job and checkout, including resumes and dashboard restart; never inherited by another job. Includes safe reads of the exact repository profile and bounded test-output logs with this job's ownership receipt. Optionally trust this job's dashboard-owned validation gates. Sensitive files, safety/build configuration edits, other shell commands, external access, links and managed approvals remain separate. New files require existing canonical parent directories. Stop the executor before changing or revoking trust; this does not resume it.</p>
+          <p id="job-file-access-message" class="guidance" role="status" aria-live="polite"></p>
+        </section>
+        <label id="input-budget-visibility" hidden><input id="show-input-budget" type="checkbox"> Show budget</label>
+        <section id="job-budget-panel" hidden aria-labelledby="job-budget-heading">
+          <h3 id="job-budget-heading">Input-token budget</h3>
+          <p id="job-budget-summary" class="guidance"></p>
+          <label for="job-budget-limit">Reviewed ceiling (0 means unlimited)</label>
+          <input id="job-budget-limit" type="number" min="0" max="9007199254740991" step="1">
+          <button id="job-budget-save" type="button">Update stopped job budget</button>
+          <p id="job-budget-message" class="guidance" role="status" aria-live="polite"></p>
+        </section>
+        <section id="validation-panel" hidden aria-labelledby="validation-heading">
+          <h3 id="validation-heading">Validation gates</h3>
+          <p id="validation-summary" class="guidance"></p>
+          <div id="validation-gates" class="stages"></div>
+          <div id="validation-controls">
+            <label for="validation-selection">Optional post-PR checks</label>
+            <select id="validation-selection">
+              <option value="all">All configured checks</option>
+              <option value="tests">Tests only</option>
+              <option value="builds">Builds only</option>
+            </select>
+            <button id="validation-run-selection" type="button">Run selected checks</button>
+            <button id="validation-complete" type="button">Complete scoped job and start next</button>
+            <p class="guidance">Stop the executor first. Completion cancels only owned checks and waits for settlement; failed/deferred evidence remains unchanged. It never marks a PR ready or waives required checks.</p>
+            <p id="validation-control-message" role="status"></p>
+          </div>
+        </section>
+        <div id="queue-panel" class="queue-panel panel" hidden>
           <div class="section-heading">
             <h3>Running queue</h3>
             <span id="queue-count"></span>
           </div>
+          <div class="history-head" aria-hidden="true"><span>Job</span><span>Date</span><span>Status</span><span>ADO</span><span>PR</span><span>Summary</span><span>Actions</span></div>
           <ol id="queue-list"></ol>
+        </div>
+        <div class="job-controls">
+          <div class="section-heading">
+            <h3>Lifecycle controls</h3>
+            <span id="job-lifecycle-status">0 waiting · 0 held · 0 recent</span>
+          </div>
+          <div class="button-row">
+            <button id="hold-job" type="button" class="secondary" hidden>Hold selected job</button>
+            <button id="resume-held-job" type="button" hidden>Resume held job</button>
+            <button id="restart-job" type="button" class="secondary" hidden>Restart selected job</button>
+          </div>
+          <div class="history-cleanup">
+            <label for="history-retention-days">Delete completed job history older than</label>
+            <input id="history-retention-days" type="number" min="1" max="3650" step="1" value="30">
+            <span>days</span>
+            <button id="purge-job-history" type="button" class="secondary">Delete old jobs</button>
+          </div>
+          <p id="job-controls-message" class="guidance" role="status" aria-live="polite"></p>
+        </div>
       </section>
 
       <section class="panel" data-area="settings-view">
@@ -354,7 +627,7 @@
 
       <section id="bug-results-panel" class="panel" data-area="details-view" hidden>
         <div class="section-heading">
-          <h2>Azure DevOps bug outcomes</h2>
+          <h2>Azure DevOps work item outcomes</h2>
           <span>One combined workflow</span>
         </div>
         <div class="table-scroll">
@@ -372,6 +645,71 @@
           </table>
         </div>
       </section>
+
+      <section id="runtime-request-panel" class="panel intervention" data-area="chat-panels" aria-labelledby="runtime-request-heading" hidden>
+        <h2 id="runtime-request-heading">Copilot needs your response</h2>
+        <p id="runtime-request-guidance" class="guidance">Review the request below. Allow once approves only this request.</p>
+        <pre id="runtime-request-details"></pre>
+        <div id="runtime-request-choices"></div>
+        <label id="runtime-request-answer-label" for="runtime-request-answer">Answer (never enter passwords, tokens or MFA codes)</label>
+        <textarea id="runtime-request-answer" rows="3" maxlength="4000" autocomplete="off"></textarea>
+        <div id="runtime-request-actions"></div>
+        <details id="runtime-batch-review" hidden>
+          <summary id="runtime-batch-summary">Review pending permissions</summary>
+          <p class="guidance">Review every command, path, diff, URL and sandbox escalation below. This approves only these listed permission requests once, not questions or future requests. Organization policy and business-action restrictions remain in effect.</p>
+          <div id="runtime-batch-requests"></div>
+          <button id="runtime-allow-pending" type="button">Allow all pending once</button>
+        </details>
+        <details class="help-note">
+          <summary>Approval and sign-in help</summary>
+          <p class="guidance">The live session is waiting, not restarting. Eligible reads and exact test commands offer an executor-local grant. Separately reviewed repository file trust in Current job details can cover source/test reads and edits across resumes for this job only. Neither option overrides sensitive-file or organization-policy checks.</p>
+          <p class="guidance">Complete authentication in the normal browser, then answer the agent's readiness question here. A failed check is not automatically safe to approve.</p>
+        </details>
+        <p id="runtime-request-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
+
+      <p id="runtime-batch-result" class="guidance" data-area="chat-panels" role="status" aria-live="polite" hidden></p>
+
+      <section id="permission-panel" class="panel intervention" data-area="chat-panels" aria-labelledby="permission-heading" hidden>
+        <h2 id="permission-heading">Copilot permission required</h2>
+        <p class="guidance">This background job cannot show an interactive permission prompt. No additional access has been granted for this request. The runtime did not identify a structured permission scope; inspect the raw logs before choosing a folder.</p>
+        <p class="guidance">For a path restriction, review one specific external folder below. Approval grants read/write access to that folder and its descendants, including trusted agent configuration, for this job only. Do not choose folders containing credentials or browser state. It does not approve tools, URLs, production changes, or other folders. The job pauses again if execution is still denied.</p>
+        <p id="permission-helper" class="guidance"></p>
+        <label for="permission-directory">Exact folder to review</label>
+        <input id="permission-directory" type="text" maxlength="2048" autocomplete="off" spellcheck="false">
+        <button id="permission-review" type="button">Review folder access</button>
+        <pre id="permission-scope" hidden></pre>
+        <label class="checkbox-row">
+          <input id="permission-allow-all-tools" type="checkbox">
+          Allow all tool commands for this retry
+        </label>
+        <p class="guidance">Fresh, privileged opt-in for the next executor only: commands can change files and contact services without individual tool prompts. This does not add folders or URL access, override organization policy, or approve sign-in, production changes, publication or required checks. It expires when the executor stops. Leave unchecked to approve only the reviewed folder.</p>
+        <button id="permission-approve" type="button" hidden>Grant this folder and resume</button>
+        <button id="permission-retry-tools" type="button" disabled>Allow tools and retry without adding folders</button>
+        <p class="guidance">Leave the job paused if the scope is unclear. A folder grant cannot resolve a tool-policy or organization-policy denial; FixLab will not bypass those policies.</p>
+        <p id="permission-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
+
+      <section id="workspace-recovery-panel" class="panel intervention" data-area="chat-panels" aria-labelledby="workspace-recovery-title" hidden>
+        <h2 id="workspace-recovery-title">Start with a fresh branch</h2>
+        <p class="guidance">Stash reviewed files and start a new branch from the latest base in this folder. The old branch and job are kept; the stash stays saved.</p>
+        <button id="workspace-recovery-review" type="button">Review workspace</button>
+        <pre id="workspace-recovery-summary" hidden></pre>
+        <button id="workspace-recovery-start" type="button" hidden>Stash files and start fresh</button>
+        <button id="workspace-recovery-cancel" type="button" hidden>Keep job stopped</button>
+        <p id="workspace-recovery-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
+      <p id="workspace-stash-result" class="guidance" data-area="chat-panels" role="status" hidden></p>
+      <section id="dirty-work-panel" class="panel intervention" data-area="chat-panels" aria-labelledby="dirty-work-title" hidden>
+        <h2 id="dirty-work-title">Uncommitted work needs attention</h2>
+        <p class="guidance">Your changes have not been modified. You can handle them manually and resume after the checkout is safe, or review the exact files proposed for preservation. Reviewing does not stash anything.</p>
+        <button id="dirty-work-review" type="button">Review preservation plan</button>
+        <pre id="dirty-work-plan" hidden></pre>
+        <button id="dirty-work-apply" type="button" hidden>Preserve reviewed files</button>
+        <button id="dirty-work-cancel" type="button" class="secondary">Handle manually</button>
+        <p id="dirty-work-message" class="guidance" role="status" aria-live="polite"></p>
+      </section>
+      <p id="dirty-work-result" class="guidance" data-area="chat-panels" role="status" hidden></p>
 
       <section id="job-input-panel" class="panel intervention" data-area="chat-panels" hidden>
         <div class="section-heading">
@@ -422,20 +760,252 @@
       </section>
     </main>
     </div>
+    <dialog id="setup-only-dialog" aria-labelledby="setup-only-title">
+      <h2 id="setup-only-title">Choose a configured repository</h2>
+      <p class="guidance">Enter the path to an existing, configured Git repository. This opens its dashboard; it does not create or change a repository profile.</p>
+      <p class="guidance">Repository configuration is unavailable in this setup host. Use a repository-attached dashboard or CLI to complete reviewed repository setup, then return here.</p>
+      <p id="setup-only-readiness" class="guidance" role="status"></p>
+      <form id="setup-only-form">
+        <label for="setup-only-saved">Saved repositories (optional)</label>
+        <select id="setup-only-saved"><option value="">Enter a path or choose a saved repository</option></select>
+        <button id="setup-only-refresh-workspaces" type="button" class="secondary">Refresh saved repositories</button>
+        <p id="setup-only-workspaces-message" class="guidance" role="status"></p>
+        <label for="setup-only-repository">Repository path</label>
+        <input id="setup-only-repository" type="text" maxlength="1000" required>
+        <div class="button-row">
+          <button id="setup-only-submit" type="submit">Review and open repository</button>
+          <button id="setup-only-close" type="button" class="secondary">Not now</button>
+        </div>
+      </form>
+      <p id="setup-only-message" class="guidance" role="status" aria-live="polite"></p>
+    </dialog>
+    <dialog id="setup-dialog" aria-labelledby="setup-step-title">
+      <button id="setup-dialog-close" type="button" class="secondary">Back to workspace</button>
+      <section id="setup-wizard" class="panel setup-wizard">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Guided setup</p>
+            <h2 id="setup-step-title">Readiness</h2>
+          </div>
+          <span id="setup-progress" class="badge">Step 1 of 6</span>
+        </div>
+        <p class="guidance">Availability depends on this dashboard's setup and provider services. Repository changes use the separate reviewed setup flow; model and provider choices here are not saved by that flow.</p>
+        <button id="setup-open-reviewed" type="button" class="secondary">Open reviewed repository setup</button>
+        <div id="setup-progress-bar" class="setup-progress" role="progressbar"
+          aria-valuemin="1" aria-valuemax="6" aria-valuenow="1"></div>
+        <ol id="setup-step-list" class="setup-step-list">
+          <li data-step="0" class="active">Readiness</li>
+          <li data-step="1">AI connection</li>
+          <li data-step="2">Workspace</li>
+          <li data-step="3">Discovery</li>
+          <li data-step="4">Models</li>
+          <li data-step="5">Review</li>
+        </ol>
+
+        <div id="setup-step-readiness" class="setup-step active">
+          <p class="guidance">FixLab is checking only the tools and configuration relevant to the running dashboard.</p>
+          <div id="setup-readiness-list" class="setup-status-grid"></div>
+          <p id="setup-readiness-message" class="guidance" role="status" aria-live="polite">Checking readiness…</p>
+        </div>
+
+        <div id="setup-step-ai" class="setup-step" hidden>
+          <p class="guidance">Copilot authentication is optional for deterministic discovery and required for AI-assisted jobs.</p>
+          <div id="setup-ai-status" class="setup-status-card">Checking Copilot models…</div>
+          <button id="setup-refresh-models" type="button" class="secondary">Refresh Copilot models</button>
+        </div>
+
+        <div id="setup-step-workspace" class="setup-step" hidden>
+          <h3>Select your workspace</h3>
+          <p class="guidance">Choose where your application or development system resides. FixLab will discover the technology automatically.</p>
+          <div class="setup-workspace-cards" role="radiogroup" aria-label="Workspace type">
+            <button type="button" class="setup-workspace-card selected" data-workspace-type="local-repository" aria-pressed="true">
+              <span class="workspace-icon" aria-hidden="true">▰</span>
+              <strong>Local repository</strong>
+              <small>An existing application checkout on your machine.</small>
+            </button>
+            <button type="button" class="setup-workspace-card" data-workspace-type="connected-system" aria-pressed="false">
+              <span class="workspace-icon" aria-hidden="true">⇄</span>
+              <strong>Connected system</strong>
+              <small>An approved development provider such as SAP ADT MCP.</small>
+            </button>
+          </div>
+          <div class="setup-workspace-config">
+            <div id="setup-local-path" class="setup-local-path">
+              <label for="setup-workspace-path">Application repository path</label>
+              <input id="setup-workspace-path" type="text" maxlength="1000"
+                placeholder="C:\source\application">
+              <p class="guidance">Enter another local repository path to onboard it. Existing jobs continue in their own workspace.</p>
+            </div>
+            <div id="connected-system-fields" class="connected-system-fields" hidden>
+              <div class="sap-adt-setup">
+                <strong>SAP ADT for VS Code</strong>
+                <label><input id="setup-sap-workflow" type="checkbox"> SAP development workspace</label>
+                <p id="setup-sap-adt-status" class="guidance" role="status" aria-live="polite">Checking prerequisites…</p>
+                <p class="guidance">For SAP's ADT MCP server, install VS Code and its ABAP Development Tools extension. Then configure a destination and enable the ADT MCP server in VS Code. FixLab does not connect to it yet.</p>
+                <a id="setup-install-vscode" href="https://code.visualstudio.com/download" target="_blank" rel="noopener noreferrer" hidden>Install VS Code</a>
+                <a id="setup-install-sap-adt" href="https://marketplace.visualstudio.com/items?itemName=SAPSE.adt-vscode" target="_blank" rel="noopener noreferrer" hidden>Install ABAP Development Tools</a>
+                <p id="setup-sap-adt-command" class="guidance" hidden>Or run <code>code --install-extension SAPSE.adt-vscode</code> in your terminal, then check again.</p>
+                <button id="setup-check-sap-adt" type="button" class="secondary">Check again</button>
+                <p><a id="setup-sap-new-destination" href="vscode://fixlab-local.sap-adt-bridge/new-destination">Open New Destination in VS Code</a></p>
+                <p class="guidance">Requires the local FixLab SAP ADT bridge extension. VS Code opens SAP's wizard; FixLab does not create or sign in to a destination.</p>
+              </div>
+              <div class="sap-logon-picker">
+                <label for="setup-sap-logon-system">SAP Logon system</label>
+                <select id="setup-sap-logon-system" disabled>
+                  <option value="">Load systems to choose one</option>
+                </select>
+                <button id="setup-load-sap-logon" type="button" class="secondary">Load SAP Logon systems</button>
+                <p id="setup-sap-logon-status" class="guidance" role="status" aria-live="polite">Reads system names from your local and configured shared SAP Logon landscape. Does not connect or sign in.</p>
+              </div>
+              <label for="setup-connection-ref">Approved connection reference</label>
+              <input id="setup-connection-ref" type="text" maxlength="200"
+                placeholder="Approved connection name" disabled>
+              <label for="setup-system">Connected system</label>
+              <input id="setup-system" type="text" maxlength="200"
+                placeholder="System name or reference" disabled>
+              <label for="setup-client">Client</label>
+              <input id="setup-client" type="text" maxlength="200"
+                placeholder="Optional client" disabled>
+              <label for="setup-package">Package or scope</label>
+              <input id="setup-package" type="text" maxlength="200"
+                placeholder="Optional authorized package" disabled>
+              <label for="setup-transport">Transport</label>
+              <input id="setup-transport" type="text" maxlength="200"
+                placeholder="Optional transport reference" disabled>
+              <label for="setup-object">Object reference</label>
+              <input id="setup-object" type="text" maxlength="200"
+                placeholder="Optional object or revision" disabled>
+            </div>
+          </div>
+          <p id="setup-workspace-message" class="guidance" role="status" aria-live="polite"></p>
+          <button id="setup-select-workspace" type="button">Use selected workspace</button>
+        </div>
+
+        <div id="setup-step-discovery" class="setup-step" hidden>
+          <p class="guidance">FixLab reads manifests and instructions only. It does not execute discovered commands or download external guidance.</p>
+          <div id="setup-discovery-summary" class="setup-status-grid">Run discovery to inspect the workspace.</div>
+          <section class="setup-live-test">
+            <h3>Live-test configuration</h3>
+            <p class="guidance">Configure a repository-owned test runner and local application. Setup only saves settings; it does not run or pass a test.</p>
+            <label for="setup-live-kind">Configuration</label>
+            <select id="setup-live-kind">
+              <option value="">Keep existing settings</option>
+              <option value="browser">Browser / UI</option>
+              <option value="api">API / Azure Function</option>
+            </select>
+            <div id="setup-live-fields" hidden>
+              <p id="setup-live-api-warning" class="guidance" hidden>API configuration requires reviewed non-production settings and readiness; saving does not run or verify checks.</p>
+              <div id="setup-live-suggestions">
+                <p class="guidance">Choose detected settings to fill empty fields. Review them before saving; nothing is executed or verified.</p>
+                <label for="setup-live-app-suggestion">Detected application</label>
+                <select id="setup-live-app-suggestion"><option value="">Select an application</option></select>
+                <label for="setup-live-runner-suggestion">Detected Playwright runner</label>
+                <select id="setup-live-runner-suggestion"><option value="">Select a runner</option></select>
+                <button id="setup-live-apply-suggestions" type="button" class="secondary">Use selected suggestions</button>
+                <p id="setup-live-suggestion-message" class="guidance" role="status" aria-live="polite">Checking repository files…</p>
+              </div>
+              <label for="setup-live-app-dir">Application working directory, relative to repository</label>
+              <input id="setup-live-app-dir" type="text" maxlength="500" placeholder=".">
+              <label for="setup-live-app-command">Application startup command</label>
+              <input id="setup-live-app-command" type="text" maxlength="1000">
+              <label for="setup-live-port">Local application port</label>
+              <input id="setup-live-port" type="number" min="1" max="65535">
+              <label for="setup-live-health">Local health URL</label>
+              <input id="setup-live-health" type="url" maxlength="1000" placeholder="http://127.0.0.1:3000/health">
+              <label for="setup-live-test-dir">Playwright working directory, relative to repository</label>
+              <input id="setup-live-test-dir" type="text" maxlength="500" placeholder=".">
+              <label for="setup-live-test-command">Playwright test command</label>
+              <input id="setup-live-test-command" type="text" maxlength="1000" placeholder="npm test">
+              <label for="setup-live-auth">Authentication</label>
+              <select id="setup-live-auth">
+                <option value="">Select authentication requirement</option>
+                <option value="none">Not required</option>
+                <option value="required">Required</option>
+              </select>
+              <div id="setup-live-auth-fields" hidden>
+                <label for="setup-live-auth-command">Repository-owned sign-in command</label>
+                <input id="setup-live-auth-command" type="text" maxlength="1000">
+                <label for="setup-live-auth-paths">Authentication status paths, one per line</label>
+                <textarea id="setup-live-auth-paths" rows="2" maxlength="2000"></textarea>
+                <div id="setup-live-api-proof-field" hidden>
+                  <label for="setup-live-api-proof">Read-only API authentication proof command</label>
+                  <input id="setup-live-api-proof" type="text" maxlength="1000">
+                </div>
+              </div>
+              <div id="setup-live-api-fields" hidden>
+                <label for="setup-live-api-origins">Approved non-production API origins, one per line</label>
+                <textarea id="setup-live-api-origins" rows="2" maxlength="3000" placeholder="http://127.0.0.1:5087"></textarea>
+              </div>
+              <p class="guidance">Browser configurations use synthetic data and intercepted writes. API configurations allow read-only GET, HEAD, and OPTIONS requests.</p>
+              <p class="guidance">Use repository-relative paths and approved non-production settings. Do not enter credentials, tokens, cookies, or sensitive test data.</p>
+              <p id="setup-live-message" class="error" role="alert"></p>
+            </div>
+          </section>
+        </div>
+
+        <div id="setup-step-models" class="setup-step" hidden>
+          <label for="setup-default-model">Default model</label>
+          <select id="setup-default-model">
+            <option value="default">Copilot default</option>
+          </select>
+          <div id="setup-sap-model-field" hidden>
+            <label for="setup-sap-model">SAP development model</label>
+            <select id="setup-sap-model" disabled>
+              <option value="">Inherit default</option>
+            </select>
+          </div>
+          <p id="setup-model-message" class="guidance" role="status" aria-live="polite"></p>
+        </div>
+
+        <div id="setup-step-review" class="setup-step" hidden>
+          <p class="guidance">This is a discovery preview, not the complete existing profile. Continue to the separate reviewed repository setup to inspect and approve changes. Model and provider preferences shown here are not saved. No dependencies, sign-in or jobs are started.</p>
+          <pre id="setup-profile-review" class="setup-profile-review">Discovery is required.</pre>
+          <p id="setup-review-message" class="guidance" role="status" aria-live="polite"></p>
+          <button id="setup-approve-profile" type="button">Continue with reviewed repository setup</button>
+        </div>
+
+        <div class="button-row setup-wizard-actions">
+          <button id="setup-back" type="button" class="secondary" disabled>Back</button>
+          <button id="setup-continue" type="button">Continue</button>
+        </div>
+      </section>
+    </dialog>
     <dialog id="job-summary-dialog" aria-labelledby="job-summary-title">
       <div class="section-heading">
         <h2 id="job-summary-title">Job summary</h2>
         <button id="job-summary-close" type="button">Close summary</button>
       </div>
-      <p class="guidance">Recorded results for the selected job, refreshed while open. Opening this summary makes no AI call and does not run tests or change the job. Missing findings remain unverified.</p>
+      <p class="guidance">Recorded evidence for the selected job, refreshed while open. Opening it makes no AI call, runs no tests and changes no job. Documents are created only when downloaded; missing findings remain unverified.</p>
       <div class="button-row">
-        <button id="job-report-download" type="button">Download job report (.docx)</button>
-        <button id="job-spec-download" type="button">Create technical spec (.docx)</button>
-        <button id="job-tests-download" type="button">Create test cases (.xlsx)</button>
-        <button id="job-logs-open" type="button">View retained logs</button>
+        <button id="job-report-download" type="button">Download Word report</button>
       </div>
       <article id="job-summary-content"></article>
     </dialog>
+    <dialog id="jobs-dialog" aria-labelledby="jobs-dialog-title">
+      <div class="section-heading">
+        <h2 id="jobs-dialog-title">Jobs</h2>
+        <button id="jobs-close" type="button">Close jobs</button>
+      </div>
+      <div id="jobs-dialog-content"></div>
+    </dialog>
+    <dialog id="job-audit-dialog" aria-labelledby="job-audit-title">
+      <div class="section-heading">
+        <h2 id="job-audit-title">Job execution audit trail</h2>
+        <button id="job-audit-close" type="button">Close audit trail</button>
+      </div>
+      <p id="job-audit-notice" class="guidance"></p>
+      <p id="job-audit-status" role="status"></p>
+      <ol id="job-audit-events" class="activity-list"></ol>
+    </dialog>
+    <dialog id="current-job-dialog" aria-labelledby="current-job-dialog-title">
+      <div class="section-heading">
+        <h2 id="current-job-dialog-title">Current job details and evidence</h2>
+        <button id="current-job-fullscreen-close" type="button">Exit full screen</button>
+      </div>
+      <div id="current-job-fullscreen-content"></div>
+    </dialog>
+    <dialog id="conversation-dialog" aria-labelledby="conversation-title"></dialog>
     <script type="module" src="/app.js"></script>
+    <script type="module" src="/repository-workspace.js"></script>
   </body>
 </html>

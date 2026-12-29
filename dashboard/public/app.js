@@ -1,5 +1,6 @@
+import { workItemsRequest } from "./work-item-intake.js";
 import { buildAdoTestFile } from "./test-specifications.js";
-import { jobSummarySections, summaryText } from "./job-summary.js";
+import { summaryText as recordedSummaryText } from "./job-summary.js";
 import { createJobWordDocument, createTestCaseWorkbook, relatedJobLinks } from "./office-documents.js";
 
 const stageNames = [
@@ -13,348 +14,129 @@ const stageNames = [
   "pr"
 ];
 
-for (const panel of document.querySelectorAll("[data-area]")) {
-  const target = document.getElementById(panel.dataset.area);
-  if (panel.id === "job-input-panel") {
-    target.prepend(panel);
-  } else {
-    target.append(panel);
-  }
+function summaryText(value) {
+  return String(value ?? "").trim() ? recordedSummaryText(value) : "Not verified";
 }
 
-const chatView = document.querySelector("#chat-view");
-const workspaceTools = document.querySelector("#workspace-tools");
-const jobOverview = document.querySelector("#job-overview");
-const chatJobDetails = document.querySelector("#chat-job-details");
-const chatThread = document.querySelector("#chat-thread");
-const chatWelcome = document.querySelector("#chat-welcome");
-const conversationState = document.querySelector("#conversation-state");
-const conversationTitle = document.querySelector("#conversation-state-title");
-const conversationDetail = document.querySelector("#conversation-state-detail");
-const sidebarConversations = document.querySelector("#sidebar-conversations");
-const workspaceNavigation = [...document.querySelectorAll(".workspace-navigation button")];
-let composingNewConversation = false;
-let conversationSignature = "";
-let sidebarSignature = "";
-const summaryButton = document.querySelector("#job-summary-open");
-const screenshotsButton = document.querySelector("#job-screenshots-open");
-const lifecyclePanel = document.querySelector("#job-lifecycle");
-const lifecycleMessage = document.querySelector("#lifecycle-message");
-const holdJobButton = document.querySelector("#hold-job");
-const resumeHeldJobButton = document.querySelector("#resume-held-job");
-const stopJobButton = document.querySelector("#stop-job");
-const restartJobButton = document.querySelector("#restart-job");
-let heldJobs = [];
-let queuedJobIds = new Set();
-let queueOnly = false;
-let latestQueue = [];
-let latestHistory = [];
-let lifecycleBusy = false;
-let lifecycleMessageJobId = null;
-let pendingLifecycleJobId = null;
-const summaryDialog = document.querySelector("#job-summary-dialog");
-const summaryContent = document.querySelector("#job-summary-content");
-let dashboardRepository = null;
-let summarySelection = null;
-let summarySignature = "";
-
-function renderSummary() {
-  const job = summarySelection?.repository === dashboardRepository
-    ? observedJobs.get(summarySelection.jobId) : null;
-  if (!job) {
-    summarySignature = "";
-    summaryContent.textContent = "This job's evidence is unavailable or the repository changed. Close and reopen the summary for the selected job.";
-    return;
-  }
-  const sections = jobSummarySections(job, stageNames);
-  const links = relatedJobLinks(job);
-  const logs = (job.logs ?? []).slice(-200).map((entry) => summaryText(entry.message));
-  const signature = JSON.stringify([sections, links, logs, job.droppedLogs]);
-  if (signature === summarySignature) { return; }
-  summarySignature = signature;
-  const logsOpen = summaryContent.querySelector("details")?.open ?? false;
-  const scrollTop = summaryDialog.scrollTop;
-  summaryContent.replaceChildren();
-  for (const section of sections) {
-    const heading = document.createElement("h3");
-    heading.textContent = section.heading;
-    const list = document.createElement("ul");
-    for (const line of section.lines) {
-      const item = document.createElement("li");
-      item.textContent = line;
-      list.append(item);
-    }
-    summaryContent.append(heading, list);
-  }
-  const linkHeading = document.createElement("h3");
-  linkHeading.textContent = "Related work items and pull requests";
-  summaryContent.append(linkHeading);
-  if (links.length) {
-    const list = document.createElement("ul");
-    for (const link of links) {
-      const item = document.createElement("li");
-      const anchor = document.createElement("a");
-      anchor.href = link.url;
-      anchor.textContent = link.label;
-      anchor.target = "_blank";
-      anchor.rel = "noopener noreferrer";
-      item.append(anchor);
-      list.append(item);
-    }
-    summaryContent.append(list);
-  } else {
-    const missing = document.createElement("p");
-    missing.textContent = "No work-item or pull-request links were recorded.";
-    summaryContent.append(missing);
-  }
-  const details = document.createElement("details");
-  details.open = logsOpen;
-  const label = document.createElement("summary");
-  label.textContent = "Recorded logs";
-  const note = document.createElement("p");
-  note.textContent = logs.length
-    ? "Up to the last 200 retained log entries; sensitive details and links are omitted. Run details contains the raw retained logs."
-    : "No raw logs were retained for this job. Historical summaries do not retain raw logs.";
-  const output = document.createElement("pre");
-  output.textContent = logs.join("\n") || "No retained logs available.";
-  details.append(label, note, output);
-  summaryContent.append(details);
-  summaryDialog.scrollTop = scrollTop;
+function jobSummarySections(job) {
+  const gates = job.validation?.gates ?? [];
+  const unresolved = stageNames.filter((name) => job.stages?.[name]?.status !== "passed");
+  const evidence = job.testEvidence;
+  const detail = job.engineeringSummary;
+  const interim = ["running", "queued", "holding"].includes(job.status);
+  const stage = (name) => {
+    const recorded = job.stages?.[name];
+    return `${name}: ${summaryText(recorded?.status)} - ${summaryText(recorded?.message)}`;
+  };
+  return [
+    { heading: interim ? "Interim outcome" : "Recorded outcome", lines: [
+      `Job: ${summaryText(job.id)} | Status: ${summaryText(job.status)}`,
+      `Request: ${summaryText(job.request)}`,
+      ...(detail ? [
+        `Bug: ${summaryText(detail.problem)}`,
+        `Expected behavior: ${summaryText(detail.expectedBehavior)}`,
+        `Actual behavior: ${summaryText(detail.actualBehavior)}`
+      ] : []),
+      `Environment: ${summaryText(job.targetEnvironment)} | Mode: ${summaryText(job.mode)}`,
+      "Job completion is not a claim of complete regression coverage."
+    ] },
+    { heading: detail ? "Bug-to-code-fix explanation" : "Investigation and changes (agent-reported)", lines: [
+      ...(detail ? [
+        `Explanation source: ${summaryText(job.engineeringSummaryOrigin)}`,
+        `Root cause: ${summaryText(detail.rootCause)}`,
+        `Code fix: ${summaryText(detail.codeFix)}`,
+        ...(detail.changedFiles ?? []).map((file) => `Changed file: ${summaryText(file)}`),
+        `Commit reference: ${summaryText(detail.commit)}`
+      ] : ["Detailed code-change explanation was not retained for this job. Stage messages below are not a substitute for that evidence."]),
+      stage("intake"), stage("diagnosis"), stage("reproduce"), stage("fix"), stage("review"),
+      "Code references above are recorded explanations, not newly executed verification."
+    ] },
+    { heading: "Tests and regression", lines: [
+      ...(detail?.regression ?? []).map((item) => `Recorded regression detail: ${summaryText(item)}`),
+      ...gates.map((gate) => `${summaryText(gate.id)}: ${summaryText(gate.status)}${gate.required ? " (required)" : " (optional or not applicable)"}${Number.isFinite(gate.durationMs) ? ` | ${gate.durationMs} ms` : ""}${gate.summary ? ` | ${summaryText(gate.summary)}` : ""}`),
+      ...(gates.length ? [] : ["No executor-backed gate results recorded."]),
+      `Gate scope: ${summaryText(job.validation?.scope)}. Only the listed configured gates are accounted for.`,
+      `Agent-reported scenario: ${evidence?.reported ? summaryText(evidence.scenario) : "Not verified"}`,
+      `Data source: ${summaryText(evidence?.source)} | Mutation mode: ${summaryText(evidence?.mutationMode)}`,
+      stage("local-stack"), stage("live-test"),
+      "Agent stage/scenario messages are not independent runner proof. Synthetic or intercepted tests do not prove real backend writes."
+    ] },
+    { heading: "Findings and must-know", lines: [
+      ...(job.bugs ?? []).map((bug) => `${summaryText(bug.id)}: ${summaryText(bug.outcome)} | Owner: ${summaryText(bug.owner)} | ${summaryText(bug.summary)}`),
+      ...((job.bugs ?? []).length ? [] : ["Per-bug findings: Not verified."]),
+      `Publication: ${stage("pr")}`,
+      `PR readiness: ${summaryText(job.pullRequestReadiness?.message)}`,
+      "Deployed-system checks do not verify unpublished local code. Publication does not establish merge or deployment."
+    ] },
+    { heading: "Workarounds and maintenance traps", lines: [
+      ...(detail?.workarounds ?? []).map((item) => `Workaround: ${summaryText(item)}`),
+      ...(detail?.risks ?? []).map((item) => `Risk / must-know: ${summaryText(item)}`),
+      ...((detail?.workarounds?.length || detail?.risks?.length) ? [] : [
+        "Validated workaround, tradeoffs and fix-induced side effects: Not verified unless explicitly recorded in the findings above."
+      ]),
+      "Do not infer that no risks exist merely because no finding was recorded."
+    ] },
+    { heading: "Remaining gaps and next actions", lines: [
+      ...unresolved.map(stage),
+      ...gates.filter((gate) => gate.status !== "passed").map((gate) => `Check ${summaryText(gate.id)}: ${summaryText(gate.status)}${gate.reason ? ` | ${summaryText(gate.reason)}` : ""}`),
+      ...(job.error ? [`Recorded error: ${summaryText(job.error)}`] : []),
+      "Review unverified scenarios, missing evidence and recorded blockers before claiming full coverage. No checks were run by opening this summary."
+    ] }
+  ];
 }
-
-function openJobSummary(jobId) {
-  if (!observedJobs.has(jobId)) { return; }
-  selectJob(jobId);
-  summarySelection = { repository: dashboardRepository, jobId };
-  summarySignature = "";
-  renderSummary();
-  summaryDialog.showModal();
-}
-summaryButton.addEventListener("click", () => {
-  if (composingNewConversation) { return; }
-  openJobSummary(selectedJobId);
-});
-function downloadJobDocument(kind) {
-  const job = summarySelection?.repository === dashboardRepository
-    ? observedJobs.get(summarySelection.jobId) : null;
-  if (!job) { return; }
-  const file = kind === "tests" ? createTestCaseWorkbook(job) : createJobWordDocument(job, stageNames, kind);
-  const url = URL.createObjectURL(file);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.${kind === "tests" ? "xlsx" : "docx"}`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-document.querySelector("#job-report-download").addEventListener("click", () => downloadJobDocument("report"));
-document.querySelector("#job-spec-download").addEventListener("click", () => downloadJobDocument("spec"));
-document.querySelector("#job-tests-download").addEventListener("click", () => downloadJobDocument("tests"));
-document.querySelector("#job-logs-open").addEventListener("click", () => {
-  if (!summarySelection || summarySelection.repository !== dashboardRepository) { return; }
-  selectJob(summarySelection.jobId);
-  summaryDialog.close();
-  openWorkspaceView("details-view");
-  document.querySelector("#logs").scrollIntoView({ block: "nearest" });
-});
-document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
-summaryDialog.addEventListener("close", () => {
-  summarySelection = null;
-  summarySignature = "";
-  summaryContent.replaceChildren();
-  summaryButton.focus();
-});
-
-function openWorkspaceView(viewId) {
-  const chat = ["chat-view", "jobs-view", "details-view"].includes(viewId);
-  document.body.classList.toggle("job-list-mode", viewId === "jobs-view");
-  chatView.hidden = !chat;
-  workspaceTools.hidden = chat;
-  jobOverview.hidden = !chat;
-  if (viewId === "details-view") {
-    chatJobDetails.open = true;
-  }
-  for (const button of workspaceNavigation) {
-    const selected = button.dataset.open === viewId &&
-      (viewId !== "jobs-view" || Boolean(button.dataset.queueOnly) === queueOnly);
-    if (selected) {
-      button.setAttribute("aria-current", "page");
-      document.querySelector("#workspace-tools-title").textContent = button.textContent;
-    } else {
-      button.removeAttribute("aria-current");
-    }
-    if (["connections-view", "settings-view"].includes(button.dataset.open)) {
-      document.getElementById(button.dataset.open).hidden = button.dataset.open !== viewId;
-    }
-  }
-  document.querySelector(".repository-sidebar").classList.remove("navigation-open");
-  document.querySelector("#navigation-toggle").setAttribute("aria-expanded", "false");
-}
-
-for (const button of workspaceNavigation) {
-  button.addEventListener("click", () => {
-    queueOnly = button.dataset.queueOnly === "true";
-    renderQueue(activeJob, latestQueue, latestHistory, heldJobs);
-    openWorkspaceView(button.dataset.open);
-  });
-}
-document.querySelector("#close-workspace-tools").addEventListener("click", () => openWorkspaceView("chat-view"));
-document.querySelector("#navigation-toggle").addEventListener("click", (event) => {
-  const expanded = document.querySelector(".repository-sidebar").classList.toggle("navigation-open");
-  event.currentTarget.setAttribute("aria-expanded", String(expanded));
-});
-document.querySelector("#new-conversation").addEventListener("click", () => {
-  composingNewConversation = true;
-  jobInputPanel.hidden = true;
-  formError.textContent = "";
-  renderConversation(null);
-  openWorkspaceView("chat-view");
-  requestInput.focus();
-});
-
-function renderConversation(job) {
-  chatJobDetails.hidden = !job;
-  summaryButton.disabled = !job?.id || !observedJobs.has(job.id);
-  screenshotsButton.disabled = summaryButton.disabled;
-  renderLifecycle(job);
-  const entries = [];
-  if (job) {
-    entries.push({ role: "You", message: job.request });
-    for (const entry of (job.activity ?? []).slice(-40)) {
-      entries.push({ role: "FixLab", message: entry.message });
-    }
-    if (!(job.activity?.length)) {
-      for (const [stage, result] of Object.entries(job.stages ?? {})) {
-        if (result.message && result.status !== "pending") {
-          entries.push({ role: "FixLab", message: `${stage}: ${result.message}` });
-        }
-      }
-    }
-    if (job.error) {
-      entries.push({ role: "FixLab", message: job.error });
-    }
-  }
-  const signature = JSON.stringify([job?.id, job?.status, entries, job?.canResume, job?.canComment]);
-  if (signature === conversationSignature) {
-    return;
-  }
-  conversationSignature = signature;
-  chatWelcome.hidden = Boolean(job);
-  conversationState.hidden = !job;
-  conversationState.classList.toggle("waiting", Boolean(job?.canResume));
-  conversationTitle.textContent = !job
-    ? "Ready when you are"
-    : job.canResume
-      ? "Your response is needed"
-      : job.status === "running"
-        ? "FixLab is working"
-        : job.status === "passed"
-          ? "Run completed"
-          : `Run ${job.status}`;
-  conversationDetail.textContent = !job
-    ? ""
-    : job.canResume
-      ? "Review the message and use the response controls below to continue this job."
-      : job.canComment
-        ? "Progress appears here. You can add a comment to the current session below."
-        : "Open Run details for stage results, browser evidence and logs.";
-  chatThread.replaceChildren();
-  for (const entry of entries) {
-    const article = document.createElement("article");
-    article.className = `chat-message ${entry.role === "You" ? "user-message" : "assistant-message"}`;
-    const label = document.createElement("strong");
-    label.textContent = entry.role;
-    const message = document.createElement("p");
-    message.textContent = entry.message;
-    article.append(label, message);
-    chatThread.append(article);
-  }
-}
-
-function renderLifecycle(job) {
-  if (lifecycleMessageJobId !== job?.id) {
-    lifecycleMessage.textContent = "";
-    lifecycleMessageJobId = job?.id;
-    pendingLifecycleJobId = null;
-  }
-  if (!lifecycleBusy && pendingLifecycleJobId === job?.id &&
-      !["holding", "stopping"].includes(job?.status)) {
-    lifecycleMessage.textContent = "Job action completed. Recorded findings remain available.";
-    pendingLifecycleJobId = null;
-  }
-  const active = Boolean(job && job.id === activeJob?.id);
-  const held = heldJobs.some((item) => item.id === job?.id);
-  const waiting = queuedJobIds.has(job?.id);
-  const actionable = active && ["running", "blocked", "failed"].includes(job?.status);
-  lifecyclePanel.hidden = !job || composingNewConversation;
-  document.querySelector("#lifecycle-selection").textContent = job ? `Selected job: ${job.request.slice(0, 160)}` : "";
-  for (const [button, available] of [
-    [holdJobButton, actionable || waiting],
-    [resumeHeldJobButton, held && job?.status === "held"],
-    [stopJobButton, actionable || waiting || held],
-    [restartJobButton, ["passed", "failed", "blocked", "cancelled"].includes(job?.status) && !held && !waiting]
-  ]) {
-    button.hidden = button === resumeHeldJobButton && !available;
-    button.disabled = lifecycleBusy || !available;
-  }
-}
-
-for (const [button, endpoint, confirmation] of [
-  [holdJobButton, "/api/jobs/hold", "Hold this job? Its owned executor will stop before another job starts. Its session and available inputs will be kept for resuming."],
-  [resumeHeldJobButton, "/api/jobs/resume", "Resume this held job in the same session, or add it to the waiting queue? Any uncertain requests must be reconciled before retrying."],
-  [stopJobButton, "/api/job/stop", "End this job? Stop only its owned executor and keep the recorded outcome in history. This does not roll back requests already completed. Private inputs may need to be attached again for a new job."],
-  [restartJobButton, "/api/jobs/restart", "Start a new job and session from this job's retained intake? The original outcome stays in history. Do not replay uncertain business updates without checking their result."]
-]) {
-  button.addEventListener("click", async () => {
-    if (button.disabled || lifecycleBusy || composingNewConversation) { return; }
-    const jobId = selectedJobId;
-    const repository = dashboardRepository;
-    if (!jobId || !window.confirm(confirmation)) { return; }
-    lifecycleBusy = true;
-    lifecycleMessage.textContent = "Applying the selected job action...";
-    renderLifecycle(observedJobs.get(selectedJobId));
-    try {
-      const body = await fetchJson(endpoint, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ jobId })
-      });
-      if (repository !== dashboardRepository) { return; }
-      activeJob = body.job;
-      renderQueue(activeJob, body.queue, body.history, body.held);
-      if (body.restartedJobId && selectedJobId === jobId && !composingNewConversation) {
-        selectedJobId = body.restartedJobId;
-      }
-      renderJob(observedJobs.get(selectedJobId) ?? activeJob, activeJob);
-      if (selectedJobId === jobId || selectedJobId === body.restartedJobId) {
-        pendingLifecycleJobId = ["holding", "stopping"].includes(body.job?.status) ? jobId : null;
-        lifecycleMessage.textContent = pendingLifecycleJobId
-          ? "Stop requested. Waiting for the owned executor to exit before releasing the job."
-          : "Job action applied. Recorded findings remain available.";
-      }
-    } catch (error) {
-      if (repository === dashboardRepository && selectedJobId === jobId && !composingNewConversation) {
-        lifecycleMessage.textContent = error.message;
-      }
-    } finally {
-      lifecycleBusy = false;
-      renderLifecycle(composingNewConversation ? null : observedJobs.get(selectedJobId));
-    }
-  });
-}
-
-screenshotsButton.addEventListener("click", () => {
-  if (screenshotsButton.disabled || composingNewConversation) { return; }
-  openWorkspaceView("details-view");
-  playwrightEvidence.tabIndex = -1;
-  playwrightEvidence.scrollIntoView({ block: "start" });
-  playwrightEvidence.focus({ preventScroll: true });
-  void refreshPlaywrightEvidence();
-});
 
 const form = document.querySelector("#job-form");
 const startButton = document.querySelector("#start-button");
 const formError = document.querySelector("#form-error");
+let jobSubmissionError = "";
+let dashboardAvailability = "unknown";
 const readinessElement = document.querySelector("#readiness");
+const modelControl = document.querySelector("#model-control");
+const modelSelect = document.querySelector("#model");
+let modelConfigured = false;
+let modelSelectionExplicit = false;
+modelSelect.addEventListener("change", () => { modelSelectionExplicit = true; });
 const stagesElement = document.querySelector("#stages");
+const validationPanel = document.querySelector("#validation-panel");
+const validationSummary = document.querySelector("#validation-summary");
+const validationGatesElement = document.querySelector("#validation-gates");
+const validationControls = document.querySelector("#validation-controls");
+const validationSelection = document.querySelector("#validation-selection");
+const validationRunSelection = document.querySelector("#validation-run-selection");
+const validationComplete = document.querySelector("#validation-complete");
+const validationControlMessage = document.querySelector("#validation-control-message");
+let validationControlBusy = false;
+
+async function controlValidation(action) {
+  const job = observedJobs.get(selectedJobId) ?? activeJob;
+  if (!job || job.id !== activeJob?.id || (validationControlBusy && action !== "complete")) {return;}
+  const identity = { instanceId: dashboardInstanceId, jobId: job.id, repository: dashboardRepository };
+  const [selection, value] = validationSelection.value.split(":");
+  if (!window.confirm(action === "complete"
+    ? "Complete this scoped job and advance the queue after owned checks stop? Failed and deferred checks remain unverified; this does not approve a PR."
+    : `Run ${validationSelection.selectedOptions[0].textContent} for this stopped job and checkout?`)) {return;}
+  validationControlBusy = true;
+  validationRunSelection.disabled = true;
+  try {
+    await fetchJson("/api/job/checks", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...identity, action, selection, value, confirmed: true })
+    });
+    if (dashboardInstanceId === identity.instanceId && activeJob?.id === identity.jobId) {
+      validationControlMessage.textContent = action === "complete" ? "Scoped job completed; evidence retained." : "Selected checks settled. Inspect their actual outcomes.";
+      await refresh();
+    }
+  } catch (error) {
+    if (dashboardInstanceId === identity.instanceId && activeJob?.id === identity.jobId) {
+      validationControlMessage.textContent = error.message;
+    }
+  } finally {
+    validationControlBusy = false;
+    validationRunSelection.disabled = false;
+  }
+}
+validationRunSelection.addEventListener("click", () => controlValidation("run"));
+validationComplete.addEventListener("click", () => controlValidation("complete"));
 const jobStatusElement = document.querySelector("#job-status");
 const jobUsageElement = document.querySelector("#job-usage");
 const testingRunnerSelect = document.querySelector("#testing-runner");
@@ -380,6 +162,20 @@ const testMutationMode = document.querySelector("#test-mutation-mode");
 const queuePanel = document.querySelector("#queue-panel");
 const queueCount = document.querySelector("#queue-count");
 const queueList = document.querySelector("#queue-list");
+const jobLifecycleStatus = document.querySelector("#job-lifecycle-status");
+const holdJobButton = document.querySelector("#hold-job");
+const resumeHeldJobButton = document.querySelector("#resume-held-job");
+const restartJobButton = document.querySelector("#restart-job");
+const historyRetentionDays = document.querySelector(
+  "#history-retention-days"
+);
+const purgeJobHistoryButton = document.querySelector("#purge-job-history");
+const jobControlsMessage = document.querySelector("#job-controls-message");
+const watcherStatus = document.querySelector("#watcher-status");
+const watcherAttempts = document.querySelector("#watcher-attempts");
+const expandedWatcherAttempts = new Set();
+let watcherHistorySignature = "";
+let pendingWatcherHandoff = null;
 const bugResultsPanel = document.querySelector("#bug-results-panel");
 const bugResultsElement = document.querySelector("#bug-results");
 const agentActivityPanel = document.querySelector("#agent-activity-panel");
@@ -398,8 +194,107 @@ const screenshotMessage = document.querySelector("#screenshot-message");
 const targetEnvironmentSelect = document.querySelector(
   "#target-environment"
 );
-const browserTargetSelect = document.querySelector("#browser-target");
-let browserTargets = [];
+const allowPostRequestsInput = document.querySelector("#allow-post-requests");
+const allowDevWritesInput = document.querySelector("#allow-dev-writes");
+let postUiBlocked = true;
+let postRuntimeAvailable = false;
+let postCheckboxEnvironment = null;
+let postCheckboxScope = null;
+let repositoryReadiness = null;
+
+function updatePostRequestsOption() {
+  const configured = [...targetEnvironmentSelect.options].map((option) => option.value).filter(Boolean);
+  const environment = (targetEnvironmentSelect.value ||
+    (configured.length === 1 ? configured[0] : "")).toLowerCase();
+  const available = postRuntimeAvailable && !postUiBlocked && ["dev", "sit", "uat", "ppe"].includes(environment) &&
+    !document.querySelector('[name="testMutationMode"]').value;
+  const key = available ? environment : "";
+  const persistentDevApi = environment === "dev" && repositoryReadiness?.devApiConfigured === true &&
+    !document.querySelector('[name="testMutationMode"]').value;
+  const devSetupError = environment === "dev" ? repositoryReadiness?.devApiSetupError : null;
+  const devPolicy = document.querySelector("#dev-api-policy");
+  const phases = repositoryReadiness?.liveValidationPhases ?? [];
+  devPolicy.hidden = environment !== "dev" || postUiBlocked;
+  devPolicy.textContent = devSetupError ? `DEV API setup needs correction in repository settings: ${devSetupError}`
+    : persistentDevApi
+      ? "DEV API access is configured for this repository. Real reads and writes are enabled without per-job permission prompts; normal application sign-in is still required."
+      : document.querySelector('[name="testMutationMode"]').value
+        ? "This run explicitly intercepts or prohibits business writes. Tool approval does not override this choice."
+        : phases.length
+          ? "Persistent DEV business-write access is not configured. This staged workflow requires reviewed DEV access in Repository settings; a per-job write option or tool approval cannot unlock its write gate."
+          : "Persistent DEV business-write access is not configured. Configure reviewed access in Repository settings, or review the separate job write option under Run options. Tool approval alone never enables writes.";
+  const plan = document.querySelector("#live-validation-plan");
+  plan.hidden = !phases.length;
+  plan.textContent = phases.length
+    ? `Configured DEV sequence: ${phases.map(phase => `${phase.command} (in ${phase.workingDirectory})`).join(" → ")}. Business writes require a fresh synthetic pass and reviewed DEV access. Other environments and explicit read-only choices cannot run the write phase.`
+    : "";
+  const hostedGuidance = document.querySelector("#hosted-browser-guidance");
+  const browserTarget = document.querySelector("#playwright-target")?.value;
+  const hosted = form.querySelector('[name="mode"]:checked')?.value === "playwright-only" &&
+    browserTarget && browserTarget !== "local";
+  hostedGuidance.hidden = !hosted;
+  if (hosted) {
+    const target = repositoryReadiness?.browserTargets?.find((item) => item.id === browserTarget);
+    const access = document.querySelector('[name="testMutationMode"]').value === "none"
+      ? "This run explicitly selects read-only."
+      : target?.writeMode === "approved-write"
+        ? "The saved target scope authorizes hosted browser-only updates within its API bases and methods without another per-job grant."
+        : target?.writeMode === "none"
+          ? "The saved target is read-only."
+          : "Review the saved target scope in Live-test access before starting.";
+    hostedGuidance.textContent = `${access} Stricter read-only policies, authentication, runtime permissions and organization restrictions still apply. The repository helper must enforce the scope; FixLab does not enforce network requests. Hosted jobs do not change repository source, configuration, branches or PRs; job-owned transient tests are separate.`;
+  }
+  allowDevWritesInput.closest("label").hidden = persistentDevApi;
+  allowPostRequestsInput.closest("label").hidden = persistentDevApi;
+  const scope = repositoryReadiness?.postBaseEnvironments?.includes(environment) ? "base" : "endpoint";
+  if (postCheckboxEnvironment !== key || postCheckboxScope !== scope) {
+    allowPostRequestsInput.checked = false;
+    postCheckboxScope = scope;
+  }
+  if (postCheckboxEnvironment !== key) {
+    allowDevWritesInput.checked = key === "ppe" && repositoryReadiness?.ppeWriteConfigured === true;
+    postCheckboxEnvironment = key;
+  }
+  allowDevWritesInput.disabled = !available || !["dev", "ppe"].includes(environment);
+  document.querySelector("#origin-writes-label").textContent =
+    `Allow all ${environment === "ppe" ? "PPE" : "DEV"} API writes for this job`;
+  document.querySelector("#post-writes-label").textContent = scope === "base"
+    ? `Allow all ${environment.toUpperCase()} POST requests, including writes, for this job`
+    : "Allow POST writes for this job in the selected environment";
+  allowPostRequestsInput.disabled = !available || allowDevWritesInput.checked;
+  updateIntegrationOptions();
+}
+
+function updateIntegrationOptions() {
+  const codeWork = form.querySelector('[name="mode"]:checked')?.value === "fix-and-validate";
+  const explicitLive = form.querySelector('[name="manualLocalhostTest"]').checked ||
+    form.querySelector('[name="runAllUiScenarios"]').checked;
+  for (const name of ["deferValidation", "skipLiveTests"]) {
+    const input = form.querySelector(`[name="${name}"]`);
+    input.disabled = !codeWork || explicitLive;
+    if (input.disabled) { input.checked = false; }
+  }
+  if (form.querySelector('[name="deferValidation"]').checked ||
+      form.querySelector('[name="skipLiveTests"]').checked) {
+    form.querySelector('[name="prestartFrontend"]').checked = false;
+  }
+}
+
+for (const name of ["mode", "deferValidation", "skipLiveTests", "manualLocalhostTest", "runAllUiScenarios"]) {
+  for (const input of form.querySelectorAll(`[name="${name}"]`)) {
+    input.addEventListener("change", () => {
+      updateIntegrationOptions();
+      if (repositoryReadiness) { renderReadiness(repositoryReadiness); }
+    });
+  }
+}
+
+allowDevWritesInput.addEventListener("change", () => {
+  if (allowDevWritesInput.checked) { allowPostRequestsInput.checked = false; }
+  updatePostRequestsOption();
+});
+targetEnvironmentSelect.addEventListener("change", updatePostRequestsOption);
+document.querySelector('[name="testMutationMode"]').addEventListener("change", updatePostRequestsOption);
 const liveAccessForm = document.querySelector("#live-access-form");
 const liveAccessEnvironments = document.querySelector("#live-access-environments");
 const liveAccessSave = document.querySelector("#live-access-save");
@@ -434,7 +329,7 @@ function renderBrowserSettings(settings) {
     url.value = target?.url ?? "";
     appendControl(`${environment.toUpperCase()} live UI address`, url, "url");
     const access = document.createElement("select");
-    access.append(new Option("Read-only", "read-only"), new Option("Allow updates", "updates"));
+    access.append(new Option("Read-only", "read-only"), new Option("Authorize scoped hosted updates", "updates"));
     access.value = scope?.enabled ? "updates" : "read-only";
     appendControl(`${environment.toUpperCase()} test access`, access, "access");
     const bases = document.createElement("textarea");
@@ -451,7 +346,7 @@ function renderBrowserSettings(settings) {
     updateRequired();
     const methods = document.createElement("p");
     methods.className = "guidance";
-    methods.textContent = `Update methods: ${JSON.parse(fieldset.dataset.methods).join(", ")}. Requests outside these API bases remain blocked. Leave an unused environment blank.`;
+    methods.textContent = `Configured methods: ${JSON.parse(fieldset.dataset.methods).join(", ")}. Enabling this scope authorizes matching hosted browser-only updates unless a stricter read-only choice or policy applies. The repository helper must enforce the scope; FixLab does not enforce network requests. Leave an unused environment blank.`;
     fieldset.append(methods);
     liveAccessEnvironments.append(fieldset);
   }
@@ -461,8 +356,9 @@ function renderBrowserSettings(settings) {
 async function refreshBrowserSettings() {
   liveAccessSave.disabled = true;
   try {
-    renderBrowserSettings(await fetchJson("/api/browser-settings"));
-    liveAccessMessage.textContent = "Settings loaded. Changes apply only after saving.";
+    const settings = await fetchJson("/api/browser-settings");
+    renderBrowserSettings(settings);
+    liveAccessMessage.textContent = `Settings loaded. Changes apply only after saving.${settings.notice ? ` ${settings.notice}` : ""}`;
     liveAccessMessage.className = "guidance";
   } catch (error) {
     liveAccessMessage.textContent = error.message;
@@ -481,6 +377,10 @@ liveAccessForm.addEventListener("submit", async (event) => {
     baseUrls: fieldset.querySelector('[data-field="bases"]').value.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
     methods: JSON.parse(fieldset.dataset.methods)
   }));
+  if (environments.some((environment) => environment.allowUpdates) &&
+      !window.confirm("Save these persistent DEV/SIT/UAT update scopes? They authorize matching hosted browser-only jobs to update the listed API bases and methods without another per-job grant, subject to read-only choices, authentication and stricter policies. The repository helper must enforce the scope; FixLab does not enforce network requests. No job will start now.")) {
+    return;
+  }
   liveAccessSave.disabled = true;
   fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
   try {
@@ -490,7 +390,7 @@ liveAccessForm.addEventListener("submit", async (event) => {
       body: JSON.stringify({ revision: liveAccessRevision, environments })
     });
     renderBrowserSettings(settings);
-    liveAccessMessage.textContent = "Live-test settings saved for this repository. Future runs and retries use this access without another permission prompt.";
+    liveAccessMessage.textContent = `Live-test settings saved. Enabled scopes authorize matching hosted browser-only updates subject to read-only choices and stricter policies; repository helpers must enforce them.${settings.notice ? ` ${settings.notice}` : ""}`;
     liveAccessMessage.className = "guidance";
     await refresh();
   } catch (error) {
@@ -616,21 +516,13 @@ liveConfigForm.addEventListener("submit", async (event) => {
     liveConfigRevision = result.revision;
     renderLiveConfigFields(result.configuration);
     liveConfigMessage.textContent = result.configuration.mode === "api"
-      ? "API settings saved. API-only live execution remains unsupported and blocked."
+      ? "API settings saved. No API checks were run; review the applicable readiness and validation gates."
       : "Live-test setup saved for this repository. No sign-in or tests were run.";
     await refresh();
   } catch (error) { liveConfigMessage.textContent = error.message; }
   finally { liveConfigSave.disabled = false; }
 });
 
-browserTargetSelect.addEventListener("change", () => {
-  const target = browserTargets.find((entry) => entry.id === browserTargetSelect.value);
-  if (target) {
-    targetEnvironmentSelect.value = target.environment;
-    document.querySelector('input[name="mode"][value="playwright-only"]').checked = true;
-  }
-  void refreshPlaywrightStatus();
-});
 const jobInputPanel = document.querySelector("#job-input-panel");
 const jobInputTitle = document.querySelector("#job-input-title");
 const jobInputCount = document.querySelector("#job-input-count");
@@ -639,17 +531,925 @@ const jobInputAction = document.querySelector("#job-input-action");
 const jobInputDetails = document.querySelector("#job-input-details");
 const jobInputSubmit = document.querySelector("#job-input-submit");
 const jobInputMessage = document.querySelector("#job-input-message");
+const jobInputActionLabel = document.querySelector(
+  "label[for='job-input-action']"
+);
+const jobInputDetailsLabel = document.querySelector(
+  "label[for='job-input-details']"
+);
+const permissionPanel = document.querySelector("#permission-panel");
+const permissionDirectory = document.querySelector("#permission-directory");
+const permissionReview = document.querySelector("#permission-review");
+const permissionApprove = document.querySelector("#permission-approve");
+const permissionAllowAllTools = document.querySelector("#permission-allow-all-tools");
+const permissionRetryTools = document.querySelector("#permission-retry-tools");
+const permissionScope = document.querySelector("#permission-scope");
+const permissionMessage = document.querySelector("#permission-message");
+const permissionHelper = document.querySelector("#permission-helper");
+let permissionSelection = null;
+const workspaceRecoveryPanel = document.querySelector("#workspace-recovery-panel");
+const workspaceRecoveryReview = document.querySelector("#workspace-recovery-review");
+const workspaceRecoverySummary = document.querySelector("#workspace-recovery-summary");
+const workspaceRecoveryStart = document.querySelector("#workspace-recovery-start");
+const workspaceRecoveryCancel = document.querySelector("#workspace-recovery-cancel");
+const workspaceRecoveryMessage = document.querySelector("#workspace-recovery-message");
+const workspaceStashResult = document.querySelector("#workspace-stash-result");
+let workspaceRecoverySelection = null;
+let workspaceRecoveryBusy = false;
+
+function clearWorkspaceRecovery() {
+  workspaceRecoverySelection = null;
+  workspaceRecoverySummary.hidden = true;
+  workspaceRecoveryStart.hidden = true;
+  workspaceRecoveryCancel.hidden = true;
+}
+
+function renderWorkspaceRecovery(job, isActive) {
+  const available = isActive && Boolean(job?.workspaceReview) &&
+    ["blocked", "failed"].includes(job.status) && !job.executorStopping &&
+    !job.permissionRequest && !job.runtimeRequests?.length;
+  workspaceRecoveryPanel.hidden = !available;
+  if (!available || (workspaceRecoverySelection &&
+      (workspaceRecoverySelection.jobId !== job.id ||
+        workspaceRecoverySelection.instanceId !== dashboardInstanceId))) {
+    clearWorkspaceRecovery();
+  }
+  workspaceRecoveryReview.disabled = workspaceRecoveryBusy;
+  workspaceRecoveryCancel.disabled = workspaceRecoveryBusy;
+  workspaceRecoveryStart.disabled = workspaceRecoveryBusy ||
+    !workspaceRecoverySelection?.workspaceReview.freshBranch?.available;
+  workspaceStashResult.hidden = !isActive || !job?.workspaceStash?.stashRef;
+  workspaceStashResult.textContent = workspaceStashResult.hidden ? "" :
+    `Preserved stash: ${job.workspaceStash.stashRef}. Restore it separately when needed.`;
+}
+
+workspaceRecoveryReview.addEventListener("click", async () => {
+  clearWorkspaceRecovery();
+  workspaceRecoveryBusy = true;
+  workspaceRecoveryReview.disabled = true;
+  workspaceRecoveryMessage.textContent = "Reviewing the current branch and files...";
+  try {
+    const body = await fetchJson("/api/conversation");
+    if (body.instanceId !== dashboardInstanceId || body.job?.id !== activeJob?.id ||
+        body.repository !== dashboardRepository || body.question?.kind !== "workspace" ||
+        !body.workspaceReview?.freshBranch) {
+      throw new Error("The job or workspace changed. Refresh and review again.");
+    }
+    workspaceRecoverySelection = {
+      instanceId: body.instanceId, jobId: body.job.id,
+      repository: body.repository, workspaceReview: body.workspaceReview
+    };
+    const plan = body.workspaceReview.freshBranch;
+    workspaceRecoverySummary.textContent =
+      `Folder: ${body.repository}\nCurrent branch: ${body.workspaceReview.branch}\nNew base: ${plan.remote}/${plan.baseBranch}\nFiles to stash:\n${plan.files.length ? plan.files.join("\n") : "None"}`;
+    workspaceRecoverySummary.hidden = false;
+    workspaceRecoveryStart.textContent = plan.files.length ? "Stash files and start fresh" : "Start fresh from base";
+    workspaceRecoveryStart.hidden = false;
+    workspaceRecoveryStart.disabled = !plan.available;
+    workspaceRecoveryCancel.hidden = false;
+    workspaceRecoveryMessage.textContent = plan.reason || "Review complete. No files or jobs have changed.";
+  } catch (error) {
+    clearWorkspaceRecovery();
+    workspaceRecoveryMessage.textContent = error.message;
+  } finally {
+    workspaceRecoveryBusy = false;
+    workspaceRecoveryReview.disabled = false;
+  }
+});
+
+workspaceRecoveryCancel.addEventListener("click", () => {
+  if (workspaceRecoveryBusy) {return;}
+  clearWorkspaceRecovery();
+  workspaceRecoveryMessage.textContent = "The job remains stopped. No files were changed.";
+});
+
+workspaceRecoveryStart.addEventListener("click", async () => {
+  const selection = workspaceRecoverySelection;
+  if (!selection || workspaceRecoveryBusy || selection.jobId !== activeJob?.id ||
+      selection.instanceId !== dashboardInstanceId || !selection.workspaceReview.freshBranch?.available) {
+    workspaceRecoveryMessage.textContent = "Review the current workspace before starting.";
+    return;
+  }
+  const plan = selection.workspaceReview.freshBranch;
+  if (!window.confirm(`Save ${plan.files.length} reviewed file(s) in a stash and start a NEW job from ${plan.remote}/${plan.baseBranch} in this folder? The old branch ${selection.workspaceReview.branch} and job are preserved. No reset, deletion or automatic stash restore.`)) {
+    return;
+  }
+  workspaceRecoveryBusy = true;
+  workspaceRecoveryStart.disabled = true;
+  workspaceRecoveryReview.disabled = true;
+  workspaceRecoveryCancel.disabled = true;
+  workspaceRecoveryMessage.textContent = "Preserving files and preparing the new branch...";
+  try {
+    const body = await fetchJson("/api/jobs/restart", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirmed: true, instanceId: selection.instanceId, jobId: selection.jobId,
+        repository: selection.repository,
+        workspaceRecovery: {
+          branch: selection.workspaceReview.branch, fingerprint: selection.workspaceReview.fingerprint
+        }
+      })
+    });
+    selectedJobId = body.restartedJob?.id ?? body.job?.id ?? null;
+    clearWorkspaceRecovery();
+    await refresh();
+  } catch (error) {
+    clearWorkspaceRecovery();
+    workspaceRecoveryMessage.textContent = error.message;
+  } finally {
+    workspaceRecoveryBusy = false;
+    workspaceRecoveryReview.disabled = false;
+    workspaceRecoveryCancel.disabled = false;
+  }
+});
+
+const dirtyWorkPanel = document.querySelector("#dirty-work-panel");
+const dirtyWorkReview = document.querySelector("#dirty-work-review");
+const dirtyWorkPlan = document.querySelector("#dirty-work-plan");
+const dirtyWorkApply = document.querySelector("#dirty-work-apply");
+const dirtyWorkCancel = document.querySelector("#dirty-work-cancel");
+const dirtyWorkMessage = document.querySelector("#dirty-work-message");
+const dirtyWorkResult = document.querySelector("#dirty-work-result");
+let dirtyWorkSelection = null;
+let dirtyWorkBusy = false;
+let dirtyWorkPreserved = null;
+
+function clearDirtyWorkPlan() {
+  dirtyWorkSelection = null;
+  dirtyWorkPlan.hidden = true;
+  dirtyWorkApply.hidden = true;
+}
+
+function renderDirtyWork(job, isActive) {
+  const available = isActive && job?.status === "blocked" &&
+    job.branchSyncIssue === "uncommitted" && !job.executorStopping;
+  dirtyWorkPanel.hidden = !available;
+  if (!available || (dirtyWorkSelection &&
+      (dirtyWorkSelection.jobId !== job.id || dirtyWorkSelection.instanceId !== dashboardInstanceId))) {
+    clearDirtyWorkPlan();
+  }
+  dirtyWorkReview.disabled = dirtyWorkBusy;
+  dirtyWorkApply.disabled = dirtyWorkBusy || !dirtyWorkSelection?.available;
+  dirtyWorkCancel.disabled = dirtyWorkBusy;
+  dirtyWorkResult.hidden = !isActive || dirtyWorkPreserved?.jobId !== job?.id ||
+    dirtyWorkPreserved?.instanceId !== dashboardInstanceId;
+  dirtyWorkResult.textContent = dirtyWorkResult.hidden ? "" :
+    `Preserved stash: ${dirtyWorkPreserved.stashRef}. The job was not resumed and the stash was not restored.`;
+}
+
+dirtyWorkReview.addEventListener("click", async () => {
+  clearDirtyWorkPlan();
+  const jobId = activeJob?.id;
+  const instanceId = dashboardInstanceId;
+  if (!jobId || !instanceId) {
+    dirtyWorkMessage.textContent = "The job or dashboard changed. Refresh before reviewing.";
+    return;
+  }
+  dirtyWorkBusy = true;
+  dirtyWorkReview.disabled = true;
+  dirtyWorkMessage.textContent = "Reviewing files; nothing has been changed...";
+  try {
+    const plan = await fetchJson("/api/job/dirty-plan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, jobId })
+    });
+    if (activeJob?.id !== jobId || dashboardInstanceId !== instanceId ||
+        plan.jobId !== jobId || plan.instanceId !== instanceId ||
+        typeof plan.repository !== "string" || typeof plan.branch !== "string" ||
+        typeof plan.head !== "string" || typeof plan.baseBranch !== "string" ||
+        !Array.isArray(plan.files) || !plan.files.every((file) => typeof file === "string")) {
+      throw new Error("The job changed or the preservation plan was incomplete. Review again.");
+    }
+    dirtyWorkSelection = plan;
+    dirtyWorkPlan.textContent = `Repository: ${plan.repository}\nBranch: ${plan.branch}\nHEAD: ${plan.head}\nBase: ${plan.baseBranch}\nJob: ${plan.jobId}\nFiles to preserve:\n${plan.files.length ? plan.files.join("\n") : "None"}`;
+    dirtyWorkPlan.hidden = false;
+    dirtyWorkApply.hidden = !plan.available;
+    dirtyWorkApply.disabled = !plan.available;
+    dirtyWorkCancel.hidden = false;
+    dirtyWorkMessage.textContent = plan.reason ||
+      (plan.available ? "Review the complete plan before choosing whether to preserve these files." :
+        "This plan cannot be applied. Handle the changes manually.");
+  } catch (error) {
+    clearDirtyWorkPlan();
+    dirtyWorkMessage.textContent = `${error.message} You can handle the changes manually before resuming.`;
+  } finally {
+    dirtyWorkBusy = false;
+    dirtyWorkReview.disabled = false;
+  }
+});
+
+dirtyWorkCancel.addEventListener("click", () => {
+  if (dirtyWorkBusy) { return; }
+  clearDirtyWorkPlan();
+  dirtyWorkMessage.textContent = "No files changed. Handle the changes manually before resuming.";
+});
+
+dirtyWorkApply.addEventListener("click", async () => {
+  const plan = dirtyWorkSelection;
+  if (!plan?.available || !plan.planId || plan.jobId !== activeJob?.id ||
+      plan.instanceId !== dashboardInstanceId || dirtyWorkBusy) {
+    dirtyWorkMessage.textContent = "Review the current job and files again.";
+    return;
+  }
+  if (!window.confirm(
+    `Preserve exactly these files in a stash?\n\n${dirtyWorkPlan.textContent}\n\nThe job will remain stopped. No automatic resume or restore.`
+  )) { return; }
+  dirtyWorkBusy = true;
+  dirtyWorkReview.disabled = true;
+  dirtyWorkApply.disabled = true;
+  dirtyWorkCancel.disabled = true;
+  try {
+    const result = await fetchJson("/api/job/dirty-apply", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId: plan.instanceId, jobId: plan.jobId,
+        planId: plan.planId, confirmed: true })
+    });
+    if (result.status !== "preserved" || typeof result.stashRef !== "string" || !result.stashRef) {
+      throw new Error("Preservation result was unclear. Inspect the repository before retrying.");
+    }
+    dirtyWorkPreserved = { instanceId: plan.instanceId, jobId: plan.jobId, stashRef: result.stashRef };
+    dirtyWorkResult.textContent = `Preserved stash: ${result.stashRef}. The job was not resumed and the stash was not restored.`;
+    dirtyWorkResult.hidden = false;
+    clearDirtyWorkPlan();
+    dirtyWorkMessage.textContent = "Files preserved. Review the checkout before resuming this job.";
+    await refresh();
+  } catch (error) {
+    clearDirtyWorkPlan();
+    dirtyWorkMessage.textContent = `${error.message} Inspect the checkout and handle changes manually, or review again.`;
+  } finally {
+    dirtyWorkBusy = false;
+    dirtyWorkReview.disabled = false;
+    dirtyWorkCancel.disabled = false;
+  }
+});
+
+let runtimeHelperDirectory = "";
+let permissionBusy = false;
+let permissionEdited = false;
+let dashboardInstanceId = null;
+let dashboardRepository = "";
+let runtimeSelection = null;
+let runtimeBusy = false;
+let composerQuestionSelection = null;
+const composerQuestion = document.querySelector("#composer-question");
+const composerReplyResult = document.querySelector("#composer-reply-result");
+const runtimePanel = document.querySelector("#runtime-request-panel");
+const runtimeGuidance = document.querySelector("#runtime-request-guidance");
+const runtimeDetails = document.querySelector("#runtime-request-details");
+const runtimeChoices = document.querySelector("#runtime-request-choices");
+const runtimeAnswer = document.querySelector("#runtime-request-answer");
+const runtimeAnswerLabel = document.querySelector("#runtime-request-answer-label");
+const runtimeActions = document.querySelector("#runtime-request-actions");
+const runtimeMessage = document.querySelector("#runtime-request-message");
+const runtimeBatchReview = document.querySelector("#runtime-batch-review");
+const runtimeBatchSummary = document.querySelector("#runtime-batch-summary");
+const runtimeBatchRequests = document.querySelector("#runtime-batch-requests");
+const runtimeBatchAllow = document.querySelector("#runtime-allow-pending");
+const runtimeBatchResult = document.querySelector("#runtime-batch-result");
+let runtimeBatchSelection = null;
+const budgetPanel = document.querySelector("#job-budget-panel");
+const budgetToggle = document.querySelector("#show-input-budget");
+const budgetLimit = document.querySelector("#job-budget-limit");
+const budgetSummary = document.querySelector("#job-budget-summary");
+const budgetMessage = document.querySelector("#job-budget-message");
+const budgetSave = document.querySelector("#job-budget-save");
+let budgetSelection = null;
+let budgetBusy = false;
+const fileAccessPanel = document.querySelector("#job-file-access-panel");
+const fileAccessMode = document.querySelector("#job-file-access-mode");
+const fileAccessGates = document.querySelector("#job-file-access-gates");
+const fileAccessSummary = document.querySelector("#job-file-access-summary");
+const fileAccessMessage = document.querySelector("#job-file-access-message");
+const fileAccessSave = document.querySelector("#job-file-access-save");
+let fileAccessSelection = null;
+let fileAccessBusy = false;
+const sourceEditReviewPanel = document.querySelector("#source-edit-review");
+const sourceEditReviewSummary = document.querySelector("#source-edit-review-summary");
+const sourceEditReviewOpen = document.querySelector("#source-edit-review-open");
+let sourceEditReviewSelection = null;
+let sourceEditAuthorizationSelection = null;
+
+function prepareSourceEditAuthorization(job) {
+  const review = job.sourceEditReview;
+  jobInputDetails.value = review.authorization;
+  jobInputAction.value = job.status === "running" ? "comment" : "continue";
+  sourceEditAuthorizationSelection = {
+    instanceId: dashboardInstanceId, jobId: job.id, requestId: review.requestId,
+    authorization: review.authorization
+  };
+  sourceEditReviewSelection = null;
+  fileAccessMessage.textContent = "File trust is reviewed. Read the fresh authorization below and send it to continue. No edit has been replayed.";
+  openWorkspaceSection("job-input-panel");
+  jobInputDetails.focus();
+}
+
+async function reviewSourceEditAccess() {
+  const job = activeJob;
+  const review = job?.sourceEditReview;
+  if (!review || job.mode !== "fix-and-validate" || runtimeBusy || fileAccessBusy) { return; }
+  const selection = {
+    instanceId: dashboardInstanceId, jobId: job.id, requestId: review.requestId
+  };
+  if (job.status === "running" &&
+      !window.confirm("Stop only this job's executor to review source-edit access? Pending operations are not approved or replayed. File trust and a fresh attempt require separate explicit confirmation.")) {
+    return;
+  }
+  sourceEditReviewSelection = selection;
+  setRuntimeBusy(true);
+  try {
+    if (job.status === "running") {
+      const body = await fetchJson("/api/job/source-edit-review", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...selection, confirmed: true })
+      });
+      if (dashboardInstanceId !== selection.instanceId || activeJob?.id !== selection.jobId) {
+        throw new Error("The job changed while stopping. Refresh before reviewing access.");
+      }
+      activeJob = body.job;
+      rememberJob(body.job);
+      renderJob(body.job, body.job);
+    } else {
+      renderFileAccess(job, true);
+    }
+    if (sourceEditReviewSelection) { openWorkspaceSection("job-file-access-panel"); }
+  } catch (error) {
+    sourceEditReviewSelection = null;
+    runtimeMessage.textContent = error.message;
+    fileAccessMessage.textContent = error.message;
+  } finally {
+    setRuntimeBusy(false);
+  }
+}
+
+sourceEditReviewOpen.addEventListener("click", () => void reviewSourceEditAccess());
+
+function renderFileAccess(job, isActive) {
+  fileAccessPanel.hidden = !job || job.runtime !== "copilot";
+  if (fileAccessPanel.hidden) {
+    fileAccessSelection = null;
+    sourceEditReviewSelection = null;
+    sourceEditAuthorizationSelection = null;
+    return;
+  }
+  const mode = job.fileAccess?.mode ?? "manual";
+  const key = `${dashboardInstanceId}:${job.id}:${mode}:${job.fileAccess?.allowValidationGates === true}`;
+  if (fileAccessSelection?.key !== key) {
+    fileAccessSelection = {
+      key, instanceId: dashboardInstanceId, jobId: job.id,
+      repository: job.fileAccess?.repository ?? dashboardRepository
+    };
+    fileAccessMode.value = mode;
+    fileAccessGates.checked = job.fileAccess?.allowValidationGates === true;
+    fileAccessMessage.textContent = "";
+  }
+  fileAccessSummary.textContent = mode === "manual" ? "Individual file approvals are active."
+    : `${mode === "source-read-write" ? "Read and edit" : "Read"} non-sensitive source/test files for this job and checkout, including resumes. ${job.fileAccess?.allowValidationGates ? "Dashboard-owned validation gates are also trusted; other commands remain manual." : "Commands remain separately reviewed."}`;
+  const editable = isActive && ["blocked", "failed", "passed"].includes(job.status);
+  const review = isActive && job.mode === "fix-and-validate" && job.status !== "passed"
+    ? job.sourceEditReview : null;
+  sourceEditReviewPanel.hidden = !review;
+  if (sourceEditReviewSelection &&
+      (sourceEditReviewSelection.instanceId !== dashboardInstanceId ||
+        sourceEditReviewSelection.jobId !== job.id ||
+        sourceEditReviewSelection.requestId !== review?.requestId)) {
+    sourceEditReviewSelection = null;
+  }
+  if (sourceEditAuthorizationSelection &&
+      (sourceEditAuthorizationSelection.instanceId !== dashboardInstanceId ||
+        sourceEditAuthorizationSelection.jobId !== job.id ||
+        sourceEditAuthorizationSelection.requestId !== review?.requestId)) {
+    sourceEditAuthorizationSelection = null;
+  }
+  if (review) {
+    sourceEditReviewSummary.textContent =
+      `${review.fileName}: ${review.reviewCharacters.toLocaleString()} review characters exceed inline approval's 8,192-character limit. ` +
+      "Nothing was approved. Review job-wide source/test access, then explicitly authorize a fresh attempt; creating another job or reinstalling does not remove this limit.";
+    sourceEditReviewOpen.hidden = job.runtimeRequests?.some((item) =>
+      item.id === review.requestId && item.sourceEditReview) ?? false;
+    sourceEditReviewOpen.disabled = runtimeBusy || fileAccessBusy || job.executorStopping;
+    if (sourceEditReviewSelection && sourceEditReviewSelection.instanceId === dashboardInstanceId &&
+        sourceEditReviewSelection.jobId === job.id &&
+        sourceEditReviewSelection.requestId === review.requestId && editable && !fileAccessBusy) {
+      if (mode === "source-read-write") {
+        prepareSourceEditAuthorization(job);
+      } else if (!sourceEditReviewSelection.trustPrepared) {
+        sourceEditReviewSelection = { ...sourceEditReviewSelection, trustPrepared: true };
+        fileAccessMode.value = "source-read-write";
+        fileAccessMessage.textContent = "Review source/test edit access for this job and checkout, not just this file. Update stopped job file trust to confirm; this does not approve or replay the hidden operation.";
+      }
+    }
+  }
+  fileAccessMode.disabled = fileAccessBusy || !editable;
+  fileAccessSave.disabled = fileAccessBusy || !editable;
+  fileAccessGates.disabled = fileAccessBusy || !editable || fileAccessMode.value === "manual";
+  fileAccessMode.querySelector('option[value="source-read-write"]').disabled = job.mode !== "fix-and-validate";
+}
+fileAccessMode.addEventListener("change", () => {
+  fileAccessGates.disabled = fileAccessBusy || fileAccessMode.disabled || fileAccessMode.value === "manual";
+  if (fileAccessMode.value === "manual") {
+    fileAccessGates.checked = false;
+  }
+});
+
+fileAccessSave.addEventListener("click", async () => {
+  const selection = fileAccessSelection;
+  const mode = fileAccessMode.value;
+  if (!selection || fileAccessBusy) {return;}
+  const allowValidationGates = mode !== "manual" && fileAccessGates.checked;
+  if (!window.confirm(`Set repository file trust to ${mode} for this job and checkout, including resumes? Dashboard-owned validation gates: ${allowValidationGates ? "also trusted" : "manual"}. Other commands, sensitive files, configuration edits and organization-policy exceptions are never granted. This does not resume the job.`)) {return;}
+  fileAccessBusy = true;
+  fileAccessSave.disabled = true;
+  try {
+    const body = await fetchJson("/api/job/file-access", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...selection, mode, allowValidationGates, confirmed: true })
+    });
+    if (dashboardInstanceId === selection.instanceId && fileAccessSelection?.jobId === selection.jobId) {
+      activeJob = body.job;
+      rememberJob(body.job);
+      renderJob(body.job, body.job);
+      fileAccessMessage.textContent = "File trust updated for this job only. Resume separately when ready.";
+    }
+  } catch (error) {
+    if (dashboardInstanceId === selection.instanceId && fileAccessSelection?.jobId === selection.jobId) {
+      fileAccessMessage.textContent = error.message;
+    }
+  } finally {
+    fileAccessBusy = false;
+    const job = observedJobs.get(selectedJobId) ?? activeJob;
+    renderFileAccess(job, job?.id === activeJob?.id);
+  }
+});
+
+function renderBudget(job, isActive) {
+  budgetPanel.hidden = !budgetToggle.checked || !job || job.runtime !== "copilot";
+  if (budgetPanel.hidden) {
+    budgetSelection = null;
+    return;
+  }
+  const key = `${dashboardInstanceId}:${job.id}:${job.inputTokenLimit ?? 0}`;
+  if (budgetSelection?.key !== key) {
+    budgetSelection = { key, jobId: job.id, instanceId: dashboardInstanceId };
+    budgetLimit.value = String(job.inputTokenLimit ?? 0);
+    budgetMessage.textContent = "";
+  }
+  const input = job.usage?.inputTokens ?? 0;
+  const cached = job.usage?.cachedInputTokens ?? 0;
+  budgetSummary.textContent = `${input.toLocaleString()} input tokens (${cached.toLocaleString()} cached; ${Math.max(0, input - cached).toLocaleString()} uncached). Ceiling: ${job.inputTokenLimit ? job.inputTokenLimit.toLocaleString() : "unlimited"}. ${job.budgetExceeded ? "Paused: explicitly update the budget, then resume. " : ""}An in-flight model call can exceed a positive ceiling; it is not a hard billing cap.`;
+  const editable = isActive && ["blocked", "failed", "passed"].includes(job.status) &&
+    (job.canResume || job.budgetExceeded);
+  budgetLimit.disabled = budgetBusy || !editable;
+  budgetSave.disabled = budgetBusy || !editable;
+}
+
+budgetToggle.addEventListener("change", () => {
+  document.querySelector("#input-budget-control").hidden =
+    !budgetToggle.checked || document.querySelector("#input-token-limit").disabled;
+  const job = observedJobs.get(selectedJobId) ?? activeJob;
+  renderBudget(job, job?.id === activeJob?.id);
+});
+
+budgetSave.addEventListener("click", async () => {
+  const selection = budgetSelection;
+  const inputTokenLimit = Number(budgetLimit.value);
+  if (!selection || budgetBusy || !Number.isSafeInteger(inputTokenLimit) || inputTokenLimit < 0) {
+    budgetMessage.textContent = "Enter a non-negative safe integer; 0 means unlimited.";
+    return;
+  }
+  if (!window.confirm(`Set this stopped job's input-token ceiling to ${inputTokenLimit || "unlimited"}? Usage is preserved. This does not resume the job or grant any tool permissions.`)) {
+    return;
+  }
+  budgetBusy = true;
+  budgetSave.disabled = true;
+  try {
+    const body = await fetchJson("/api/job/budget", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instanceId: selection.instanceId, jobId: selection.jobId,
+        inputTokenLimit, confirmed: true
+      })
+    });
+    if (budgetSelection?.jobId === selection.jobId && dashboardInstanceId === selection.instanceId) {
+      activeJob = body.job;
+      rememberJob(body.job);
+      renderJob(body.job, body.job);
+      budgetMessage.textContent = "Budget updated. Usage is preserved; resume separately when ready.";
+    }
+  } catch (error) {
+    if (budgetSelection?.jobId === selection.jobId && dashboardInstanceId === selection.instanceId) {
+      budgetMessage.textContent = error.message;
+    }
+  } finally {
+    budgetBusy = false;
+    const job = observedJobs.get(selectedJobId) ?? activeJob;
+    renderBudget(job, job?.id === activeJob?.id);
+  }
+});
+
+function setRuntimeBusy(busy) {
+  runtimeBusy = busy;
+  runtimePanel.querySelectorAll("button, textarea").forEach((element) => {
+    element.disabled = busy;
+  });
+  if (composerQuestionSelection) {
+    startButton.disabled = busy || !composerQuestionSelection.allowFreeform;
+  }
+}
+
+function renderRuntimeBatch(job, isActive) {
+  const requests = isActive
+    ? (job?.runtimeRequests ?? []).filter((request) => request.kind === "permission" && request.canApprove === true && request.perAction !== true)
+    : [];
+  runtimeBatchReview.hidden = requests.length < 2;
+  runtimeBatchAllow.disabled = runtimeBusy;
+  if (runtimeBatchResult.dataset.jobId !== job?.id || !isActive) {
+    runtimeBatchResult.hidden = true;
+  }
+  if (requests.length < 2) {
+    runtimeBatchSelection = null;
+    return;
+  }
+  const key = JSON.stringify([dashboardInstanceId, job.id, requests.map((request) => request.id)]);
+  if (runtimeBatchSelection?.key === key) {
+    return;
+  }
+  runtimeBatchSelection = {
+    key, instanceId: dashboardInstanceId, jobId: job.id,
+    requests: requests.map(({ id, title, details }) => ({ id, title, details }))
+  };
+  runtimeBatchReview.open = false;
+  runtimeBatchSummary.textContent = `Review all ${requests.length} pending permissions`;
+  runtimeBatchRequests.replaceChildren();
+  for (const request of requests) {
+    const article = document.createElement("article");
+    const title = document.createElement("h3");
+    const details = document.createElement("pre");
+    title.textContent = request.title;
+    details.textContent = request.details;
+    article.append(title, details);
+    runtimeBatchRequests.append(article);
+  }
+}
+
+async function allowPendingPermissions() {
+  const selection = runtimeBatchSelection;
+  if (!selection || runtimeBusy || !window.confirm(
+    `Allow only the ${selection.requests.length} permission requests listed in this review once? This can run their commands and access or change their listed files and URLs. Questions and future requests still require a separate response. Organization policy and business-action restrictions remain in effect.`
+  )) {
+    return;
+  }
+  setRuntimeBusy(true);
+  runtimeBatchResult.dataset.jobId = selection.jobId;
+  runtimeBatchResult.hidden = false;
+  runtimeBatchResult.classList.remove("error");
+  runtimeBatchResult.textContent = "Checking the reviewed permission requests before sending approvals...";
+  let approved = 0;
+  let attempted = false;
+  try {
+    const current = await fetchJson("/api/status");
+    if (current.instanceId !== selection.instanceId || current.job?.id !== selection.jobId ||
+        current.job.status !== "running" || !Array.isArray(current.job.runtimeRequests) ||
+        !selection.requests.every((reviewed) => current.job.runtimeRequests.some((request) =>
+          request.id === reviewed.id && request.kind === "permission" && request.canApprove === true && request.perAction !== true &&
+          request.title === reviewed.title && request.details === reviewed.details))) {
+      throw new Error("The reviewed permissions or live job changed. Review the current requests again.");
+    }
+    for (const request of selection.requests) {
+      attempted = true;
+      const body = await fetchJson("/api/job/runtime-response", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          instanceId: selection.instanceId, jobId: selection.jobId,
+          requestId: request.id, action: "allow", confirmed: true
+        })
+      });
+      approved++;
+      activeJob = body.job;
+      observedJobs.set(body.job.id, body.job);
+      runtimeBatchResult.textContent = `Confirmed ${approved} of ${selection.requests.length} one-time approvals.`;
+    }
+    renderJob(activeJob, activeJob);
+    runtimeBatchResult.textContent = `Allowed ${approved} reviewed permission requests once. New requests still require approval.`;
+  } catch (error) {
+    runtimeBatchResult.hidden = false;
+    runtimeBatchResult.classList.add("error");
+    runtimeBatchResult.textContent = attempted
+      ? `Batch stopped after ${approved} confirmed approval(s) out of ${selection.requests.length}: ${error.message} No automatic retry was made; review the remaining requests.`
+      : `No approvals were sent. ${error.message}`;
+  } finally {
+    setRuntimeBusy(false);
+  }
+}
+
+runtimeBatchAllow.addEventListener("click", () => void allowPendingPermissions());
+
+async function respondToRuntime(action, choice, scope, answer = runtimeAnswer.value, recover = false) {
+  const selection = runtimeSelection;
+  if (!selection || runtimeBusy) {
+    return false;
+  }
+  if (recover && !window.confirm("Deny this exact operation and request safe recovery of the blocked stage? Copilot must reuse existing reviewed tests and helpers, preserve completed evidence and failures, and stop if a safe prerequisite is unavailable. No hidden operation or new permission is approved.")) {
+    return false;
+  }
+  if (action === "allow" && !window.confirm(scope === "all-tools"
+    ? "Allow all reviewable tool commands for this executor? Commands can access or change files and contact services without individual approval prompts. This is privileged execution, not a sandbox. Organization policy, sensitive/escalated requests, sign-in, publication consent and required checks remain separate. The choice expires when the executor stops."
+    : scope === "repository-reads"
+    ? "Allow non-sensitive source, documentation and selected project-file reads within this job's repository for this executor? Directories, hidden/sensitive files, browser state, outside paths, symbolic links, escalation and managed human approval remain manual. The grant expires when the executor ends."
+    : scope === "exact-test-command"
+      ? "Allow this exact reviewed test command for this executor? Its working directory, reported paths and package.json are bound to this grant. Tests can have side effects: review the script before approving. Changed commands, network requests, sandbox escalation, business writes and managed human approvals are not separately authorized. The grant expires when the executor ends."
+      : scope === "publication-batch"
+        ? "Allow the reviewed staged checkpoint's routine commit, non-force origin push and explicit-provider PR creation for this executor? Review every listed path (including deletions), destination, source/target and draft policy above. Only one unchanged tree and its single-parent commit transition qualify. Untracked scratch is not staged or published. Changed content, destinations, required readiness, managed approvals, merge and deployment remain outside this grant."
+      : selection.perAction
+        ? "Send this exact real non-production POST once? Review the selected environment, complete destination and every payload field above. This may change test data. Approval is single-use, expires after five minutes and cannot be reused for redirects, retries or other actions."
+        : "Allow only this exact Copilot permission request once? Review its command, files, URLs and any sandbox escalation above. This does not override organization policy."
+  )) {
+    return false;
+  }
+  setRuntimeBusy(true);
+  try {
+    const body = await fetchJson("/api/job/runtime-response", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        instanceId: selection.instanceId,
+        jobId: selection.jobId,
+        requestId: selection.requestId,
+        confirmed: true,
+        action,
+        ...(recover ? { recover: true } : {}),
+        ...(scope ? { scope } : {}),
+        ...(choice === undefined ? { answer } : { choice })
+      })
+    });
+    activeJob = body.job;
+    observedJobs.set(body.job.id, body.job);
+    runtimeAnswer.value = "";
+    renderJob(body.job, body.job);
+    return true;
+  } catch (error) {
+    runtimeMessage.textContent = error.message;
+    return false;
+  } finally {
+    setRuntimeBusy(false);
+  }
+}
+
+function renderComposerQuestion(job, isActive) {
+  const pending = isActive ? job?.runtimeRequests?.[0] : null;
+  const question = pending?.kind === "question" ? pending : null;
+  const freeform = question?.allowFreeform === true;
+  const key = question ? `${dashboardInstanceId}:${job.id}:${question.id}` : null;
+  if (composerQuestionSelection && composerQuestionSelection.key !== key && requestInput.value) {
+    requestInput.value = "";
+    composerReplyResult.hidden = false;
+    composerReplyResult.classList.remove("error");
+    composerReplyResult.textContent = "The question context changed. Its unsent reply was cleared; review the current question before answering.";
+  }
+  composerQuestionSelection = question ? {
+    key, instanceId: dashboardInstanceId, jobId: job.id, requestId: question.id,
+    allowFreeform: freeform
+  } : null;
+  composerQuestion.hidden = !question;
+  composerQuestion.textContent = question
+    ? `${question.details}${freeform ? "" : " Choose a next step in the response panel above; a new message does not answer this question."}`
+    : "";
+  document.querySelector('label[for="request"]').textContent = question
+    ? freeform ? "Reply to Copilot's question" : "Choose a next step above"
+    : "Bug or required enhancement";
+  requestInput.maxLength = question ? 4000 : 10000;
+  requestInput.placeholder = question
+    ? freeform ? "Reply to the question above. Never enter passwords, tokens or MFA codes."
+      : "Use an offered answer above, or New conversation for a separate request."
+    : "Describe what you want to fix or check.";
+  if (freeform) {
+    document.querySelector(".composer-heading span").textContent = "Reply to current job";
+    startButton.textContent = "Send reply";
+    startButton.disabled = runtimeBusy;
+  } else if (question) {
+    document.querySelector(".composer-heading span").textContent = "Choose next step above";
+    startButton.textContent = "Choose next step above";
+    startButton.disabled = true;
+  }
+}
+
+function renderRuntimeRequest(job, isActive) {
+  renderRuntimeBatch(job, isActive);
+  const pending = isActive ? job?.runtimeRequests?.[0] : null;
+  runtimePanel.hidden = !pending;
+  if (!pending) {
+    runtimeSelection = null;
+    runtimeAnswer.value = "";
+    return;
+  }
+  runtimeGuidance.textContent = pending.perAction === true
+    ? "This is a real non-production POST action without current job-scoped write approval. Review its environment, exact destination and complete payload. It requires single-use confirmation; Allow all does not approve it."
+    : pending.kind === "permission" && !pending.canApprove
+      ? pending.automaticRecoveryAttempted === true
+        ? "Automatic safe recovery was already attempted once. Resolve the remaining prerequisite using the guidance below. Any further recovery needs your explicit decision; no permission has been granted."
+        : "This operation cannot be approved here. Read the specific reasons and next steps below. Deny rejects only this operation; it does not stop the job or pass a check. Safe recovery requests existing reviewed helpers without overriding restrictions or replaying hidden details."
+    : pending.kind === "question"
+    ? "This is a question, not a tool permission. Choose an answer below or reply from Message FixLab when freeform input is available. Allow all never supplies answers for you."
+    : job.toolApprovalMode === "allow-all"
+      ? pending.canAllowAll === true
+        ? "Allow all is active for this executor. Review this pending request; future eligible requests use that choice."
+        : "Allow all is active for this executor, but this request is not eligible for automatic approval. Review this exact request; approving once does not disable Allow all."
+      : "Individual approvals are active. Allow once approves only this request. Eligible requests also offer Allow all for this run with a separate confirmation.";
+  const key = `${dashboardInstanceId}:${job.id}:${pending.id}`;
+  if (runtimeSelection?.key === key) {
+    return;
+  }
+  runtimeSelection = { key, instanceId: dashboardInstanceId, jobId: job.id, requestId: pending.id, perAction: pending.perAction === true };
+  runtimeAnswer.value = "";
+  runtimeMessage.textContent = "";
+  document.querySelector("#runtime-request-heading").textContent = pending.title;
+  runtimeDetails.textContent = pending.details;
+  runtimeChoices.replaceChildren();
+  runtimeActions.replaceChildren();
+  runtimeAnswer.hidden = pending.kind !== "question" || !pending.allowFreeform;
+  runtimeAnswerLabel.hidden = runtimeAnswer.hidden;
+  const button = (parent, label, action, choice, scope, recover = false) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.disabled = runtimeBusy;
+    element.textContent = label;
+    element.addEventListener("click", () => void respondToRuntime(action, choice, scope, runtimeAnswer.value, recover));
+    parent.append(element);
+  };
+  if (pending.kind === "permission") {
+    if (pending.canApprove) {
+      button(runtimeActions, "Allow once", "allow");
+      if (pending.canAllowAll === true) {
+        button(runtimeActions, "Allow all for this run", "allow", undefined, "all-tools");
+      }
+      if (pending.grantScope === "repository-reads") {
+        button(runtimeActions, "Allow repository-file reads for this job", "allow", undefined, pending.grantScope);
+      } else if (pending.grantScope === "exact-test-command") {
+        button(runtimeActions, "Allow this test command for this job", "allow", undefined, pending.grantScope);
+      } else if (pending.grantScope === "publication-batch") {
+        button(runtimeActions, "Allow this reviewed publication checkpoint", "allow", undefined, pending.grantScope);
+      }
+    }
+    if (pending.canRecover === true) {
+      button(runtimeActions, "Deny and request safe recovery", "deny", undefined, undefined, true);
+    }
+    if (pending.sourceEditReview && job.mode === "fix-and-validate") {
+      const review = document.createElement("button");
+      review.type = "button";
+      review.textContent = "Review source-edit access";
+      review.disabled = runtimeBusy;
+      review.addEventListener("click", () => void reviewSourceEditAccess());
+      runtimeActions.append(review);
+    }
+    button(runtimeActions, "Deny", "deny");
+  } else {
+    pending.choices.forEach((choice, index) => {
+      button(runtimeChoices, choice, "answer", index);
+    });
+    if (pending.allowFreeform) {
+      button(runtimeActions, "Send answer", "answer");
+    }
+    button(runtimeActions, "Cancel question", "cancel");
+  }
+}
+
+function renderPermission(job, isActive) {
+  const pending = isActive ? job?.permissionRequest : null;
+  permissionPanel.hidden = !pending;
+  if (!pending) {
+    permissionSelection = null;
+    permissionAllowAllTools.checked = false;
+    return;
+  }
+  const key = `${dashboardInstanceId}:${job.id}:${pending.id}`;
+  if (permissionSelection?.key !== key) {
+    permissionDirectory.value = pending.scope?.requested ?? "";
+    permissionAllowAllTools.checked = false;
+    permissionMessage.textContent = "";
+    permissionEdited = false;
+  }
+  permissionSelection = { key, instanceId: dashboardInstanceId, jobId: job.id, requestId: pending.id, scope: pending.scope };
+  permissionHelper.textContent = runtimeHelperDirectory
+    ? `${pending.preflight ? "Pre-launch review: approve only a folder this job actually needs." : "The runtime supplied no structured denial scope; do not infer folder access is the cause."} FixLab helper: ${runtimeHelperDirectory}. Already granted for this job: ${(job.runtimeDirectoryGrants ?? []).join(", ") || "none"}. Repeating a grant cannot approve tools, URLs, or organization policy.`
+    : "";
+  permissionScope.hidden = !pending.scope || permissionEdited;
+  permissionScope.textContent = pending.scope
+    ? `Review: read/write access to ${pending.scope.directory} and its descendants for this job only. This approval is not retained after a dashboard restart.`
+    : "";
+  permissionApprove.hidden = !pending.scope || permissionEdited;
+  permissionApprove.textContent = pending.preflight ? "Grant this folder and start" : "Grant this folder and resume";
+  permissionRetryTools.textContent = pending.preflight
+    ? "Allow tools and start without adding folders" : "Allow tools and retry without adding folders";
+  const stopped = job.canReviewPermissions && job.status === "blocked";
+  permissionDirectory.disabled = permissionBusy || !stopped;
+  permissionReview.disabled = permissionBusy || !stopped;
+  permissionApprove.disabled = permissionBusy || !stopped;
+  permissionAllowAllTools.disabled = permissionBusy || !stopped;
+  permissionRetryTools.disabled = permissionBusy || !stopped || !permissionAllowAllTools.checked;
+}
+
+permissionAllowAllTools.addEventListener("change", () => renderPermission(activeJob, true));
+
+permissionDirectory.addEventListener("input", () => {
+  permissionEdited = true;
+  permissionApprove.hidden = true;
+  permissionScope.hidden = true;
+});
+
+async function submitPermission(action) {
+  const selection = permissionSelection;
+  if (!selection || permissionBusy) {
+    return;
+  }
+  const directory = action === "review-directory"
+    ? permissionDirectory.value
+    : selection.scope?.directory;
+  const allowAllTools = action !== "review-directory" && permissionAllowAllTools.checked;
+  if (action === "approve-tools" && !allowAllTools) {
+    return;
+  }
+  const toolConfirmation = allowAllTools
+    ? " Also allow all tool commands for the next executor only? Commands can change files and contact services without individual tool prompts. Organization policy, sign-in, publication consent and required checks remain separate. This does not add folder or URL access or approve production changes."
+    : " This does not approve tools, URLs, or production changes.";
+  if (action !== "review-directory" && !window.confirm(
+    (action === "approve-directory"
+      ? `Grant this job read/write access to ${directory} and its descendants, and resume its background executor?`
+      : "Retry this job with only its already-reviewed folder grants and no additional folders?") + toolConfirmation
+  )) {
+    return;
+  }
+  permissionBusy = true;
+  permissionDirectory.disabled = true;
+  permissionReview.disabled = true;
+  permissionApprove.disabled = true;
+  permissionAllowAllTools.disabled = true;
+  permissionRetryTools.disabled = true;
+  try {
+    const body = await fetchJson("/api/job/permissions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action,
+        instanceId: selection.instanceId,
+        jobId: selection.jobId,
+        requestId: selection.requestId,
+        directory,
+        confirmed: action !== "review-directory",
+        toolApprovalMode: allowAllTools ? "allow-all" : "ask",
+        allowAllConfirmed: allowAllTools
+      })
+    });
+    activeJob = body.job;
+    observedJobs.set(body.job.id, body.job);
+    renderJob(body.job, activeJob);
+    permissionMessage.textContent = action === "review-directory"
+      ? "Review the resolved folder above. Nothing has been authorized yet."
+      : "The scoped executor launch was requested. A successful grant is not proof that a command or validation passed.";
+  } catch (error) {
+    permissionMessage.textContent = error.message;
+  } finally {
+    permissionBusy = false;
+    renderPermission(activeJob, true);
+  }
+}
+
+permissionReview.addEventListener("click", () => void submitPermission("review-directory"));
+permissionApprove.addEventListener("click", () => void submitPermission("approve-directory"));
+permissionRetryTools.addEventListener("click", () => void submitPermission("approve-tools"));
 const retryLiveTestButton = document.createElement("button");
 retryLiveTestButton.id = "retry-live-test";
 retryLiveTestButton.type = "button";
 retryLiveTestButton.textContent = "Retry Playwright live test";
 retryLiveTestButton.hidden = true;
+const connectRetryLiveTestButton = document.createElement("button");
+connectRetryLiveTestButton.id = "connect-and-retry-live-test";
+connectRetryLiveTestButton.type = "button";
+connectRetryLiveTestButton.textContent =
+  "Connect Playwright, then retry live test";
+connectRetryLiveTestButton.hidden = true;
 const skipLiveTestButton = document.createElement("button");
 skipLiveTestButton.id = "skip-live-test";
 skipLiveTestButton.type = "button";
 skipLiveTestButton.className = "secondary";
 skipLiveTestButton.textContent = "Skip Playwright live test";
 skipLiveTestButton.hidden = true;
+const openManualLocalhostButton = document.createElement("button");
+openManualLocalhostButton.id = "open-manual-localhost";
+openManualLocalhostButton.type = "button";
+openManualLocalhostButton.textContent = "Open React localhost";
+openManualLocalhostButton.hidden = true;
+const passManualLocalhostButton = document.createElement("button");
+passManualLocalhostButton.id = "pass-manual-localhost";
+passManualLocalhostButton.type = "button";
+passManualLocalhostButton.textContent = "Passed";
+passManualLocalhostButton.hidden = true;
+const failManualLocalhostButton = document.createElement("button");
+failManualLocalhostButton.id = "fail-manual-localhost";
+failManualLocalhostButton.type = "button";
+failManualLocalhostButton.className = "secondary";
+failManualLocalhostButton.textContent = "Failed";
+failManualLocalhostButton.hidden = true;
 const approvePullRequestButton = document.createElement("button");
 approvePullRequestButton.id = "approve-pull-request";
 approvePullRequestButton.type = "button";
@@ -661,16 +1461,36 @@ dismissFailedJobButton.type = "button";
 dismissFailedJobButton.className = "secondary";
 dismissFailedJobButton.textContent = "Dismiss failed job and continue queue";
 dismissFailedJobButton.hidden = true;
+const cancelQueuedJobButton = document.createElement("button");
+cancelQueuedJobButton.id = "cancel-queued-job";
+cancelQueuedJobButton.type = "button";
+cancelQueuedJobButton.className = "secondary";
+cancelQueuedJobButton.textContent = "Remove from queue";
+cancelQueuedJobButton.hidden = true;
 jobInputSubmit.before(
+  openManualLocalhostButton,
+  passManualLocalhostButton,
+  failManualLocalhostButton,
   retryLiveTestButton,
+  connectRetryLiveTestButton,
   skipLiveTestButton,
   approvePullRequestButton,
-  dismissFailedJobButton
+  dismissFailedJobButton,
+  cancelQueuedJobButton
 );
 const playwrightStatus = document.querySelector("#playwright-status");
 const playwrightGuidance = document.querySelector("#playwright-guidance");
 const playwrightCheck = document.querySelector("#playwright-check");
 const playwrightConnect = document.querySelector("#playwright-connect");
+const playwrightTarget = document.querySelector("#playwright-target");
+let selectedAuthenticationReady = false;
+const frontendStatusBadge = document.querySelector("#frontend-status");
+const frontendGuidance = document.querySelector("#frontend-guidance");
+const frontendStart = document.querySelector("#frontend-start");
+const frontendStop = document.querySelector("#frontend-stop");
+const sessionsList = document.querySelector("#sessions-list");
+const sessionsMessage = document.querySelector("#sessions-message");
+const sessionsRefresh = document.querySelector("#sessions-refresh");
 const onboardingStatus = document.querySelector("#onboarding-status");
 const onboardingOrganization = document.querySelector(
   "#onboarding-organization"
@@ -710,10 +1530,584 @@ const metricStatuses = document.querySelector("#metric-statuses");
 let loadedWorkItems = [];
 let selectedScreenshots = [];
 let activeJob = null;
+const currentJobDialog = document.querySelector("#current-job-dialog");
+const currentJobFullscreen = document.querySelector("#current-job-fullscreen");
+const currentJobDetails = document.querySelector("#details-view");
+let previousJobView = null;
+
+currentJobFullscreen.addEventListener("click", () => {
+  if (!activeJob || currentJobDialog.open) {
+    return;
+  }
+  previousJobView = { selectedJobId, draftingConversation };
+  selectedJobId = activeJob.id;
+  draftingConversation = false;
+  document.querySelector("#current-job-fullscreen-content").append(currentJobDetails);
+  renderJob(activeJob, activeJob);
+  currentJobDialog.showModal();
+  void refreshPlaywrightEvidence();
+});
+document.querySelector("#current-job-fullscreen-close").addEventListener("click", () => currentJobDialog.close());
+currentJobDialog.addEventListener("close", () => {
+  document.querySelector("#details-group").append(currentJobDetails);
+  if (previousJobView) {
+    selectedJobId = previousJobView.selectedJobId;
+    draftingConversation = previousJobView.draftingConversation;
+    previousJobView = null;
+  }
+  renderJob(draftingConversation ? null : observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+  void refreshPlaywrightEvidence();
+  currentJobFullscreen.focus();
+});
 let selectedJobId = null;
+let pendingRetryAfterConnectJobId = null;
+let playwrightAuthenticationRunning = false;
 const observedJobs = new Map();
+const summaryButton = document.querySelector("#job-summary-open");
+const summaryDialog = document.querySelector("#job-summary-dialog");
+const summaryContent = document.querySelector("#job-summary-content");
+let summarySelection = null;
+let detailsDocumentSelection = null;
+
+function renderSummary() {
+  summaryContent.replaceChildren();
+  const job = summarySelection?.instanceId === dashboardInstanceId && summarySelection.repository === dashboardRepository
+    ? observedJobs.get(summarySelection.jobId) : null;
+  if (!job) {
+    summaryContent.textContent = "This job's evidence is unavailable or the dashboard changed. Close and reopen the summary for the selected job.";
+    return;
+  }
+  for (const section of jobSummarySections(job)) {
+    const heading = document.createElement("h3");
+    heading.textContent = section.heading;
+    const list = document.createElement("ul");
+    for (const line of section.lines) {
+      const item = document.createElement("li");
+      item.textContent = line;
+      list.append(item);
+    }
+    summaryContent.append(heading, list);
+  }
+  const links = relatedJobLinks(job);
+  const heading = document.createElement("h3");
+  heading.textContent = "Related work items and pull requests";
+  summaryContent.append(heading);
+  if (!links.length) {
+    const missing = document.createElement("p");
+    missing.textContent = "No work-item or pull-request links were recorded.";
+    summaryContent.append(missing);
+  }
+  for (const link of links) {
+    const paragraph = document.createElement("p");
+    const anchor = document.createElement("a");
+    anchor.href = link.url;
+    anchor.textContent = link.label;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    paragraph.append(anchor);
+    summaryContent.append(paragraph);
+  }
+}
+
+function openJobSummary(jobId) {
+  if (!observedJobs.has(jobId)) {return;}
+  selectJob(jobId);
+  summarySelection = { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId };
+  renderSummary();
+  if (!summaryDialog.open) {summaryDialog.showModal();}
+}
+summaryButton.addEventListener("click", () => {
+  if (!draftingConversation) {openJobSummary(selectedJobId);}
+});
+function documentEvidenceJob(job) {
+  const detail = job.engineeringSummary;
+  const gates = Array.isArray(job.validation?.gates) ? job.validation.gates : [];
+  const stages = { ...job.stages };
+  const append = (name, lines) => {
+    const recorded = stages[name] ?? {};
+    const values = [...lines, ...(recorded.message ? [`Recorded stage message: ${recorded.message}`] : [])];
+    const bounded = values.slice(0, 7).map((value) => {
+      const text = summaryText(value);
+      return text.length > 230 ? `${text.slice(0, 227)}...` : text;
+    });
+    if (values.length > bounded.length) {bounded.push("Additional recorded details omitted; review the job summary.");}
+    stages[name] = {
+      ...recorded,
+      message: bounded.join(" | ")
+    };
+  };
+  append("diagnosis", detail ? [
+    `Recorded engineering explanation source: ${summaryText(job.engineeringSummaryOrigin)}`,
+    `Problem: ${summaryText(detail.problem)}`,
+    `Expected behavior: ${summaryText(detail.expectedBehavior)}`,
+    `Actual behavior: ${summaryText(detail.actualBehavior)}`,
+    `Root cause: ${summaryText(detail.rootCause)}`
+  ] : ["Detailed engineering explanation was not recorded."]);
+  append("fix", detail ? [
+    `Code fix: ${summaryText(detail.codeFix)}`,
+    ...(Array.isArray(detail.changedFiles) ? detail.changedFiles.map((file) => `Changed file: ${summaryText(file)}`) : []),
+    `Commit reference: ${summaryText(detail.commit)}`
+  ] : ["Detailed code changes were not recorded."]);
+  append("review", detail ? [
+    ...(Array.isArray(detail.workarounds) ? detail.workarounds.map((item) => `Workaround: ${summaryText(item)}`) : []),
+    ...(Array.isArray(detail.risks) ? detail.risks.map((item) => `Risk: ${summaryText(item)}`) : []),
+    ...(Array.isArray(detail.regression) ? detail.regression.map((item) => `Regression: ${summaryText(item)}`) : [])
+  ] : []);
+  append("live-test", [
+    `Configured gate scope: ${summaryText(job.validation?.scope)}`,
+    ...(gates.length ? gates.map((gate) =>
+      `Gate ${summaryText(gate.id)}: ${summaryText(gate.status)} (${gate.required ? "required" : "optional or not applicable"})${gate.summary ? ` - ${summaryText(gate.summary)}` : ""}${gate.reason ? ` - ${summaryText(gate.reason)}` : ""}`)
+      : ["No executor-backed gate results recorded."])
+  ]);
+  return { ...job, stages };
+}
+
+function downloadJobDocument(jobId, kind) {
+  const job = observedJobs.get(jobId);
+  if (!job) {return;}
+  const evidence = documentEvidenceJob(job);
+  const file = kind === "tests" ? createTestCaseWorkbook(evidence) : createJobWordDocument(evidence, stageNames, kind);
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.${kind === "tests" ? "xlsx" : "docx"}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+document.querySelector("#job-report-download").addEventListener("click", () => {
+  if (summarySelection?.instanceId === dashboardInstanceId && summarySelection.repository === dashboardRepository) {
+    downloadJobDocument(summarySelection.jobId, "report");
+  }
+});
+for (const kind of ["spec", "tests"]) {
+  document.querySelector(`#job-${kind}-download`).addEventListener("click", () => {
+    if (detailsDocumentSelection?.instanceId === dashboardInstanceId &&
+        detailsDocumentSelection.repository === dashboardRepository) {
+      downloadJobDocument(detailsDocumentSelection.jobId, kind);
+    }
+  });
+}
+document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
+summaryDialog.addEventListener("close", () => {
+  summarySelection = null;
+  summaryContent.replaceChildren();
+  (document.querySelector("#jobs-dialog").open
+    ? document.querySelector("#jobs-close") : summaryButton).focus();
+});
+const auditButton = document.querySelector("#job-audit-open");
+const diagnosticsDownload = document.querySelector("#job-diagnostics-download");
+const auditDialog = document.querySelector("#job-audit-dialog");
+const auditEvents = document.querySelector("#job-audit-events");
+const auditNotice = document.querySelector("#job-audit-notice");
+const auditStatus = document.querySelector("#job-audit-status");
+let auditSelection = null;
+let auditRequest = 0;
+let auditRead = null;
+const auditLink = new URLSearchParams(window.location.search);
+let pendingAuditLink = auditLink.has("auditJobId");
+
+async function refreshAudit() {
+  if (!auditSelection || auditRead) {return;}
+  const selection = auditSelection;
+  const requestId = ++auditRequest;
+  const controller = new AbortController();
+  auditRead = controller;
+  const timeout = setTimeout(() => controller.abort(new Error("The audit read timed out. The next status refresh will retry.")), 10000);
+  try {
+    const body = await fetchJson(`/api/job/audit?jobId=${encodeURIComponent(selection.jobId)}&instanceId=${encodeURIComponent(selection.instanceId)}`,
+      { signal: controller.signal });
+    if (requestId !== auditRequest || auditSelection !== selection) {return;}
+    if (body.instanceId !== selection.instanceId || body.jobId !== selection.jobId) {
+      throw new Error("The audit response does not match the selected job and dashboard.");
+    }
+    auditNotice.textContent = body.notice;
+    auditStatus.textContent = body.events.length
+      ? `${body.events.length} retained events. ${body.dropped} older events omitted by the retention limit.`
+      : "No tool events were recorded for this job. Older jobs and non-SDK execution do not have a retroactive audit trail.";
+    auditEvents.replaceChildren();
+    for (const event of body.events) {
+      const item = document.createElement("li");
+      const heading = document.createElement("p");
+      heading.textContent = `${event.timestamp} | ${event.tool} | ${event.phase}: ${event.status}`;
+      item.append(heading);
+      const detail = document.createElement("p");
+      detail.textContent = event.command
+        ? `${event.command} (raw output omitted)`
+        : "Arguments and raw results omitted.";
+      item.append(detail);
+      for (const path of event.paths) {
+        const file = document.createElement("p");
+        const link = document.createElement("a");
+        const absolute = `${body.repository.replaceAll("\\", "/")}/${path.replaceAll("\\", "/")}`;
+        link.href = `vscode://file/${absolute.split("/").map(encodeURIComponent).join("/")}`;
+        link.textContent = path;
+        file.append(event.committedEdits ? "Confirmed file change: " : "Requested file path: ", link);
+        item.append(file);
+      }
+      auditEvents.append(item);
+    }
+  } catch (error) {
+    if (requestId === auditRequest && auditSelection === selection) {
+      auditEvents.replaceChildren();
+      auditStatus.textContent = error.message;
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (auditRead === controller) {auditRead = null;}
+  }
+}
+
+function openAudit(jobId, instanceId) {
+  auditRead?.abort();
+  auditRead = null;
+  auditSelection = { jobId, instanceId };
+  auditEvents.replaceChildren();
+  auditNotice.textContent = "Read-only recorded execution metadata. Opening this panel does not start or resume a job.";
+  auditStatus.textContent = "Loading the selected job's audit trail.";
+  if (!auditDialog.open) {auditDialog.showModal();}
+  void refreshAudit();
+}
+
+auditButton.addEventListener("click", () => {
+  if (!draftingConversation && observedJobs.has(selectedJobId)) {
+    openAudit(selectedJobId, dashboardInstanceId);
+  }
+});
+document.querySelector("#job-audit-close").addEventListener("click", () => auditDialog.close());
+auditDialog.addEventListener("close", () => {
+  auditRead?.abort();
+  auditRead = null;
+  auditSelection = null;
+  auditRequest += 1;
+  auditEvents.replaceChildren();
+  auditButton.focus();
+});
 const expandedJobIds = new Set();
 let renderedEvidenceJobId = null;
+let playwrightEvidenceRequestId = 0;
+let repositoryCatalog = [];
+let workspaceSignature = "";
+let memorySignature = "";
+let draftingConversation = false;
+const chatThread = document.querySelector("#chat-thread");
+const conversationPanel = document.querySelector("#chat-view");
+const conversationContent = document.querySelector("#conversation-content");
+const conversationCollapse = document.querySelector("#conversation-collapse");
+const conversationFullscreen = document.querySelector("#conversation-fullscreen");
+const conversationDialog = document.querySelector("#conversation-dialog");
+const conversationHome = conversationPanel.parentElement;
+let conversationReturnFocus = conversationFullscreen;
+
+function setConversationExpanded(expanded) {
+  conversationContent.hidden = !expanded;
+  conversationCollapse.setAttribute("aria-expanded", String(expanded));
+  conversationCollapse.textContent = expanded ? "Collapse conversation" : "Show conversation";
+  if (!expanded && conversationDialog.open) {
+    conversationReturnFocus = conversationCollapse;
+    conversationDialog.close();
+  }
+}
+
+conversationCollapse.addEventListener("click", () => {
+  setConversationExpanded(conversationContent.hidden);
+});
+conversationFullscreen.addEventListener("click", () => {
+  if (conversationDialog.open) {
+    conversationDialog.close();
+    return;
+  }
+  setConversationExpanded(true);
+  conversationReturnFocus = conversationFullscreen;
+  conversationDialog.append(conversationPanel);
+  conversationFullscreen.textContent = "Exit full screen";
+  conversationDialog.showModal();
+});
+conversationDialog.addEventListener("close", () => {
+  conversationHome.insertBefore(conversationPanel, document.querySelector("#workspace-tools"));
+  conversationFullscreen.textContent = "Expand conversation to full screen";
+  if (conversationReturnFocus.getClientRects().length) {
+    conversationReturnFocus.focus();
+  }
+});
+const conversationTitle = document.querySelector("#conversation-state-title");
+const conversationDetail = document.querySelector("#conversation-state-detail");
+const needsResponse = document.querySelector("#needs-response");
+const workspaceTools = document.querySelector("#workspace-tools");
+const navigationToggle = document.querySelector("#navigation-toggle");
+const repositorySidebar = document.querySelector(".repository-sidebar");
+
+function setNavigationExpanded(expanded) {
+  repositorySidebar.classList.toggle("navigation-open", expanded);
+  navigationToggle.setAttribute("aria-expanded", String(expanded));
+}
+
+navigationToggle.addEventListener("click", () => {
+  setNavigationExpanded(navigationToggle.getAttribute("aria-expanded") !== "true");
+});
+
+for (const panel of document.querySelectorAll("[data-area]")) {
+  document.getElementById(panel.dataset.area).append(panel);
+}
+document.querySelector("#chat-panels").append(document.querySelector("#new-job-panel"));
+document.querySelector("#details-view").prepend(queuePanel);
+chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel);
+
+export function openWorkspaceSection(id) {
+  if (id === "queue-panel") {
+    const dialog = document.querySelector("#jobs-dialog");
+    document.querySelector("#jobs-dialog-content").append(queuePanel);
+    if (!dialog.open) {dialog.showModal();}
+    setNavigationExpanded(false);
+    return;
+  }
+  const section = document.getElementById(id);
+  if (!section) {
+    throw new Error(`Unknown workspace section: ${id}`);
+  }
+  if (conversationPanel.contains(section)) {
+    setConversationExpanded(true);
+  }
+  if (workspaceTools.contains(section)) {
+    workspaceTools.hidden = false;
+  }
+  for (let ancestor = section; ancestor; ancestor = ancestor.parentElement) {
+    if (ancestor instanceof HTMLDetailsElement) {
+      ancestor.open = true;
+    }
+  }
+  const navigationId = workspaceTools.contains(section)
+    ? id === "queue-panel" ? id : section.closest(".inspector-group")?.id
+    : "chat-view";
+  for (const button of document.querySelectorAll(".workspace-navigation [data-open]")) {
+    if (button.dataset.open === navigationId) {
+      button.setAttribute("aria-current", "page");
+    } else {
+      button.removeAttribute("aria-current");
+    }
+  }
+  if (window.matchMedia("(max-width: 760px)").matches) {
+    setNavigationExpanded(false);
+  }
+  const focusTarget = section instanceof HTMLDetailsElement
+    ? section.querySelector(":scope > summary") : section;
+  if (focusTarget.tabIndex < 0 && !focusTarget.hasAttribute("tabindex")) {
+    focusTarget.setAttribute("tabindex", "-1");
+  }
+  focusTarget.focus({ preventScroll: true });
+  section.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+document.querySelector("#jobs-close").addEventListener("click", () => document.querySelector("#jobs-dialog").close());
+document.querySelector("#jobs-dialog").addEventListener("close", () => {
+  currentJobDetails.prepend(queuePanel);
+  document.querySelector('[data-open="queue-panel"]').focus();
+});
+document.querySelector("#close-workspace-tools").addEventListener("click", () => {
+  workspaceTools.hidden = true;
+  for (const group of workspaceTools.querySelectorAll(".inspector-group")) {
+    group.open = false;
+  }
+  openWorkspaceSection("chat-view");
+  requestInput.focus();
+});
+document.querySelector("#welcome-add-repository").addEventListener("click", () => {
+  document.querySelector("#add-local-repository").click();
+});
+document.querySelector("#add-local-repository").addEventListener("click", () => {
+  setNavigationExpanded(false);
+});
+document.querySelectorAll("[data-open]").forEach((button) => {
+  button.addEventListener("click", () => openWorkspaceSection(button.dataset.open));
+});
+document.querySelector("#new-conversation").addEventListener("click", () => {
+  jobSubmissionError = "";
+  pendingWatcherHandoff = null;
+  document.querySelector("#watcher-handoff-notice").hidden = true;
+  draftingConversation = true;
+  renderJob(null, activeJob);
+  openWorkspaceSection("new-job-panel");
+  requestInput.focus();
+});
+document.querySelectorAll("[data-suggestion]").forEach((button) => {
+  button.addEventListener("click", () => {
+    requestInput.value = button.dataset.suggestion === "browser"
+      ? "Validate this browser workflow: "
+      : "Investigate this bug: ";
+    form.elements.mode.value = button.dataset.suggestion === "browser"
+      ? "playwright-only" : "fix-and-validate";
+    openWorkspaceSection("new-job-panel");
+    requestInput.focus();
+  });
+});
+needsResponse.addEventListener("click", () => {
+  const panel = [runtimePanel, permissionPanel, jobInputPanel].find((element) => !element.hidden);
+  if (panel) {
+    openWorkspaceSection("chat-view");
+    panel.scrollIntoView({ behavior: "smooth", block: "center" });
+    panel.querySelector("button:not([hidden]):not(:disabled), textarea:not([hidden])")?.focus();
+  }
+});
+
+function renderRepositoryCatalog() {
+  const list = document.querySelector("#repository-list");
+  list.replaceChildren();
+  const repositories = new Map();
+  for (const entry of repositoryCatalog) {
+    if (!repositories.has(entry.repository) || entry.id === dashboardInstanceId) {
+      repositories.set(entry.repository, entry);
+    }
+  }
+  for (const entry of [...repositories.values()].sort((a, b) =>
+    Number(b.id === dashboardInstanceId) - Number(a.id === dashboardInstanceId))) {
+    const url = new URL(entry.url);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" ||
+        !url.port || url.pathname !== "/" || url.username || url.password || url.search || url.hash) {
+      throw new Error("A registered repository has an invalid local dashboard URL.");
+    }
+    const link = document.createElement("a");
+    link.href = url.href;
+    link.className = "repository-link";
+    link.title = entry.repository;
+    if (entry.id === dashboardInstanceId) {
+      link.setAttribute("aria-current", "page");
+    }
+    const name = document.createElement("strong");
+    name.textContent = entry.repository.split(/[\\/]/u).filter(Boolean).pop();
+    const status = document.createElement("small");
+    status.textContent = entry.id === dashboardInstanceId ? "Current workspace" : entry.status;
+    link.append(name, status);
+    list.append(link);
+  }
+}
+
+async function refreshRepositories() {
+  const button = document.querySelector("#repositories-refresh");
+  const message = document.querySelector("#repositories-message");
+  button.disabled = true;
+  try {
+    const body = await fetchJson("/api/repositories");
+    repositoryCatalog = body.repositories;
+    renderRepositoryCatalog();
+    message.textContent = body.unavailableCount
+      ? `Local dashboards only. ${body.unavailableCount} unavailable registration(s); no repository scan or model calls.`
+      : "";
+  } catch (error) {
+    message.textContent = `Repository list unavailable: ${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+document.querySelector("#repositories-refresh").addEventListener("click", refreshRepositories);
+
+function renderConversation(job, isActive) {
+  document.querySelector("#chat-welcome").hidden = Boolean(job);
+  document.querySelector("#conversation-state").hidden = !job;
+  const pending = isActive ? job?.runtimeRequests?.[0] : null;
+  const waiting = Boolean(pending || (isActive && (job?.permissionRequest ||
+    job?.status === "blocked" || job?.status === "failed")));
+  document.querySelector("#conversation-state").classList.toggle("waiting", waiting);
+  needsResponse.hidden = !waiting;
+  needsResponse.textContent = pending?.kind === "question"
+    ? "Choose next step"
+    : pending?.kind === "permission" ? "Review permission" : "Review and respond";
+  if (!job) {
+    conversationTitle.textContent = "Ready when you are";
+    conversationDetail.textContent = "Describe an outcome. Run options control the mode and environment; nothing runs until you send it.";
+  } else if (pending) {
+    conversationTitle.textContent = pending.kind === "permission" ? "Waiting for your permission" : "Waiting for your answer";
+    conversationDetail.textContent = pending.kind === "question"
+      ? pending.details
+      : `${pending.title}. Next step: review the exact request below, then allow or deny it. No execution is progressing while this decision is pending.`;
+  } else if (job.permissionRequest) {
+    conversationTitle.textContent = "Access review required";
+    conversationDetail.textContent = "The executor is paused. Review the exact folder scope; no access has been granted.";
+  } else if (job.browserBlocker) {
+    conversationTitle.textContent = "Browser launch blocked; no retry running";
+    conversationDetail.textContent = job.browserBlocker.message;
+  } else {
+    conversationTitle.textContent = {
+      running: "Working on your request",
+      blocked: "Paused until you choose to continue",
+      failed: "Stopped with a reported failure",
+      passed: "Run passed its required gates",
+      queued: "Waiting in the queue",
+      held: "On hold",
+      cancelled: "Cancelled"
+    }[job.status] ?? job.status;
+    const stage = Object.entries(job.stages ?? {}).find(([, value]) =>
+      ["running", "blocked", "failed"].includes(value.status));
+    conversationDetail.textContent = job.error || stage?.[1].message ||
+      (job.status === "running"
+        ? "Progress below comes from this job's evidence, not additional AI polling."
+        : "Selecting saved work does not run it. Use an explicit lifecycle action to continue.");
+  }
+  const messages = [
+    ...(job ? [{ role: "You", message: job.request }] : []),
+    ...(job?.activity ?? []).slice(-20).map((entry) => ({
+      role: "FixLab", message: entry.message, stage: entry.stage
+    }))
+  ];
+  const signature = JSON.stringify([job?.id, messages]);
+  if (signature !== workspaceSignature) {
+    workspaceSignature = signature;
+    chatThread.replaceChildren();
+    for (const entry of messages) {
+      const article = document.createElement("article");
+      article.className = `chat-message ${entry.role === "You" ? "user-message" : "assistant-message"}`;
+      const name = document.createElement("strong");
+      name.textContent = entry.stage ? `${entry.role} / ${entry.stage}` : entry.role;
+      const message = document.createElement("p");
+      message.textContent = entry.message;
+      article.append(name, message);
+      chatThread.append(article);
+    }
+  }
+}
+
+function renderRepositoryMemory() {
+  const jobs = [...observedJobs.values()].filter((job) =>
+    !["queued", "running", "holding"].includes(job.status)).slice(0, 20);
+  const signature = JSON.stringify(jobs.map((job) => [job.id, job.request, job.status, job.stages]));
+  if (signature === memorySignature) {
+    return;
+  }
+  memorySignature = signature;
+  const list = document.querySelector("#repository-memory-list");
+  const conversations = document.querySelector("#sidebar-conversations");
+  list.replaceChildren();
+  conversations.replaceChildren();
+  document.querySelector("#repository-memory-empty").hidden = jobs.length > 0;
+  for (const job of jobs) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "memory-entry";
+    const title = document.createElement("strong");
+    title.textContent = job.request;
+    const result = document.createElement("span");
+    const completed = Object.values(job.stages ?? {}).filter((stage) => stage.status === "passed").length;
+    result.textContent = `${job.status} / ${completed} passed stage(s)${job.targetEnvironment ? ` / ${job.targetEnvironment}` : ""}`;
+    button.append(title, result);
+    button.addEventListener("click", () => {
+      selectJob(job.id);
+      openWorkspaceSection("chat-view");
+    });
+    item.append(button);
+    list.append(item);
+    if (conversations.childElementCount < 6) {
+      const recent = document.createElement("button");
+      recent.type = "button";
+      recent.className = "recent-conversation";
+      recent.textContent = job.request;
+      recent.title = `${job.status}: ${job.request}`;
+      recent.addEventListener("click", () => {
+        selectJob(job.id);
+        openWorkspaceSection("chat-view");
+      });
+      conversations.append(recent);
+    }
+  }
+}
 
 const maxScreenshots = 5;
 const maxScreenshotBytes = 2 * 1024 * 1024;
@@ -746,14 +2140,75 @@ function formatDuration(milliseconds) {
 }
 
 function renderReadiness(readiness) {
+  repositoryReadiness = readiness;
+  dashboardRepository = readiness.repository;
+  const selectedTarget = activeJob
+    ? activeJob.browserTarget || "local" : playwrightTarget.value || "local";
+  playwrightTarget.replaceChildren(
+    new Option("Local application", "local"),
+    ...(readiness.browserTargets ?? []).map(target => {
+      const option = new Option(`${target.id} (${target.environment.toUpperCase()})`, target.id);
+      option.dataset.environment = target.environment;
+      return option;
+    })
+  );
+  playwrightTarget.value = [...playwrightTarget.options].some(option => option.value === selectedTarget)
+    ? selectedTarget : "local";
+  if (playwrightTarget.value !== selectedTarget) { selectedAuthenticationReady = false; }
+  document.querySelector("#workspace-title").textContent = readiness.profileName || "FixLab";
   document.querySelector("#workspace-repository").textContent = readiness.repository;
-  const sidebarRepository = document.querySelector("#sidebar-repository");
-  sidebarRepository.textContent = readiness.profileName || readiness.repository;
-  sidebarRepository.title = readiness.repository;
-  const ready = readiness.repositoryReady && readiness.profileReady;
+  const explicitLive = form.querySelector('[name="manualLocalhostTest"]').checked ||
+    form.querySelector('[name="runAllUiScenarios"]').checked;
+  const draftOnly = readiness.draftOnlyReady && !explicitLive &&
+    form.querySelector('[name="mode"]:checked')?.value === "fix-and-validate" &&
+    (form.querySelector('[name="deferValidation"]').checked || readiness.draftCodeReady === true);
+  const hostedSelected = form.querySelector('[name="mode"]:checked')?.value === "playwright-only" &&
+    playwrightTarget.value !== "local";
+  const hostedReady = hostedSelected && selectedAuthenticationReady && readiness.configurationReady;
+  const ready = readiness.repositoryReady && (hostedSelected ? hostedReady : readiness.profileReady || draftOnly);
+  const authenticationPending = readiness.configurationReady === true && !readiness.profileReady && !hostedReady;
+  const apiOnly = readiness.playwrightMode === "api";
+  const unitTestsOnly = readiness.unitTestsOnly === true;
+  const noUi = apiOnly || unitTestsOnly;
+  postUiBlocked = noUi || hostedSelected;
+  for (const name of ["prestartFrontend", "manualLocalhostTest", "recordPlaywrightVideo", "runAllUiScenarios"]) {
+    const input = document.querySelector(`[name="${name}"]`);
+    if (input) {
+      const unavailable = noUi || (hostedSelected && name !== "recordPlaywrightVideo");
+      input.disabled = unavailable;
+      if (unavailable) { input.checked = false; }
+    }
+  }
+  const mutationSelect = document.querySelector('[name="testMutationMode"]');
+  if (mutationSelect) {
+    mutationSelect.disabled = unitTestsOnly;
+    if (unitTestsOnly) { mutationSelect.value = ""; }
+    if (hostedSelected && mutationSelect.value === "intercepted") { mutationSelect.value = "none"; }
+  }
+  const browserOnlyMode = document.querySelector('[name="mode"][value="playwright-only"]');
+  if (browserOnlyMode) {
+    browserOnlyMode.disabled = unitTestsOnly;
+    if (unitTestsOnly && browserOnlyMode.checked) {
+      browserOnlyMode.checked = false;
+      document.querySelector('[name="mode"][value="fix-and-validate"]').checked = true;
+    }
+  }
+  const interceptedOption = mutationSelect?.querySelector('option[value="intercepted"]');
+  if (interceptedOption) { interceptedOption.disabled = apiOnly || hostedSelected; }
+  if (apiOnly && mutationSelect?.value === "intercepted") {
+    mutationSelect.value = "";
+  }
+  document.querySelector("#welcome-add-repository").hidden = ready || authenticationPending;
+  document.querySelector("#welcome-guidance").textContent = authenticationPending
+    ? "Use Connect Playwright to complete the configured sign-in before live validation."
+    : ready
+    ? `Describe a bug, change, or ${unitTestsOnly ? "local unit-test" : apiOnly ? "API" : "browser"} check.`
+    : "Set up a repository to get started.";
   readinessElement.className = `readiness ${ready ? "ready" : "blocked"}`;
-  readinessElement.textContent = ready
-    ? `Ready: ${readiness.profileName || readiness.repository}`
+  readinessElement.textContent = authenticationPending
+    ? ready ? "Ready for draft work; sign-in required for live validation" : "Sign-in required for live validation"
+    : ready
+    ? "Ready"
     : `Not ready: ${readiness.error}`;
   startButton.disabled = !ready || submittingJob || importingTestCases;
   const selectedEnvironment = targetEnvironmentSelect.value;
@@ -774,22 +2229,35 @@ function renderReadiness(readiness) {
   ) {
     targetEnvironmentSelect.value = selectedEnvironment;
   }
-  const selectedTarget = browserTargetSelect.value;
-  browserTargets = readiness.browserTargets ?? [];
-  browserTargetSelect.replaceChildren(
-    new Option("Match supplied test URL (otherwise local)", ""),
-    new Option("Local frontend", "local"),
-    ...browserTargets.map((target) => new Option(
-      `${target.environment.toUpperCase()} live site (${new URL(target.url).hostname}; ${target.writeMode === "approved-write" ? "updates allowed" : "read-only"})`, target.id
-    ))
-  );
-  if (selectedTarget && selectedTarget !== "local" &&
-      !browserTargets.some((target) => target.id === selectedTarget)) {
-    const unavailable = new Option("Previously selected live site is no longer configured", selectedTarget);
-    unavailable.disabled = true;
-    browserTargetSelect.add(unavailable);
+  updatePostRequestsOption();
+}
+
+function renderRuntime(runtime) {
+  postRuntimeAvailable = runtime?.name === "copilot";
+  runtimeHelperDirectory = runtime?.helperDirectory ?? "";
+  const supported = runtime?.supportsModelSelection === true;
+  document.querySelector("#input-budget-visibility").hidden = !supported;
+  document.querySelector("#input-budget-control").hidden = !supported || !budgetToggle.checked;
+  document.querySelector("#input-token-limit").disabled = !supported;
+  modelControl.hidden = !supported;
+  modelSelect.disabled = !supported;
+  if (!supported) {
+    modelSelect.value = "";
+    modelConfigured = false;
+    modelSelectionExplicit = false;
+    useModelPreference.checked = false;
+    useModelPreference.disabled = true;
+    taskTypeSelect.disabled = true;
+    return;
   }
-  browserTargetSelect.value = selectedTarget;
+  if (!modelConfigured) {
+    const defaultModel = runtime.defaultModel ?? "";
+    if (![...modelSelect.options].some((option) => option.value === defaultModel)) {
+      modelSelect.add(new Option(defaultModel, defaultModel));
+    }
+    modelSelect.value = defaultModel;
+    modelConfigured = true;
+  }
 }
 
 function labelTestEvidence(value) {
@@ -810,8 +2278,8 @@ async function refreshOnboarding() {
     onboardingStatus.className = `badge ${configured ? "passed" : "blocked"}`;
     onboardingStatus.textContent = configured ? "Configured" : "Required";
     onboardingMessage.textContent = configured
-      ? "Numeric Azure DevOps bug IDs can be loaded."
-      : "Enter the organization and project to enable numeric bug loading.";
+      ? "Numeric Azure DevOps work item IDs can be loaded."
+      : "Enter the organization and project to enable numeric work item loading.";
   } catch (error) {
     onboardingStatus.className = "badge blocked";
     onboardingStatus.textContent = "Unavailable";
@@ -839,25 +2307,63 @@ function inferActiveStageFromLogs(logs = []) {
 }
 
 function renderJob(job, currentActiveJob = job) {
-  renderConversation(composingNewConversation ? null : job);
+  if (job && job.id === currentActiveJob?.id && job.workspace?.jobId === job.id && job.workspace.url) {
+    const workspace = new URL(job.workspace.url);
+    if (workspace.protocol === "http:" && workspace.hostname === "127.0.0.1" &&
+        workspace.origin !== window.location.origin) {
+      window.location.assign(workspace.origin);
+      return;
+    }
+  }
+  summaryButton.disabled = !job;
+  detailsDocumentSelection = job?.id
+    ? { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId: job.id } : null;
+  document.querySelector("#job-detail-document-context").textContent = job
+    ? `Drafts for: ${job.request || "Selected job"}` : "Select a job to download drafts.";
+  for (const kind of ["spec", "tests"]) {
+    document.querySelector(`#job-${kind}-download`).disabled = !job?.id;
+  }
+  auditButton.disabled = !job;
+  auditButton.hidden = !job;
+  diagnosticsDownload.hidden = !job?.diagnosticsCaptured;
+  if (job?.diagnosticsCaptured) {
+    diagnosticsDownload.href = `/api/job/diagnostics?jobId=${encodeURIComponent(job.id)}&instanceId=${encodeURIComponent(dashboardInstanceId)}`;
+  } else {
+    diagnosticsDownload.removeAttribute("href");
+  }
+  if (summaryDialog.open) {renderSummary();}
+  currentJobFullscreen.disabled = !currentActiveJob;
+  currentJobFullscreen.hidden = !currentActiveJob;
+  const currentJobTitle = document.querySelector("#current-job-dialog-title");
+  currentJobTitle.textContent = currentActiveJob
+    ? `Current job: ${currentActiveJob.request}` : "No current job";
+  currentJobTitle.title = currentJobTitle.textContent;
   const running = job?.status === "running";
   const isActive = Boolean(job?.id && job.id === currentActiveJob?.id);
+  renderBudget(job, isActive);
+  renderFileAccess(job, isActive);
+  renderWorkspaceRecovery(job, isActive);
+  renderDirtyWork(job, isActive);
   const activeNeedsQueue =
     currentActiveJob &&
     ["running", "blocked", "failed"].includes(currentActiveJob.status);
+  document.querySelector(".composer-heading span").textContent = activeNeedsQueue
+    ? "Queues a new job"
+    : "New job";
   startButton.disabled = readinessElement.classList.contains("blocked") || submittingJob || importingTestCases;
   startButton.textContent =
     activeNeedsQueue
       ? "Add to queue"
       : "Start job";
+  renderComposerQuestion(job, isActive);
   const lastActivityAge =
     running && job?.lastActivityAt
       ? Date.now() - Date.parse(job.lastActivityAt)
       : null;
   jobStatusElement.textContent = job
-    ? `${job.status} · ${job.requestType} · ${
+    ? `${job.runtimeRequests?.length ? "waiting for your response" : job.status} · ${job.requestType}${job.model ? ` · ${job.model}` : ""} · ${
         job.targetEnvironment || "profile default"
-      } · ${formatDuration(job.durationMs)}${
+      }${job.sharedWorkspace ? ` · shared: ${job.sharedWorkspace.branch}` : ""} · ${formatDuration(job.durationMs)}${
         lastActivityAge === null
           ? ""
           : ` · last output ${formatDuration(lastActivityAge)} ago`
@@ -899,7 +2405,7 @@ function renderJob(job, currentActiveJob = job) {
   const evidenceKey = job ? `${job.id}:${job.browserAttempt ?? 0}` : null;
   if (renderedEvidenceJobId !== evidenceKey) {
     renderedEvidenceJobId = evidenceKey;
-    evidenceRequest += 1;
+    playwrightEvidenceRequestId += 1;
     playwrightEvidenceTitle.textContent =
       `${bugIdentity} · Playwright evidence`;
     playwrightEvidenceGuidance.textContent = job?.id
@@ -950,6 +2456,39 @@ function renderJob(job, currentActiveJob = job) {
     message.textContent = escapeText(stage.message) || "Waiting";
     card.append(heading, message);
     stagesElement.append(card);
+  }
+
+  const validation = job?.validation;
+  validationControls.hidden = !job || job.id !== activeJob?.id || !["passed", "blocked", "failed"].includes(job.status);
+  const savedSelection = validationSelection.value;
+  validationSelection.replaceChildren();
+  const selections = [["all", "All configured checks"], ["tests", "Tests only"], ["builds", "Builds only"],
+    ...(validation?.gates ?? []).map((gate) => [`gate:${gate.id}`, `Gate: ${gate.id}`]),
+    ...[...new Set((validation?.gates ?? []).map((gate) => gate.stage).filter(Boolean))].map((stage) => [`stage:${stage}`, `Stage: ${stage}`])];
+  for (const [value, label] of selections) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    validationSelection.append(option);
+  }
+  if (selections.some(([value]) => value === savedSelection)) {validationSelection.value = savedSelection;}
+  validationPanel.hidden = !validation;
+  validationSummary.textContent = validation?.message ?? "";
+  validationGatesElement.replaceChildren();
+  for (const gate of validation?.gates ?? []) {
+    const card = document.createElement("article");
+    card.className = `stage ${gate.status === "not-applicable" ? "skipped" : gate.status}`;
+    const heading = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = gate.liveTestPhase === "synthetic" ? "1. Synthetic checks"
+      : gate.liveTestPhase === "business-write" ? "2. DEV business-write checks" : gate.id;
+    const status = document.createElement("span");
+    status.textContent = gate.status === "not-applicable" ? "Not applicable" : gate.status;
+    heading.append(title, status);
+    const reason = document.createElement("p");
+    reason.textContent = gate.reason ?? (gate.required === false ? "Not required by the reviewed policy." : "Required validation gate.");
+    card.append(heading, reason);
+    validationGatesElement.append(card);
   }
 
   bugResultsElement.replaceChildren();
@@ -1017,32 +2556,83 @@ function renderJob(job, currentActiveJob = job) {
   logsElement.textContent =
     logLines?.length > 0 ? logLines.join("\n") : "No job output yet.";
   logsElement.scrollTop = logsElement.scrollHeight;
-  formError.textContent = composingNewConversation ? "" : job?.error ?? "";
+  formError.textContent = jobSubmissionError || (draftingConversation ? "" : job?.error ?? "");
 
-  const canResume = isActive && Boolean(job?.canResume);
-  const canComment = isActive && Boolean(job?.canComment);
+  renderPermission(job, isActive);
+  renderRuntimeRequest(job, isActive);
+  const canResume = isActive && Boolean(job?.canResume) && !job?.permissionRequest && !job?.workspaceReview;
+  const canComment = isActive && Boolean(job?.canComment) && !job?.permissionRequest;
   const canRetryLiveTest =
     canResume &&
     job?.status === "blocked" &&
     job?.stages?.["live-test"]?.status === "blocked" &&
-    !job?.holdForManualLiveTest;
+    !job?.manualLocalhostPending;
+  const postPrLiveReviewPending = canRetryLiveTest &&
+    job?.workflow?.mode === "efficient" && job?.workflow?.publication === "draft" &&
+    job?.stages?.pr?.status === "passed" &&
+    job?.mode === "fix-and-validate" && !job?.runAllUiScenarios &&
+    !job?.skipLiveTests && !job?.deferValidation &&
+    !job?.testEvidence?.unitTestsOnly && !job?.testEvidence?.productionDatabaseReadOnly;
+  const canConfirmManualLocalhost =
+    canResume &&
+    job?.status === "blocked" &&
+    job?.manualLocalhostPending &&
+    job?.stages?.["live-test"]?.status === "blocked";
   const canApprovePullRequest =
     canResume &&
     job?.pullRequestReadiness?.status === "approval-required";
   const canDismissFailedJob =
-    canResume && job?.status === "failed";
-  jobInputPanel.hidden = composingNewConversation || !(canResume || canComment);
-  document.querySelector("#branch-recovery-plan").hidden =
-    !(canResume && job?.branchSyncIssue === "uncommitted");
+    isActive && Boolean(job?.canDismiss ?? job?.canResume) &&
+    ["failed", "blocked"].includes(job?.status);
+  const dismissOnly = canDismissFailedJob && !canResume && !canComment;
+  dismissFailedJobButton.textContent =
+    job?.status === "blocked"
+      ? "Dismiss blocked job and continue queue"
+      : "Dismiss failed job and continue queue";
+  const canCancelQueuedJob =
+    !isActive && job?.status === "queued";
+  const canHoldJob =
+    Boolean(job?.id) && !job?.permissionRequest &&
+    ((isActive && ["running", "blocked", "failed"].includes(job.status)) ||
+      (!isActive && job.status === "queued"));
+  const canResumeHeldJob = !isActive && job?.status === "held";
+  const canRestartJob =
+    Boolean(job?.id) &&
+    ["passed", "failed", "blocked", "cancelled"].includes(job.status) &&
+    !(isActive && running);
+  holdJobButton.hidden = !canHoldJob;
+  holdJobButton.disabled = !canHoldJob;
+  resumeHeldJobButton.hidden = !canResumeHeldJob;
+  resumeHeldJobButton.disabled = !canResumeHeldJob;
+  restartJobButton.hidden = !canRestartJob;
+  restartJobButton.disabled = !canRestartJob;
+  jobInputPanel.hidden = Boolean(job?.workspaceReview) ||
+    !(canResume || canComment || canCancelQueuedJob || canDismissFailedJob);
   jobInputSubmit.disabled = !(canResume || canComment);
+  jobInputSubmit.hidden = canCancelQueuedJob || canConfirmManualLocalhost || dismissOnly;
+  jobInputAction.hidden = canCancelQueuedJob || canConfirmManualLocalhost || dismissOnly;
+  jobInputActionLabel.hidden =
+    canCancelQueuedJob || canConfirmManualLocalhost || dismissOnly;
+  jobInputDetails.hidden = canCancelQueuedJob || canConfirmManualLocalhost || dismissOnly;
+  jobInputDetailsLabel.hidden =
+    canCancelQueuedJob || canConfirmManualLocalhost || dismissOnly;
+  openManualLocalhostButton.hidden = !canConfirmManualLocalhost;
+  openManualLocalhostButton.disabled = !canConfirmManualLocalhost;
+  passManualLocalhostButton.hidden = !canConfirmManualLocalhost;
+  passManualLocalhostButton.disabled = !canConfirmManualLocalhost;
+  failManualLocalhostButton.hidden = !canConfirmManualLocalhost;
+  failManualLocalhostButton.disabled = !canConfirmManualLocalhost;
   retryLiveTestButton.hidden = !canRetryLiveTest;
-  retryLiveTestButton.disabled = !canRetryLiveTest;
+  connectRetryLiveTestButton.hidden = !canRetryLiveTest;
+  updateLiveTestRetryAvailability();
   skipLiveTestButton.hidden = !canRetryLiveTest;
   skipLiveTestButton.disabled = !canRetryLiveTest;
   approvePullRequestButton.hidden = !canApprovePullRequest;
   approvePullRequestButton.disabled = !canApprovePullRequest;
   dismissFailedJobButton.hidden = !canDismissFailedJob;
   dismissFailedJobButton.disabled = !canDismissFailedJob;
+  cancelQueuedJobButton.hidden = !canCancelQueuedJob;
+  cancelQueuedJobButton.disabled = !canCancelQueuedJob;
   jobInputCount.textContent = job
     ? `${job.inputCount} update(s) · ${job.pendingInputCount} pending`
     : "";
@@ -1064,11 +2654,13 @@ function renderJob(job, currentActiveJob = job) {
       jobInputGuidance.textContent =
         canApprovePullRequest
           ? "All required validation gates passed. Explicit approval is required before FixLab creates or updates the pull request."
-          : job?.holdForManualLiveTest &&
+          : job?.manualLocalhostPending &&
               job?.stages?.["live-test"]?.status === "blocked"
-            ? `Automated Playwright is complete. Test the local application at ${job.manualLiveTestUrl || "the profile-defined URL"}, then select Continue and provide the manual result.`
+            ? `The React app is running at ${job.manualLocalhostUrl || "the profile-defined localhost URL"}. Validate it in the browser, then confirm Passed or Failed before FixLab closes the job.`
+          : postPrLiveReviewPending
+            ? "The draft PR is available for review. Run focused live tests on your developer machine if possible: choose Connect Playwright if sign-in is needed, then Retry. Otherwise choose Skip and review the PR with live validation explicitly unverified. Keep it draft until the required checks and review are complete."
           : job?.stages?.["live-test"]?.status === "blocked"
-          ? "The browser gate could not finish. Retry reuses saved authentication and runs only Playwright; Skip records the missing browser evidence and continues under repository PR policy."
+          ? "The browser gate could not finish. If authentication is needed, choose Connect Playwright, then retry: sign in in the Edge window and FixLab retries automatically. Retry reuses saved authentication and runs only Playwright; Skip records the missing browser evidence and continues under repository PR policy."
           : "Provide the missing authentication, safe data, approval, or manual result, then resume the same FixLab session.";
     } else if (job.status === "failed") {
       jobInputTitle.textContent = "Retry or correct this job";
@@ -1079,10 +2671,42 @@ function renderJob(job, currentActiveJob = job) {
       jobInputGuidance.textContent =
         "Continue this completed session with one focused addition. FixLab reuses its evidence, branch, and pull request.";
     }
+  } else if (dismissOnly) {
+    jobInputTitle.textContent = job.permissionRequest
+      ? "Permission-blocked job"
+      : "Stopped job";
+    jobInputGuidance.textContent = job.permissionRequest
+      ? "The executor has stopped. Review folder access above if appropriate, or dismiss this job as blocked and continue the queue without granting access or resuming it."
+      : "This stopped job cannot be resumed through the current dashboard. Dismiss it to preserve its outcome and continue the queue without resuming it.";
+  } else if (canCancelQueuedJob) {
+    jobInputTitle.textContent = "Remove waiting job";
+    jobInputGuidance.textContent =
+      "Removing this waiting job prevents it from starting, records it as cancelled in history, and deletes its queued screenshot artifacts.";
   }
+  renderConversation(job, isActive);
+}
+
+function updateLiveTestRetryAvailability() {
+  retryLiveTestButton.disabled =
+    retryLiveTestButton.hidden || playwrightAuthenticationRunning;
+  connectRetryLiveTestButton.disabled =
+    connectRetryLiveTestButton.hidden ||
+    playwrightAuthenticationRunning ||
+    Boolean(pendingRetryAfterConnectJobId);
+  const reason = playwrightAuthenticationRunning
+    ? "Finish sign-in and close its browser window before retrying the live test."
+    : "";
+  retryLiveTestButton.title = reason;
+  connectRetryLiveTestButton.title = reason;
 }
 
 function renderPlaywrightStatus(status) {
+  playwrightAuthenticationRunning = Boolean(status.running);
+  selectedAuthenticationReady = status.ready === true &&
+    (status.browserTarget ?? "local") === playwrightTarget.value;
+  playwrightTarget.disabled = Boolean(activeJob) || status.running;
+  if (repositoryReadiness) { renderReadiness(repositoryReadiness); }
+  updateLiveTestRetryAvailability();
   playwrightStatus.className = `badge ${
     status.running ? "running" : status.ready ? "passed" : "blocked"
   }`;
@@ -1096,43 +2720,206 @@ function renderPlaywrightStatus(status) {
         ? "Not connected"
         : "Not configured";
   playwrightConnect.disabled = status.running || !status.configured;
+  void resumeAfterConnect(status);
   const pathSummary = status.paths
     .map((entry) => `${entry.ready ? "ready" : "missing"}: ${entry.path}`)
     .join(" · ");
   playwrightGuidance.textContent =
-    status.error ||
-    status.lastResult?.message ||
-    pathSummary ||
-    "Add browserAutomation.authentication to the repository profile.";
+    status.running
+      ? "Authentication is still running. Finish sign-in and close its browser window if it stays open; live-test retries wait until the helper exits."
+      : status.error ||
+        status.lastResult?.message ||
+        pathSummary ||
+        "Add browserAutomation.authentication to the repository profile.";
 }
 
-function browserSelectionQuery() {
-  const id = browserTargetSelect.value ||
-    (!composingNewConversation ? activeJob?.browserTarget : "") || "local";
-  const target = browserTargets.find((entry) => entry.id === id);
-  return `?${new URLSearchParams({
-    browserTarget: id,
-    targetEnvironment: targetEnvironmentSelect.value || target?.environment ||
-      (!composingNewConversation ? activeJob?.targetEnvironment : "") || ""
-  })}`;
+async function resumeAfterConnect(status) {
+  if (!pendingRetryAfterConnectJobId || status.running) {
+    return;
+  }
+  const jobId = pendingRetryAfterConnectJobId;
+  const result = status.lastResult;
+  if (!result) {
+    return;
+  }
+  pendingRetryAfterConnectJobId = null;
+  if (!result.ok || !status.ready) {
+    formError.textContent = `${result.message} Authenticated browser readiness is unverified; the live test was not retried.`;
+    return;
+  }
+  if (activeJob?.id === jobId && activeJob.status === "blocked") {
+    await retryLiveTest();
+  }
 }
+
+function renderFrontendStatus(status) {
+  frontendStatusBadge.textContent = !status.configured
+    ? "Not configured"
+    : status.healthy
+      ? "Ready"
+      : status.running
+        ? "Starting…"
+        : "Stopped";
+  frontendStart.disabled =
+    !status.configured || status.running || status.healthy;
+  frontendStop.disabled = !status.running;
+  frontendGuidance.textContent = status.error
+    ? status.error
+    : status.healthy
+      ? `React is answering at ${status.healthUrl}. Playwright authentication and live tests reuse it.`
+      : status.running
+        ? "React is compiling. The first start can take several minutes; this updates automatically."
+        : status.lastResult && !status.lastResult.ok
+          ? status.lastResult.message
+          : "Start the profile-defined React frontend ahead of time so Playwright authentication and live tests reuse it instead of waiting for a cold compile.";
+}
+
+async function refreshFrontendStatus() {
+  try {
+    renderFrontendStatus(await fetchJson("/api/frontend/status"));
+  } catch (error) {
+    frontendGuidance.textContent = error.message;
+  }
+}
+
+async function startFrontend() {
+  try {
+    renderFrontendStatus(
+      await fetchJson("/api/frontend/start", { method: "POST" })
+    );
+  } catch (error) {
+    formError.textContent = error.message;
+    await refreshFrontendStatus();
+  }
+}
+
+frontendStart.addEventListener("click", () => {
+  formError.textContent = "";
+  frontendStart.disabled = true;
+  void startFrontend();
+});
+
+async function refreshSessions() {
+  try {
+    const body = await fetchJson("/api/sessions");
+    sessionsList.replaceChildren();
+    for (const session of body.sessions) {
+      const row = document.createElement("article");
+      const description = document.createElement("p");
+      description.className = "guidance";
+      description.textContent = session.available
+        ? `${session.id === body.ownerId ? "This dashboard" : "Other FixLab dashboard"} · ${session.id} · Job ${session.job?.id ?? "none"} (${session.job?.status ?? "not started"}) · React ${session.frontend.running ? `running (PID ${session.frontend.pid})` : "stopped"}`
+        : `Owner ${session.id} is unavailable: ${session.error}. No process will be stopped.`;
+      row.append(description);
+      if (session.available) {
+        const controls = document.createElement("div");
+        controls.className = "button-row";
+        const reconnect = document.createElement("a");
+        reconnect.href = session.url;
+        reconnect.textContent = "Reconnect to live dashboard";
+        controls.append(reconnect);
+        const actions = [
+          { label: "Resume job", action: "resume", resource: "job", enabled: session.job?.canResume || session.job?.running },
+          { label: "Stop agent", action: "stop", resource: "job", enabled: session.job?.running },
+          { label: "Start / resume React", action: "resume", resource: "frontend", enabled: !session.frontend.running },
+          { label: "Stop React", action: "stop", resource: "frontend", enabled: session.frontend.running },
+          { label: "Shutdown sessions", action: "shutdown", resource: "all", enabled: session.job?.running || session.frontend.running || session.authentication.running }
+        ];
+        for (const control of actions) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "secondary";
+          button.textContent = control.label;
+          button.disabled = !control.enabled;
+          button.addEventListener("click", async () => {
+            const destructive = control.action !== "resume";
+            if (destructive && !window.confirm(
+              `${control.label} for FixLab owner ${session.id} at ${session.url}, job ${session.job?.id ?? "none"}? Only this owner's processes will be stopped; saved job context remains resumable.`
+            )) {
+              return;
+            }
+            button.disabled = true;
+            try {
+              await fetchJson("/api/sessions/control", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  ownerId: session.id,
+                  jobId: session.job?.id ?? null,
+                  action: control.action,
+                  resource: control.resource,
+                  confirmed: destructive
+                })
+              });
+              sessionsMessage.textContent = `${control.label} accepted for owner ${session.id}.`;
+              await refreshSessions();
+              await refresh();
+              await refreshFrontendStatus();
+            } catch (error) {
+              sessionsMessage.textContent = error.message;
+              button.disabled = false;
+            }
+          });
+          controls.append(button);
+        }
+        row.append(controls);
+      }
+      sessionsList.append(row);
+    }
+  } catch (error) {
+    sessionsMessage.textContent = error.message;
+  }
+}
+
+sessionsRefresh.addEventListener("click", refreshSessions);
+
+frontendStop.addEventListener("click", async () => {
+  frontendStop.disabled = true;
+  try {
+    const owner = await fetchJson("/api/session");
+    if (!window.confirm(`Stop React owned by FixLab dashboard ${owner.id}? Only its frontend process tree will be stopped.`)) {
+      await refreshFrontendStatus();
+      return;
+    }
+    renderFrontendStatus(
+      await fetchJson("/api/frontend/stop", { method: "POST" })
+    );
+  } catch (error) {
+    formError.textContent = error.message;
+    await refreshFrontendStatus();
+  }
+});
 
 async function refreshPlaywrightStatus() {
   try {
-    renderPlaywrightStatus(await fetchJson(`/api/playwright/status${browserSelectionQuery()}`));
+    const selection = authenticationSelection();
+    const query = new URLSearchParams(selection);
+    renderPlaywrightStatus(await fetchJson(`/api/playwright/status?${query}`));
   } catch (error) {
     playwrightGuidance.textContent = error.message;
   }
 }
 
-let evidenceRequest = 0;
+function authenticationSelection() {
+  if (activeJob) {
+    return { browserTarget: activeJob.browserTarget || "local", targetEnvironment: activeJob.targetEnvironment || "" };
+  }
+  return { browserTarget: playwrightTarget.value,
+    targetEnvironment: playwrightTarget.selectedOptions[0]?.dataset.environment ?? "" };
+}
+
+async function connectPlaywright() {
+  const selection = authenticationSelection();
+  if (selection.browserTarget === "local") { await startFrontend(); }
+  return fetchJson("/api/playwright/connect", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...selection, instanceId: dashboardInstanceId, confirmed: true })
+  });
+}
+
 async function refreshPlaywrightEvidence() {
-  const sequence = ++evidenceRequest;
-  const jobId = composingNewConversation ? null : selectedJobId;
-  const repository = dashboardRepository;
-  const attempt = renderedEvidenceJobId;
-  const current = () => sequence === evidenceRequest && repository === dashboardRepository &&
-    jobId === (composingNewConversation ? null : selectedJobId) && attempt === renderedEvidenceJobId;
+  const requestId = ++playwrightEvidenceRequestId;
+  const jobId = selectedJobId ?? activeJob?.id;
   playwrightEvidenceRefresh.disabled = true;
   try {
     if (!jobId) {
@@ -1144,7 +2931,9 @@ async function refreshPlaywrightEvidence() {
     const body = await fetchJson(
       `/api/playwright/artifacts?jobId=${encodeURIComponent(jobId)}`
     );
-    if (!current()) { return; }
+    if (requestId !== playwrightEvidenceRequestId || jobId !== (selectedJobId ?? activeJob?.id)) {
+      return;
+    }
     playwrightEvidenceList.replaceChildren();
     playwrightEvidenceGuidance.textContent =
       body.artifacts.length > 0
@@ -1180,12 +2969,13 @@ async function refreshPlaywrightEvidence() {
       playwrightEvidenceList.append(item);
     }
   } catch (error) {
-    if (current()) {
-      playwrightEvidenceList.replaceChildren();
+    if (requestId === playwrightEvidenceRequestId && jobId === (selectedJobId ?? activeJob?.id)) {
       playwrightEvidenceGuidance.textContent = error.message;
     }
   } finally {
-    if (sequence === evidenceRequest) { playwrightEvidenceRefresh.disabled = false; }
+    if (requestId === playwrightEvidenceRequestId) {
+      playwrightEvidenceRefresh.disabled = false;
+    }
   }
 }
 
@@ -1224,7 +3014,7 @@ function rememberJob(job) {
 }
 
 function selectJob(jobId) {
-  composingNewConversation = false;
+  draftingConversation = false;
   selectedJobId = jobId;
   const selectedJob = observedJobs.get(jobId);
   if (selectedJob) {
@@ -1232,15 +3022,14 @@ function selectJob(jobId) {
   }
 }
 
-function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
-  heldJobs = held;
-  latestQueue = queue;
-  latestHistory = history;
-  queuedJobIds = new Set(queue.map((job) => job.id));
+let latestQueueSnapshot = [];
+let renderedQueueSignature = "";
+function renderQueue(currentJob, queue = [], held = [], history = []) {
+  latestQueueSnapshot = [currentJob, queue, held, history];
   const visibleIds = new Set([
     currentJob?.id,
     ...queue.map((job) => job.id),
-    ...heldJobs.map((job) => job.id),
+    ...held.map((job) => job.id),
     ...history.map((job) => job.id)
   ]);
   for (const jobId of observedJobs.keys()) {
@@ -1256,17 +3045,20 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
   for (const job of history) {
     rememberJob(job);
   }
-  for (const job of heldJobs) { rememberJob(job); }
+  for (const job of held) {
+    rememberJob(job);
+  }
   for (const job of queue) {
     observedJobs.set(job.id, queuedJobView({ ...observedJobs.get(job.id), ...job }));
   }
   const queuedIds = new Set(queue.map((job) => job.id));
+  const heldIds = new Set(held.map((job) => job.id));
   const recentJobs = [...observedJobs.values()]
     .filter(
       (job) =>
         job.id !== currentJob?.id &&
-        !heldJobs.some((heldJob) => heldJob.id === job.id) &&
-        !queuedIds.has(job.id)
+        !queuedIds.has(job.id) &&
+        !heldIds.has(job.id)
     )
     .reverse();
   const entries = [
@@ -1275,45 +3067,25 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
       job: observedJobs.get(job.id),
       label: `Waiting #${job.position}`
     })),
-    ...(!queueOnly ? heldJobs.map((job) => ({ job, label: "Held" })) : []),
-    ...(!queueOnly ? recentJobs.map((job) => ({ job, label: "Recent" })) : [])
+    ...held.map((job) => ({ job, label: "Held" })),
+    ...recentJobs.map((job) => ({ job, label: "Recent" }))
   ];
 
-  queuePanel.hidden = entries.length === 0;
-  document.querySelector("#jobs-empty").hidden = entries.length > 0;
-  document.querySelector("#jobs-empty").textContent = queueOnly
-    ? "No current or queued jobs."
-    : "No conversations yet. Start one from Chat.";
-  document.querySelector("#job-queue-empty").hidden = !queueOnly || queue.length > 0;
-  const nextSidebarSignature = JSON.stringify([
-    composingNewConversation ? null : selectedJobId,
-    entries.map(({ job }) => [job.id, job.request, job.status])
-  ]);
-  if (nextSidebarSignature !== sidebarSignature) {
-    sidebarSignature = nextSidebarSignature;
-    sidebarConversations.replaceChildren();
-    for (const { job } of entries) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "recent-conversation";
-      button.textContent = job.request;
-      button.title = `${job.status} · ${job.request}`;
-      if (!composingNewConversation && job.id === selectedJobId) {
-        button.setAttribute("aria-current", "page");
-      }
-      button.addEventListener("click", () => {
-        selectJob(job.id);
-        openWorkspaceView("chat-view");
-        renderQueue(currentJob, queue, history, heldJobs);
-      });
-      sidebarConversations.append(button);
-    }
-  }
+  queuePanel.hidden = false;
+  document.querySelector("#queue-nav-count").textContent = String(queue.length);
   queuePanel.querySelector("h3").textContent = "Jobs";
   queueCount.textContent =
-    queueOnly
-      ? `${queue.length} waiting`
-      : `${queue.length} waiting · ${heldJobs.length} held · ${recentJobs.length} recent`;
+    `${queue.length} waiting · ${held.length} held · ${recentJobs.length} recent`;
+  jobLifecycleStatus.textContent =
+    `${queue.length} waiting · ${held.length} held · ${recentJobs.length} recent`;
+  renderRepositoryMemory();
+  const signature = JSON.stringify([selectedJobId, entries.map(({ job, label }) => [
+    label, job.id, job.status, job.requestType, job.model, job.request, job.bugCount,
+    job.startedAt, job.createdAt, job.stages?.fix?.message, job.stages?.diagnosis?.message,
+    job.bugs, job.workItem, job.workItems, job.pullRequestLinks
+  ])]);
+  if (renderedQueueSignature === signature) {return;}
+  renderedQueueSignature = signature;
   queueList.replaceChildren();
   for (const { job, label } of entries) {
     const item = document.createElement("li");
@@ -1328,7 +3100,9 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
       button.classList.add("selected");
     }
     const summary = document.createElement("strong");
-    summary.textContent = `${label} · ${job.status} · ${job.requestType}`;
+    summary.textContent = `${label} · ${job.status} · ${job.requestType}${
+      job.model ? ` · ${job.model}` : ""
+    }`;
     const details = document.createElement("span");
     details.className = "job-request";
     details.textContent =
@@ -1336,18 +3110,62 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
     button.append(summary, details);
     button.addEventListener("click", () => {
       selectJob(job.id);
-      openWorkspaceView("chat-view");
-      renderQueue(currentJob, queue, history, heldJobs);
+      renderQueue(...latestQueueSnapshot);
     });
+
     item.append(button);
+    const date = new Date(job.startedAt ?? job.createdAt ?? NaN);
+    const links = relatedJobLinks(job);
+    for (const [label, value] of [
+      ["Date", Number.isNaN(date.getTime()) ? "Not recorded" : date.toLocaleString()],
+      ["Status", job.status || "Not recorded"],
+      ["ADO", links.filter((link) => link.label.startsWith("Azure"))],
+      ["PR", links.filter((link) => link.label === "Pull request")],
+      ["Summary", recordedSummaryText(job.stages?.fix?.message || job.stages?.diagnosis?.message || job.bugs?.find((bug) => bug.summary)?.summary)]
+    ]) {
+      const cell = document.createElement("div");
+      cell.className = "history-cell";
+      cell.dataset.label = label;
+      cell.setAttribute("role", "group");
+      cell.setAttribute("aria-label", label);
+      if (Array.isArray(value) && value.length) {
+        for (const link of value) {
+          const anchor = document.createElement("a");
+          anchor.href = link.url;
+          anchor.textContent = link.label;
+          anchor.target = "_blank";
+          anchor.rel = "noopener noreferrer";
+          cell.append(anchor);
+        }
+      } else {
+        cell.textContent = typeof value === "string" ? value : "Not recorded";
+      }
+      item.append(cell);
+    }
+    const actions = document.createElement("div");
+    actions.className = "history-actions";
     const reportButton = document.createElement("button");
     reportButton.type = "button";
     reportButton.className = "secondary";
     reportButton.textContent = "View report";
     reportButton.setAttribute("aria-label", `View report for ${job.request}`);
     reportButton.addEventListener("click", () => openJobSummary(job.id));
-    item.append(reportButton);
-    if (job.request.length > 160) {
+    actions.append(reportButton);
+    const openDetails = document.createElement("button");
+    openDetails.type = "button";
+    openDetails.className = "secondary";
+    openDetails.textContent = "Open details";
+    openDetails.setAttribute("aria-label", `Open details for ${job.request}`);
+    openDetails.addEventListener("click", () => {
+      selectJob(job.id);
+      if (document.querySelector("#jobs-dialog").open) {
+        document.querySelector("#jobs-dialog").close();
+      }
+      openWorkspaceSection("details-group");
+    });
+    actions.append(openDetails);
+    item.append(actions);
+    if ((job.request ?? "").length > 160) {
       const expandButton = document.createElement("button");
       const expanded = expandedJobIds.has(job.id);
       expandButton.type = "button";
@@ -1377,7 +3195,6 @@ function renderQueue(currentJob, queue = [], history = [], held = heldJobs) {
     }
     queueList.append(item);
   }
-  if (summaryDialog.open) { renderSummary(); }
 }
 
 function renderMetrics(metrics, warning) {
@@ -1391,16 +3208,60 @@ function renderMetrics(metrics, warning) {
       : `${metrics.cacheReusePercent.toFixed(1)}%`;
   metricStatuses.textContent =
     warning ||
-    `${metrics.passed} passed · ${metrics.failed} failed · ${metrics.blocked} blocked · exact usage available for ${metrics.usageJobs} completed job(s)`;
+    `${metrics.passed} passed · ${metrics.failed} failed · ${metrics.blocked} blocked · ${metrics.cancelled} cancelled · exact usage available for ${metrics.usageJobs} completed job(s)`;
 }
 
-async function fetchJson(url, options) {
+export async function fetchJson(url, options) {
+  if (dashboardAvailability !== "attached" &&
+      !["/api/status", "/api/setup/readiness", "/api/setup/workspace", "/api/workspaces"].includes(url)) {
+    throw new Error("Choose a configured repository before using this feature.");
+  }
   const response = await fetch(url, options);
   const body = await response.json();
   if (!response.ok) {
-    throw new Error(body.error || `Request failed (${response.status})`);
+    const error = new Error(body.error || `Request failed (${response.status})`);
+    error.code = body.code;
+    throw error;
   }
   return body;
+}
+
+async function submitJobWithBranchReview(jobRequest) {
+  const post = (url, body) => fetchJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  try {
+    return await post("/api/jobs", jobRequest);
+  } catch (error) {
+    if (error.code !== "FIXLAB_BRANCH_REVIEW_REQUIRED" ||
+        jobRequest.mode !== "fix-and-validate") {
+      throw error;
+    }
+    if (!window.confirm(
+      `${error.message}\n\nExisting branches and PRs cannot be reused through this choice. Cancel to preserve the current work and use the separately reviewed shared-worktree workflow. If this is genuinely new work, choose OK to review a new-branch plan.`
+    )) {
+      throw new Error("No job was started. Existing work was not changed.");
+    }
+    const reviewedRequest = { ...jobRequest, branchAction: "new" };
+    const plan = await post("/api/jobs/branch-review", reviewedRequest);
+    if (plan.action !== "new" || !plan.planId || !plan.instanceId || !plan.jobId ||
+        typeof plan.repository !== "string" || typeof plan.baseBranch !== "string" ||
+        typeof plan.implications !== "string" ||
+        (dashboardInstanceId && plan.instanceId !== dashboardInstanceId)) {
+      throw new Error("The branch review was incomplete or the dashboard changed. No job was started.");
+    }
+    if (!window.confirm(
+      `Review this server-generated plan for a NEW job:\n\nRequest: ${jobRequest.request}\nRepository: ${plan.repository}\nBase branch: ${plan.baseBranch}\nAction: ${plan.action}\nJob ID: ${plan.jobId}\nDashboard instance: ${plan.instanceId}\n\n${plan.implications}\n\nDirty, non-base, or conflicting work may still block the job; no stash or branch reuse is automatic. Approve this exact plan?`
+    )) {
+      throw new Error("Branch plan not approved. No job was started.");
+    }
+    return post("/api/jobs", {
+      ...reviewedRequest, branchPlanId: plan.planId,
+      branchPlanInstanceId: plan.instanceId, branchPlanConfirmed: true
+    });
+  }
 }
 
 function selectedIntakeSource() {
@@ -1409,7 +3270,7 @@ function selectedIntakeSource() {
 
 function renderWorkItems(workItems) {
   workItemList.replaceChildren();
-  workItemCount.textContent = `${workItems.length} bug${workItems.length === 1 ? "" : "s"} loaded`;
+  workItemCount.textContent = `${workItems.length} work item${workItems.length === 1 ? "" : "s"} loaded`;
   for (const workItem of workItems) {
     const item = document.createElement("li");
     const link = document.createElement("a");
@@ -1419,49 +3280,11 @@ function renderWorkItems(workItems) {
     link.textContent = `#${workItem.id}`;
     item.append(
       link,
-      ` · ${workItem.state || "Unknown"} · ${workItem.title} · ${workItem.commentCount || 0} comment(s) · ${workItem.imageCount || 0} image(s)${workItem.commentsWarning ? " · comments unavailable" : ""}${workItem.imagesWarning ? " · some images unavailable" : ""}`
+      ` · ${workItem.workItemType || "Work Item"} · ${workItem.state || "Unknown"} · ${workItem.title} · ${workItem.commentCount || 0} comment(s) · ${workItem.imageCount || 0} image(s)${workItem.commentsWarning ? " · comments unavailable" : ""}${workItem.imagesWarning ? " · some images unavailable" : ""}`
     );
     workItemList.append(item);
   }
   workItemSummary.hidden = false;
-}
-
-function workItemsRequest(workItems) {
-  const separator = "\n\n==============================\n\n";
-  const blockBudget = Math.floor(
-    (9800 - separator.length * (workItems.length - 1)) / workItems.length
-  );
-  return workItems
-    .map((workItem) => {
-      const header = [
-        `Azure DevOps Bug ${workItem.id}: ${workItem.title}`,
-        `URL: ${workItem.webUrl}`,
-        workItem.state ? `State: ${workItem.state}` : ""
-      ]
-        .filter(Boolean)
-        .join("\n");
-      const evidence = [
-        workItem.description,
-        workItem.reproduction,
-        workItem.acceptanceCriteria,
-        workItem.commentsWarning,
-        workItem.imagesWarning,
-        ...(workItem.comments ?? []).map(
-          (comment) =>
-            `Comment by ${comment.author || "Unknown"}${comment.createdAt ? ` at ${comment.createdAt}` : ""}:\n${comment.text}`
-        )
-      ]
-        .filter(Boolean)
-        .join("\n\n");
-      const evidenceBudget = Math.max(
-        0,
-        blockBudget - header.length - "\nEvidence:\n".length
-      );
-      return evidenceBudget > 0 && evidence
-        ? `${header}\nEvidence:\n${evidence.slice(0, evidenceBudget)}`
-        : header.slice(0, blockBudget);
-    })
-    .join(separator);
 }
 
 function workItemInputs(value) {
@@ -1698,11 +3521,15 @@ function loadedScreenshotFile(screenshot) {
 
 document.querySelectorAll("input[name='intakeSource']").forEach((input) => {
   input.addEventListener("change", () => {
+    pendingWatcherHandoff = null;
+    document.querySelector("#watcher-handoff-notice").hidden = true;
     azureDevOpsIntake.hidden = selectedIntakeSource() !== "azure-devops";
   });
 });
 
 loadWorkItemButton.addEventListener("click", async () => {
+  pendingWatcherHandoff = null;
+  document.querySelector("#watcher-handoff-notice").hidden = true;
   formError.textContent = "";
   loadWorkItemButton.disabled = true;
   try {
@@ -1791,13 +3618,33 @@ document.addEventListener("paste", async (event) => {
 async function refresh() {
   try {
     const body = await fetchJson("/api/status");
-    if (dashboardRepository && dashboardRepository !== body.readiness.repository) {
-      observedJobs.clear();
-      heldJobs = [];
-      selectedJobId = null;
+    if (body.setupOnly === true) {
+      if (typeof body.instanceId !== "string" || !body.instanceId) {
+        throw new Error("The setup host did not provide an instance identity.");
+      }
+      dashboardInstanceId = body.instanceId;
+      setDashboardAvailability("setup-only", body);
+      return;
     }
-    dashboardRepository = body.readiness.repository;
+    if (body.workspaceSelected === false || !body.readiness || !Array.isArray(body.queue)) {
+      throw new Error("The dashboard status is incomplete. Retry the connection.");
+    }
+    const enteredAttached = setDashboardAvailability("attached", body);
+    const instanceChanged = dashboardInstanceId !== body.instanceId;
+    dashboardInstanceId = body.instanceId;
+    if (pendingAuditLink) {
+      pendingAuditLink = false;
+      openAudit(auditLink.get("auditJobId"), auditLink.get("auditInstanceId"));
+    } else if (auditDialog.open) {
+      void refreshAudit();
+    }
+    if (instanceChanged && repositoryCatalog.length) {
+      renderRepositoryCatalog();
+    }
     activeJob = body.job;
+    if (currentJobDialog.open) {
+      selectedJobId = activeJob?.id ?? null;
+    }
     rememberJob(activeJob);
     for (const queuedJob of body.queue) {
       const existing = observedJobs.get(queuedJob.id);
@@ -1809,11 +3656,14 @@ async function refresh() {
     for (const historicalJob of body.history ?? []) {
       rememberJob(historicalJob);
     }
+    for (const heldJob of body.held ?? []) {
+      rememberJob(heldJob);
+    }
     if (!selectedJobId || !observedJobs.has(selectedJobId)) {
       selectedJobId = activeJob?.id ?? null;
     }
+    renderRuntime(body.runtime);
     renderReadiness(body.readiness);
-    document.querySelector("#live-validation-policy").hidden = !body.skipLiveTest;
     const runnerValue = testingRunnerSelect.value;
     const runnerOptions = (body.readiness.testRunners ?? []).filter((runner) => !body.skipLiveTest || runner.framework !== "playwright");
     if (JSON.stringify(runnerOptions) !== testingRunnerSelect.dataset.runners) {
@@ -1824,10 +3674,20 @@ async function refresh() {
       testingRunnerSelect.value = runnerValue;
       testingRunnerSelect.dataset.runners = JSON.stringify(runnerOptions);
     }
-    renderQueue(activeJob, body.queue, body.history, body.held);
-    renderJob(observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+    renderJob(draftingConversation ? null : observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+    renderQueue(activeJob, body.queue, body.held, body.history);
+    const memoryEmpty = document.querySelector("#repository-memory-empty");
+    memoryEmpty.hidden = !body.historyWarning && document.querySelector("#repository-memory-list").childElementCount > 0;
+    memoryEmpty.textContent = body.historyWarning || "Completed work will appear here for this repository.";
+    if (enteredAttached) { startRepositoryServices(); }
   } catch (error) {
-    formError.textContent = error.message;
+    if (dashboardAvailability === "attached") {
+      formError.textContent = error.message;
+    } else {
+      document.querySelector("#setup-only-status").textContent =
+        `Dashboard unavailable: ${error.message}`;
+      document.querySelector("#setup-only-retry").hidden = false;
+    }
   }
 }
 
@@ -1842,6 +3702,306 @@ async function refreshMetrics() {
   }
 }
 
+async function refreshWatcherHistory() {
+  try {
+    const body = await fetchJson("/api/ticket-automation");
+    const signature = JSON.stringify(body);
+    if (signature === watcherHistorySignature) { return; }
+    watcherHistorySignature = signature;
+    const labels = {
+      "not-configured": "Tagged-ticket watching is not configured for this repository.",
+      "not-started": "No watcher history is recorded yet. Opening the dashboard does not start the watcher.",
+      unknown: "Watcher status was not recorded by the older worker."
+    };
+    const reported = body.updatedAt ? new Date(body.updatedAt).toLocaleString() : "time not recorded";
+    watcherStatus.textContent = labels[body.status] ??
+      `Last reported: ${body.status} at ${reported}. Scan interval: ${body.pollSeconds} seconds. New discovery: assigned to signed-in Azure DevOps user (@Me). ${body.message || ""}`;
+    if (body.titleWarning) { watcherStatus.textContent += ` ${body.titleWarning}`; }
+    document.querySelector("#watcher-grid").hidden = body.attempts.length === 0;
+    document.querySelector("#watcher-empty").hidden = body.attempts.length > 0;
+    watcherAttempts.replaceChildren();
+    const link = (text, url) => {
+      if (!/^https:\/\/dev\.azure\.com\//u.test(url)) { throw new Error("Recorded watcher link is invalid."); }
+      const element = document.createElement("a");
+      element.textContent = text;
+      element.href = url;
+      element.target = "_blank";
+      element.rel = "noopener noreferrer";
+      return element;
+    };
+    for (const attempt of body.attempts) {
+      const row = document.createElement("tr");
+      const workItem = document.createElement("td");
+      workItem.append(link(String(attempt.workItemId), attempt.workItemUrl));
+      const titleCell = document.createElement("td");
+      const title = document.createElement("span");
+      title.className = "watcher-title";
+      title.textContent = attempt.title || "Title unavailable";
+      titleCell.append(title);
+      const detail = document.createElement("details");
+      detail.open = expandedWatcherAttempts.has(attempt.id);
+      detail.addEventListener("toggle", () => {
+        if (detail.open) { expandedWatcherAttempts.add(attempt.id); }
+        else { expandedWatcherAttempts.delete(attempt.id); }
+      });
+      const heading = document.createElement("summary");
+      let status = "Investigation running (last recorded)";
+      if (attempt.status === "snapshot-pending") { status = "Preparing isolated code snapshot (last recorded)"; }
+      if (attempt.status === "feedback-pending") { status = "Result ready; feedback pending"; }
+      if (attempt.status === "complete") {
+        status = `Feedback recorded - ${attempt.outcome || "validation status unknown"}`;
+      } else if (attempt.status === "reconciled") {
+        status = `Reviewed recovery - ${attempt.recovery.at(-1)?.decision || "unknown"}`;
+      } else if (body.status === "blocked" || body.status === "stopped") {
+        status = `Review required - last recorded ${attempt.status}`;
+      }
+      const statusCell = document.createElement("td");
+      statusCell.textContent = status;
+      heading.textContent = "Details";
+      heading.setAttribute("aria-label", `Details for work item ${attempt.workItemId}`);
+      const links = document.createElement("p");
+      links.append(link(`ADO ${attempt.workItemId}${attempt.title ? ` - ${attempt.title}` : ""} (work item and Discussion)`, attempt.workItemUrl));
+      if (attempt.pullRequestUrl) {
+        links.append(" | ", link("Recorded PR", attempt.pullRequestUrl));
+      }
+      const timing = document.createElement("p");
+      timing.textContent = `Started: ${attempt.startedAt ? new Date(attempt.startedAt).toLocaleString() : "not recorded"}. Finished: ${attempt.finishedAt ? new Date(attempt.finishedAt).toLocaleString() : "not recorded"}.`;
+      const summary = document.createElement("p");
+      summary.textContent = attempt.historyAvailable
+        ? attempt.summary || "No final summary recorded yet."
+        : "Detailed history was not recorded or has expired. See the work item's Discussion.";
+      detail.append(heading, links, timing, summary);
+      if (attempt.status === "complete" && attempt.historyAvailable && attempt.outcome) {
+        const prepare = document.createElement("button");
+        prepare.type = "button";
+        prepare.textContent = "Continue in FixLab";
+        const panel = document.createElement("div");
+        prepare.addEventListener("click", async () => {
+          prepare.disabled = true;
+          panel.textContent = "Refreshing the ticket, existing PRs and recorded evidence...";
+          const instance = dashboardInstanceId;
+          try {
+            const review = await fetchJson("/api/ticket-automation/handoff-review", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ attemptId: attempt.id })
+            });
+            panel.replaceChildren();
+            for (const text of [
+              `${review.title}. Environment: ${review.environment}; target: ${review.targetBranch}.`,
+              review.message,
+              "Continue only the approved repository work. Cross-team dependencies remain explicit blockers; watcher tool/data permissions do not transfer."
+            ]) {
+              const description = document.createElement("p");
+              description.textContent = text;
+              panel.append(description);
+            }
+            for (const pr of review.pullRequests) {
+              const description = document.createElement("p");
+              description.append(link(`Related PR ${pr.id}: ${pr.status}`, pr.webUrl));
+              panel.append(description);
+            }
+            const confirmation = document.createElement("input");
+            confirmation.type = "checkbox";
+            const label = document.createElement("label");
+            label.append(confirmation, " I reviewed the findings, dependencies and implementation scope.");
+            const compose = document.createElement("button");
+            compose.type = "button";
+            compose.textContent = "Prepare local job";
+            compose.disabled = true;
+            confirmation.addEventListener("change", () => { compose.disabled = !confirmation.checked; });
+            compose.addEventListener("click", () => {
+              if (instance !== dashboardInstanceId) {
+                panel.textContent = "The dashboard instance changed. Review the attempt again.";
+                return;
+              }
+              const environment = [...targetEnvironmentSelect.options].find(option =>
+                option.value.toLowerCase() === review.environment.toLowerCase());
+              if (!environment) {
+                panel.textContent = "The recorded environment is unavailable. Review the profile first.";
+                return;
+              }
+              if ((requestInput.value || selectedScreenshots.length) &&
+                  !window.confirm("Replace the current draft request and attached screenshots with this reviewed handoff? Existing jobs remain unchanged.")) { return; }
+              draftingConversation = true;
+              renderJob(null, activeJob);
+              loadedWorkItems = review.jobInput.workItems;
+              form.elements.intakeSource.value = "azure-devops";
+              azureDevOpsIntake.hidden = false;
+              form.querySelector('[name="mode"][value="fix-and-validate"]').checked = true;
+              form.elements.requestType.value = review.jobInput.requestType;
+              targetEnvironmentSelect.value = environment.value;
+              updatePostRequestsOption();
+              for (const name of ["allowAllTools", "deferValidation", "skipLiveTests", "useDeployedBackend"]) {
+                form.querySelector(`[name="${name}"]`).checked = false;
+              }
+              allowPostRequestsInput.checked = false;
+              allowDevWritesInput.checked = false;
+              selectedScreenshots = [];
+              renderScreenshots();
+              renderWorkItems(loadedWorkItems);
+              requestInput.value = review.jobInput.request;
+              pendingWatcherHandoff = {
+                attemptId: review.attemptId, reviewToken: review.reviewToken,
+                instanceId: instance, confirmed: true
+              };
+              const notice = document.querySelector("#watcher-handoff-notice");
+              notice.textContent = `Prepared from watcher ticket ${review.workItemId}. Review scope and run options, then submit. No job has started.`;
+              notice.hidden = false;
+              openWorkspaceSection("new-job-panel");
+              requestInput.focus();
+            });
+            panel.append(label, compose);
+          } catch (error) {
+            panel.textContent = error.message;
+          } finally {
+            prepare.disabled = false;
+          }
+        });
+        detail.append(prepare, panel);
+      }
+      for (const record of attempt.recovery ?? []) {
+        const audit = document.createElement("p");
+        audit.textContent = `Recovery decision: ${record.decision} at ${new Date(record.reviewedAt).toLocaleString()}.`;
+        detail.append(audit);
+      }
+      if (["running", "snapshot-pending"].includes(attempt.status)) {
+        const reviewButton = document.createElement("button");
+        reviewButton.type = "button";
+        reviewButton.textContent = "Review interrupted attempt";
+        const panel = document.createElement("div");
+        reviewButton.addEventListener("click", async () => {
+          reviewButton.disabled = true;
+          panel.textContent = "Checking ticket, linked PRs, local branches and executor ownership...";
+          try {
+            const review = await fetchJson("/api/ticket-automation/review", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ workItemId: attempt.workItemId })
+            });
+            panel.replaceChildren();
+            for (const text of [
+              `${review.title}. Environment: ${review.environment}; target: ${review.targetBranch}.`,
+              review.ownership,
+              review.ticketChanged ? "The ticket changed since this attempt. Acceptance is unavailable." : "The ticket still matches this attempt.",
+              review.result ? `Stored result (${review.result.outcome}): ${review.result.summary}` : "No final result was retained. Missing evidence cannot be accepted.",
+              `Matching local branches: ${review.branches.join("; ") || "none found"}.`,
+              review.limitations, review.acceptMessage, review.retryMessage
+            ]) {
+              const description = document.createElement("p");
+              description.textContent = text;
+              panel.append(description);
+            }
+            for (const pr of review.pullRequests) {
+              const description = document.createElement("p");
+              description.append(link(`Linked PR ${pr.id}: ${pr.status}${pr.isDraft ? " (draft)" : ""}`, pr.webUrl));
+              panel.append(description);
+            }
+            const label = document.createElement("label");
+            const confirmation = document.createElement("input");
+            confirmation.type = "checkbox";
+            label.append(confirmation, " I reviewed the ticket, existing work and limitations.");
+            panel.append(label);
+            for (const [decision, title, allowed] of [
+              ["accept", "Accept recorded result", review.canAccept],
+              ["retry", "Authorize safe retry", review.canRetry],
+              ["leave", "Leave blocked", review.executorStopped]
+            ]) {
+              const action = document.createElement("button");
+              action.type = "button";
+              action.textContent = title;
+              action.disabled = true;
+              confirmation.addEventListener("change", () => { action.disabled = !confirmation.checked || !allowed; });
+              action.addEventListener("click", async () => {
+                for (const button of panel.querySelectorAll("button")) { button.disabled = true; }
+                confirmation.disabled = true;
+                try {
+                  const result = await fetchJson("/api/ticket-automation/reconcile", {
+                    method: "POST", headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      workItemId: attempt.workItemId, reviewToken: review.reviewToken, decision, confirmed: true
+                    })
+                  });
+                  panel.textContent = result.message;
+                  watcherHistorySignature = "";
+                  await refreshWatcherHistory();
+                } catch (error) {
+                  panel.textContent = `${error.message} Review the attempt again before deciding.`;
+                  reviewButton.disabled = false;
+                }
+              });
+              panel.append(action);
+            }
+          } catch (error) {
+            panel.textContent = `${error.message} Nothing was reconciled.`;
+          } finally {
+            reviewButton.disabled = false;
+          }
+        });
+        detail.append(reviewButton, panel);
+      }
+      if (attempt.confirmedCause) {
+        for (const [label, field] of [["Confirmed cause (agent-reported)", "cause"], ["Recorded evidence", "evidence"], ["Next steps", "nextSteps"]]) {
+          const description = document.createElement("p");
+          description.textContent = `${label}: ${attempt.confirmedCause[field]}`;
+          detail.append(description);
+        }
+      }
+      if (attempt.report) {
+        const report = document.createElement("details");
+        const title = document.createElement("summary");
+        title.textContent = "Detailed investigation report";
+        report.append(title);
+        for (const [field, values] of Object.entries(attempt.report)) {
+          const heading = document.createElement("h4");
+          heading.textContent = field.replace(/([a-z])([A-Z])/gu, "$1 $2");
+          const list = document.createElement("ul");
+          for (const value of Array.isArray(values) ? values : [values]) {
+            const item = document.createElement("li");
+            item.textContent = value;
+            list.append(item);
+          }
+          report.append(heading, list);
+        }
+        detail.append(report);
+      }
+      if (attempt.resolution) {
+        const resolution = document.createElement("p");
+        resolution.textContent = `Work-item resolution: ${attempt.resolution.status}. ${attempt.resolution.message}`;
+        detail.append(resolution);
+      }
+      for (const [title, events] of [
+        ["Validation results (agent-reported)", attempt.checks],
+        ["Recorded activity", attempt.activity]
+      ]) {
+        const label = document.createElement("h4");
+        label.textContent = title;
+        const list = document.createElement("ol");
+        for (const event of events) {
+          const item = document.createElement("li");
+          item.textContent = `${new Date(event.timestamp).toLocaleTimeString()} - ${event.name}${event.status ? `: ${event.status}` : ""} - ${event.message}`;
+          list.append(item);
+        }
+        if (!events.length) {
+          const item = document.createElement("li");
+          item.textContent = "No results recorded; do not infer a pass.";
+          list.append(item);
+        }
+        detail.append(label, list);
+      }
+      if (attempt.omittedActivity) {
+        const omitted = document.createElement("p");
+        omitted.textContent = `${attempt.omittedActivity} earlier activity update(s) omitted by the history limit.`;
+        detail.append(omitted);
+      }
+      titleCell.append(detail);
+      row.append(workItem, titleCell, statusCell);
+      watcherAttempts.append(row);
+    }
+  } catch (error) {
+    watcherHistorySignature = "";
+    watcherStatus.textContent = `${error.message} Previously displayed history may be stale.`;
+  }
+}
+
 metricsPeriod.addEventListener("change", refreshMetrics);
 
 form.addEventListener("submit", async (event) => {
@@ -1850,13 +4010,45 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   submittingJob = true;
+  jobSubmissionError = "";
   formError.textContent = "";
   startButton.disabled = true;
+  const replySelection = composerQuestionSelection;
   try {
+    if (replySelection) {
+      if (runtimeSelection?.key !== replySelection.key ||
+          dashboardInstanceId !== replySelection.instanceId ||
+          activeJob?.id !== replySelection.jobId) {
+        throw new Error("The question changed. Review the current request before replying.");
+      }
+      if (!replySelection.allowFreeform) {
+        throw new Error("Choose a next step from the offered answers above, or use New conversation for a separate request.");
+      }
+      if (selectedScreenshots.length) {
+        throw new Error("Question replies support text only. Remove the images before replying, or choose New conversation to start a separate job.");
+      }
+      composerReplyResult.hidden = true;
+      if (!await respondToRuntime("answer", undefined, undefined, requestInput.value)) {
+        throw new Error(runtimeMessage.textContent || "The reply was not accepted. Review the current question before retrying.");
+      }
+      composerReplyResult.classList.remove("error");
+      composerReplyResult.textContent = "Reply sent to the current run. No new job was created.";
+      composerReplyResult.hidden = false;
+      return;
+    }
     const data = new FormData(form);
+    const reviewedPostEnvironment = postCheckboxEnvironment;
+    const reviewedPostScope = postCheckboxScope;
+    const allowAllTools = data.get("allowAllTools") === "on";
+    if (allowAllTools && !window.confirm(
+      "Allow all reviewable tool commands for this run? Commands can access or change files and contact services without individual approval prompts. This is privileged execution, not a sandbox. Organization policy, sensitive/escalated requests, sign-in, publication consent and required checks remain separate. Retries and later jobs require a new opt-in."
+    )) {
+      startButton.disabled = false;
+      return;
+    }
     const intakeSource = data.get("intakeSource");
     if (intakeSource === "azure-devops" && loadedWorkItems.length === 0) {
-      throw new Error("Load one or more Azure DevOps bugs before starting.");
+      throw new Error("Load one or more Azure DevOps work items before starting.");
     }
     if (adoTestSource.value.trim() && loadedTestSource !== testSourceKey()) {
       await readAdoTestCases();
@@ -1874,36 +4066,68 @@ form.addEventListener("submit", async (event) => {
       throw new Error("Select at most five test files and repository references combined, including imported ADO cases.");
     }
     const files = await Promise.all(uploads.map(async (file) => {
-      if (file.size > 64 * 1024) {
-        throw new Error("Each test file must be at most 64 KiB.");
-      }
-      return {
-        name: file.name,
-        content: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
-      };
+      if (file.size > 64 * 1024) {throw new Error("Each test file must be at most 64 KiB.");}
+      return { name: file.name, content: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) };
     }));
-    if (selectedCases.length) {
-      files.push(buildAdoTestFile(selectedCases, importedTestReferences));
+    if (selectedCases.length) {files.push(buildAdoTestFile(selectedCases, importedTestReferences));}
+    if (data.get("allowPostRequests") === "on" &&
+        (reviewedPostEnvironment !== postCheckboxEnvironment || reviewedPostScope !== postCheckboxScope ||
+          allowPostRequestsInput.disabled || !allowPostRequestsInput.checked)) {
+      throw new Error("The POST approval scope changed. Review the current environment and approve it again.");
     }
-    const body = await fetchJson("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const body = await submitJobWithBranchReview({
         request: data.get("request"),
         requestType: data.get("requestType"),
+        ...(useModelPreference.checked
+          ? {
+            useModelPreference: true,
+            ...(modelSelectionExplicit ? { model: data.get("model") ?? "" } : {}),
+            ...(!taskTypeSelect.disabled && data.get("taskType") ? { taskType: data.get("taskType") } : {})
+          }
+          : { model: data.get("model") ?? "" }),
+        ...(sapJobAvailable && jobTargetSelect.value === "sap" ? {
+          jobTarget: "sap",
+          sapContext: {
+            system: data.get("sapSystem") || "",
+            client: data.get("sapClient") || "",
+            package: data.get("sapPackage") || "",
+            transport: data.get("sapTransport") || "",
+            objectRef: data.get("sapObject") || ""
+          }
+        } : {}),
         mode: data.get("mode"),
+        validationIntent: data.get("validationIntent") || undefined,
+        deferValidation: data.get("deferValidation") === "on",
+        skipLiveTests: data.get("skipLiveTests") === "on",
+        useDeployedBackend: data.get("useDeployedBackend") === "on",
+        toolApprovalMode: allowAllTools ? "allow-all" : "ask",
+        allowAllConfirmed: allowAllTools,
+        routineFileAccess: data.get("routineFileAccess") === "on",
+        inputTokenLimit: Number(data.get("inputTokenLimit") ?? 0),
         pullRequestStrategy: data.get("separatePullRequests") === "on"
           ? "per-bug"
           : "common",
         runAllUiScenarios: data.get("runAllUiScenarios") === "on",
-        targetEnvironment: data.get("targetEnvironment"),
+        targetEnvironment: data.get("mode") === "playwright-only" && playwrightTarget.value !== "local"
+          ? authenticationSelection().targetEnvironment : data.get("targetEnvironment"),
         baseBranch: data.get("baseBranch") || "",
-        browserTarget: data.get("browserTarget"),
+        ...(data.get("mode") === "playwright-only"
+          ? { browserTarget: playwrightTarget.value } : {}),
+        testMutationMode: data.get("testMutationMode") ?? "",
+        allowPostRequests: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
+        postWriteApprovalConfirmed: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
+        postBaseApprovalConfirmed: !allowPostRequestsInput.disabled && reviewedPostScope === "base" && data.get("allowPostRequests") === "on",
+        allowDevWrites: !allowDevWritesInput.disabled && postCheckboxEnvironment === "dev" && data.get("allowDevWrites") === "on",
+        devWriteApprovalConfirmed: !allowDevWritesInput.disabled && postCheckboxEnvironment === "dev" && data.get("allowDevWrites") === "on",
+        allowPpeWrites: !allowDevWritesInput.disabled && postCheckboxEnvironment === "ppe" && data.get("allowDevWrites") === "on",
+        ppeWriteApprovalConfirmed: !allowDevWritesInput.disabled && postCheckboxEnvironment === "ppe" && data.get("allowDevWrites") === "on",
+        prestartFrontend: data.get("prestartFrontend") === "on",
         recordPlaywrightVideo:
           data.get("recordPlaywrightVideo") === "on",
-        holdForManualLiveTest:
-          data.get("holdForManualLiveTest") === "on",
+        manualLocalhostTest:
+          data.get("manualLocalhostTest") === "on",
         intakeSource,
+        ...(pendingWatcherHandoff ? { watcherHandoff: pendingWatcherHandoff } : {}),
         workItems: intakeSource === "azure-devops" ? loadedWorkItems : [],
         testing: {
           review: data.get("reviewInstructions"),
@@ -1912,7 +4136,6 @@ form.addEventListener("submit", async (event) => {
           files: [...paths.map((path) => ({ path })), ...files]
         },
         screenshots
-      })
     });
     requestInput.value = "";
     for (const name of ["reviewInstructions", "testingInstructions", "testPaths"]) {
@@ -1921,23 +4144,220 @@ form.addEventListener("submit", async (event) => {
     testFileInput.value = "";
     adoTestSource.value = "";
     clearAdoTestCases();
+    pendingWatcherHandoff = null;
+    document.querySelector("#watcher-handoff-notice").hidden = true;
+    form.querySelector('[name="allowAllTools"]').checked = false;
+    useModelPreference.checked = false;
+    taskTypeSelect.value = "";
+    taskTypeSelect.disabled = true;
+    for (const name of ["deferValidation", "skipLiveTests", "useDeployedBackend"]) {
+      form.querySelector(`[name="${name}"]`).checked = false;
+    }
+    allowPostRequestsInput.checked = false;
+    allowDevWritesInput.checked = false;
+    postCheckboxEnvironment = null;
+    updatePostRequestsOption();
     requestInput.focus();
     selectedScreenshots = [];
     renderScreenshots();
     showScreenshotResult("");
-    composingNewConversation = false;
+    draftingConversation = false;
     activeJob = body.job;
     selectedJobId = body.job?.id ?? null;
     rememberJob(body.job);
     renderJob(body.job, activeJob);
-    renderQueue(activeJob, body.queue, body.history);
-    openWorkspaceView("chat-view");
+    renderQueue(activeJob, body.queue, body.held, body.history);
+    await refreshMetrics();
+  } catch (error) {
+    jobSubmissionError = error.message;
+    formError.textContent = jobSubmissionError;
+    if (replySelection) {
+      composerReplyResult.textContent = error.message;
+      composerReplyResult.classList.add("error");
+      composerReplyResult.hidden = false;
+    }
+    startButton.disabled = composerQuestionSelection?.allowFreeform === false;
+  } finally {
+    submittingJob = false;
+    renderJob(draftingConversation ? null : observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+  }
+});
+
+form.addEventListener("input", () => {
+  if (jobSubmissionError) {
+    jobSubmissionError = "";
+    formError.textContent = "";
+  }
+});
+
+cancelQueuedJobButton.addEventListener("click", async () => {
+  jobInputMessage.textContent = "";
+  formError.textContent = "";
+  const selectedJob = observedJobs.get(selectedJobId);
+  if (!selectedJob || selectedJob.status !== "queued") {
+    formError.textContent = "Select a waiting job to remove.";
+    return;
+  }
+  if (
+    !window.confirm(
+      "Remove this waiting job from the queue? It will not run, its screenshot artifacts will be deleted, and it will remain visible as cancelled in history."
+    )
+  ) {
+    return;
+  }
+  cancelQueuedJobButton.disabled = true;
+  try {
+    const body = await fetchJson("/api/jobs/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: selectedJob.id })
+    });
+    if (body.cancelledJob) {
+      rememberJob(body.cancelledJob);
+    }
+    activeJob = body.job;
+    selectedJobId = body.cancelledJob?.id ?? body.job?.id ?? null;
+    const history = body.cancelledJob &&
+        !(body.history ?? []).some((job) => job.id === body.cancelledJob.id)
+      ? [body.cancelledJob, ...(body.history ?? [])]
+      : body.history;
+    renderJob(
+      observedJobs.get(selectedJobId) ?? body.cancelledJob ?? body.job,
+      activeJob
+    );
+    renderQueue(activeJob, body.queue, body.held, history);
+    jobInputMessage.textContent = "Waiting job removed from the queue.";
     await refreshMetrics();
   } catch (error) {
     formError.textContent = error.message;
+    cancelQueuedJobButton.disabled = false;
+  }
+});
+
+holdJobButton.addEventListener("click", async () => {
+  const selectedJob = observedJobs.get(selectedJobId);
+  if (!selectedJob?.id) {
+    jobControlsMessage.textContent = "Select a running or waiting job to hold.";
+    return;
+  }
+  if (
+    !window.confirm(
+      "Hold this job? FixLab will stop only its owned executor, preserve its workflow state, and continue the waiting queue."
+    )
+  ) {
+    return;
+  }
+  holdJobButton.disabled = true;
+  jobControlsMessage.textContent = "";
+  try {
+    await fetchJson("/api/jobs/hold", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: selectedJob.id })
+    });
+    selectedJobId = selectedJob.id;
+    jobControlsMessage.textContent =
+      "Hold accepted. The job remains available under Held jobs.";
+    await refresh();
+    await refreshMetrics();
+  } catch (error) {
+    jobControlsMessage.textContent = error.message;
+    holdJobButton.disabled = false;
+  }
+});
+
+resumeHeldJobButton.addEventListener("click", async () => {
+  const selectedJob = observedJobs.get(selectedJobId);
+  if (!selectedJob?.id || selectedJob.status !== "held") {
+    jobControlsMessage.textContent = "Select a held job to resume.";
+    return;
+  }
+  resumeHeldJobButton.disabled = true;
+  jobControlsMessage.textContent = "";
+  try {
+    const body = await fetchJson("/api/jobs/resume", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: selectedJob.id })
+    });
+    selectedJobId = body.resumedJob?.id ?? selectedJob.id;
+    jobControlsMessage.textContent = body.queued
+      ? "Held job returned to the waiting queue."
+      : "Held job resumed in the same session.";
+    await refresh();
+    await refreshMetrics();
+  } catch (error) {
+    jobControlsMessage.textContent = error.message;
+    resumeHeldJobButton.disabled = false;
+  }
+});
+
+restartJobButton.addEventListener("click", async () => {
+  const selectedJob = observedJobs.get(selectedJobId);
+  if (!selectedJob?.id) {
+    jobControlsMessage.textContent = "Select a terminal job to restart.";
+    return;
+  }
+  if (
+    !window.confirm(
+      "Restart this retained job from intake? FixLab will create a new job and session while preserving the original outcome in history."
+    )
+  ) {
+    return;
+  }
+  restartJobButton.disabled = true;
+  jobControlsMessage.textContent = "";
+  try {
+    const body = await fetchJson("/api/jobs/restart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jobId: selectedJob.id })
+    });
+    selectedJobId = body.restartedJob?.id ?? body.job?.id ?? null;
+    jobControlsMessage.textContent = body.queued
+      ? "Restarted job added to the waiting queue."
+      : "Restarted job is running from intake.";
+    await refresh();
+    await refreshMetrics();
+  } catch (error) {
+    jobControlsMessage.textContent = error.message;
+    restartJobButton.disabled = false;
+  }
+});
+
+purgeJobHistoryButton.addEventListener("click", async () => {
+  const olderThanDays = Number(historyRetentionDays.value);
+  if (
+    !Number.isInteger(olderThanDays) ||
+    olderThanDays < 1 ||
+    olderThanDays > 3650
+  ) {
+    jobControlsMessage.textContent =
+      "Enter a whole number of days between 1 and 3650.";
+    return;
+  }
+  if (
+    !window.confirm(
+      `Delete completed job history older than ${olderThanDays} day(s)? Active, waiting, and held jobs are never deleted.`
+    )
+  ) {
+    return;
+  }
+  purgeJobHistoryButton.disabled = true;
+  jobControlsMessage.textContent = "";
+  try {
+    const body = await fetchJson("/api/history/purge", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ olderThanDays })
+    });
+    jobControlsMessage.textContent =
+      `${body.deleted} completed job(s) deleted from retained history.`;
+    await refresh();
+  } catch (error) {
+    jobControlsMessage.textContent = error.message;
   } finally {
-    submittingJob = false;
-    startButton.disabled = readinessElement.classList.contains("blocked");
+    purgeJobHistoryButton.disabled = false;
   }
 });
 
@@ -1946,7 +4366,12 @@ jobInputSubmit.addEventListener("click", async () => {
   formError.textContent = "";
   jobInputSubmit.disabled = true;
   try {
-    const details = jobInputDetails.value.trim();
+    const action = jobInputAction.value;
+    const details =
+      jobInputDetails.value.trim() ||
+      (action === "continue"
+        ? "Resume the same FixLab session from its retained workflow state and continue the remaining required stages."
+        : "");
     if (!details) {
       throw new Error("Enter the additional details or manual result.");
     }
@@ -1954,16 +4379,20 @@ jobInputSubmit.addEventListener("click", async () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        action: jobInputAction.value,
+        action,
         details,
-        ...(["retry", "continue"].includes(jobInputAction.value) &&
-          browserTargetSelect.value && (browserTargetSelect.value !== activeJob?.browserTarget ||
-            (targetEnvironmentSelect.value && targetEnvironmentSelect.value !== activeJob?.targetEnvironment)) ? {
-            browserTarget: browserTargetSelect.value,
-            targetEnvironment: targetEnvironmentSelect.value
+        ...(sourceEditAuthorizationSelection && sourceEditAuthorizationSelection.instanceId === dashboardInstanceId &&
+            sourceEditAuthorizationSelection.jobId === activeJob?.id &&
+            details === sourceEditAuthorizationSelection.authorization
+          ? {
+            confirmed: true,
+            instanceId: sourceEditAuthorizationSelection.instanceId,
+            jobId: sourceEditAuthorizationSelection.jobId,
+            sourceEditReviewId: sourceEditAuthorizationSelection.requestId
           } : {})
       })
     });
+    sourceEditAuthorizationSelection = null;
     jobInputDetails.value = "";
     jobInputMessage.textContent =
       body.queued
@@ -1973,7 +4402,6 @@ jobInputSubmit.addEventListener("click", async () => {
       activeJob = body.job;
       rememberJob(body.job);
       targetEnvironmentSelect.value = body.job.targetEnvironment ?? "";
-      browserTargetSelect.value = body.job.browserTarget ?? "local";
     }
     renderJob(body.job);
   } catch (error) {
@@ -2003,7 +4431,7 @@ dismissFailedJobButton.addEventListener("click", async () => {
   formError.textContent = "";
   if (
     !window.confirm(
-      "Dismiss this failed job? It will remain failed in dashboard history, its session will not resume, and the next queued job will start."
+      `Dismiss this ${activeJob?.status === "blocked" ? "blocked" : "failed"} job? It will remain ${activeJob?.status === "blocked" ? "blocked" : "failed"} in dashboard history, its session will not resume, and the next queued job will start.`
     )
   ) {
     return;
@@ -2014,8 +4442,8 @@ dismissFailedJobButton.addEventListener("click", async () => {
       method: "POST"
     });
     jobInputMessage.textContent = body.job
-      ? "Failed job dismissed. The next queued job has started."
-      : "Failed job dismissed. The queue is empty.";
+      ? "Job dismissed. The next queued job has started."
+      : "Job dismissed. The queue is empty.";
     if (body.dismissedJob) {
       rememberJob(body.dismissedJob);
     }
@@ -2025,7 +4453,7 @@ dismissFailedJobButton.addEventListener("click", async () => {
       rememberJob(body.job);
     }
     renderJob(body.job, activeJob);
-    renderQueue(activeJob, body.queue, body.history);
+    renderQueue(activeJob, body.queue, body.held, body.history);
     await refreshMetrics();
   } catch (error) {
     formError.textContent = error.message;
@@ -2033,7 +4461,56 @@ dismissFailedJobButton.addEventListener("click", async () => {
   }
 });
 
-retryLiveTestButton.addEventListener("click", async () => {
+openManualLocalhostButton.addEventListener("click", () => {
+  formError.textContent = "";
+  const url = activeJob?.manualLocalhostUrl;
+  if (!url) {
+    formError.textContent =
+      "The repository profile does not provide a React localhost URL.";
+    return;
+  }
+  const opened = window.open(url, "_blank", "noopener,noreferrer");
+  if (!opened) {
+    formError.textContent =
+      "The browser blocked the localhost tab. Allow pop-ups and try again.";
+  }
+});
+
+async function submitManualLocalhostResult(passed) {
+  jobInputMessage.textContent = "";
+  formError.textContent = "";
+  passManualLocalhostButton.disabled = true;
+  failManualLocalhostButton.disabled = true;
+  try {
+    const body = await fetchJson("/api/job/input", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        action: passed ? "manual-pass" : "manual-fail"
+      })
+    });
+    jobInputMessage.textContent = passed
+      ? "Manual localhost validation passed. FixLab is closing the gate."
+      : "Manual localhost validation failed. FixLab is recording the failure and stopping its frontend.";
+    activeJob = body.job;
+    selectedJobId = body.job?.id ?? selectedJobId;
+    rememberJob(body.job);
+    renderJob(body.job, activeJob);
+  } catch (error) {
+    formError.textContent = error.message;
+    passManualLocalhostButton.disabled = false;
+    failManualLocalhostButton.disabled = false;
+  }
+}
+
+passManualLocalhostButton.addEventListener("click", () =>
+  submitManualLocalhostResult(true)
+);
+failManualLocalhostButton.addEventListener("click", () =>
+  submitManualLocalhostResult(false)
+);
+
+async function retryLiveTest() {
   jobInputMessage.textContent = "";
   formError.textContent = "";
   retryLiveTestButton.disabled = true;
@@ -2043,12 +4520,10 @@ retryLiveTestButton.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         action: "retry",
-        ...(browserTargetSelect.value ? {
-          browserTarget: browserTargetSelect.value,
-          targetEnvironment: targetEnvironmentSelect.value
-        } : {}),
         details:
-          "Reuse completed work that is valid for the selected application target. Rerun only required browser prerequisites and the focused Playwright live-test gate using the profile-defined browser and test command, save at least one non-sensitive screenshot under the profile-defined working directory's test-results folder, and report the exact result. Keep the browser open for the authentication helper's full bounded sign-in window; do not repeat an unchanged authentication failure. Do not skip the required browser gate or claim blocked authentication passed. Browser-only jobs must not perform implementation or PR work."
+          activeJob?.mode === "playwright-only"
+            ? "Retry only the browser-validation prerequisite and focused Playwright journey using the retained same-job script, selected environment and existing authentication. Default to unmasked full-page portal screenshots using page.screenshot({ path, fullPage: true }); do not ask again for default screenshot capture. Preserve explicit privacy rules and exclude credentials, sign-in/MFA screens and private/customer data. Do not retry an unchanged profile lock, copy browser state, delete a script still needed for continuation, change product source, or perform PR work. Report unavailable browser prerequisites as blocked and non-browser stages as skipped."
+            : "Reuse the repository-profile-defined browser authentication and all completed diagnosis, fix, review, and local validation evidence. Rerun only the blocked Playwright live-test gate using the profile-defined browser and test command, save at least one non-sensitive screenshot. Default to unmasked full-page portal screenshots using page.screenshot({ path, fullPage: true }) in the configured test-results folder; do not ask again for default screenshot capture. Preserve explicit privacy rules and exclude credentials, sign-in/MFA screens and private/customer data. Emit the terminal live-test result and continue to pull-request creation. Do not skip the live-test or PR stage."
       })
     });
     jobInputMessage.textContent =
@@ -2060,6 +4535,27 @@ retryLiveTestButton.addEventListener("click", async () => {
   } catch (error) {
     formError.textContent = error.message;
     retryLiveTestButton.disabled = false;
+  }
+}
+
+retryLiveTestButton.addEventListener("click", retryLiveTest);
+
+connectRetryLiveTestButton.addEventListener("click", async () => {
+  jobInputMessage.textContent = "";
+  formError.textContent = "";
+  connectRetryLiveTestButton.disabled = true;
+  try {
+    pendingRetryAfterConnectJobId = activeJob?.id ?? null;
+    renderPlaywrightStatus(
+      await connectPlaywright()
+    );
+    jobInputMessage.textContent =
+      "Sign in in the Edge window that opened. FixLab retries the live test automatically when authentication completes.";
+  } catch (error) {
+    pendingRetryAfterConnectJobId = null;
+    formError.textContent = error.message;
+    connectRetryLiveTestButton.disabled = false;
+    await refreshPlaywrightStatus();
   }
 });
 
@@ -2074,7 +4570,9 @@ skipLiveTestButton.addEventListener("click", async () => {
       body: JSON.stringify({
         action: "skip",
         details:
-          "The user explicitly chose to skip only the blocked authenticated Playwright live-test gate. Mark live-test skipped, preserve the exact unverified browser risk and missing screenshot evidence, do not report it as passed, and continue the safe pull-request outcome according to repository policy without repeating completed work."
+          activeJob?.mode === "playwright-only"
+            ? "The user explicitly chose to skip the blocked browser validation. Mark live-test skipped, retain the exact unverified risk and missing browser evidence, and leave diagnosis, reproduce, fix, review and pr skipped. Do not claim validation passed or perform implementation or PR work."
+            : "The user explicitly chose to skip only the blocked authenticated Playwright live-test gate. Mark live-test skipped, preserve the exact unverified browser risk and missing screenshot evidence, do not report it as passed, and continue the safe pull-request outcome according to repository policy without repeating completed work."
       })
     });
 
@@ -2117,6 +4615,11 @@ approvePullRequestButton.addEventListener("click", async () => {
 });
 
 playwrightCheck.addEventListener("click", refreshPlaywrightStatus);
+playwrightTarget.addEventListener("change", () => {
+  selectedAuthenticationReady = false;
+  if (repositoryReadiness) { renderReadiness(repositoryReadiness); }
+  void refreshPlaywrightStatus();
+});
 playwrightEvidenceRefresh.addEventListener(
   "click",
   refreshPlaywrightEvidence
@@ -2127,7 +4630,7 @@ playwrightConnect.addEventListener("click", async () => {
   playwrightConnect.disabled = true;
   try {
     renderPlaywrightStatus(
-      await fetchJson(`/api/playwright/connect${browserSelectionQuery()}`, { method: "POST" })
+      await connectPlaywright()
     );
   } catch (error) {
     formError.textContent = error.message;
@@ -2152,7 +4655,7 @@ onboardingSave.addEventListener("click", async () => {
     onboardingStatus.className = "badge passed";
     onboardingStatus.textContent = "Configured";
     onboardingMessage.textContent =
-      "Onboarding settings saved. Numeric bug loading is ready.";
+      "Onboarding settings saved. Numeric work item loading is ready.";
   } catch (error) {
     onboardingStatus.className = "badge blocked";
     onboardingStatus.textContent = "Save failed";
@@ -2162,14 +4665,1041 @@ onboardingSave.addEventListener("click", async () => {
   }
 });
 
-refresh();
-refreshMetrics();
-refreshPlaywrightStatus();
-refreshPlaywrightEvidence();
-refreshOnboarding();
-refreshBrowserSettings();
-refreshLiveConfig();
+const setupStepTitle = document.querySelector("#setup-step-title");
+const setupProgress = document.querySelector("#setup-progress");
+const setupProgressBar = document.querySelector("#setup-progress-bar");
+const setupStepList = document.querySelector("#setup-step-list");
+const setupBack = document.querySelector("#setup-back");
+const setupContinue = document.querySelector("#setup-continue");
+const setupReadinessList = document.querySelector("#setup-readiness-list");
+const setupReadinessMessage = document.querySelector("#setup-readiness-message");
+const setupAiStatus = document.querySelector("#setup-ai-status");
+const setupRefreshModels = document.querySelector("#setup-refresh-models");
+const setupWorkspacePath = document.querySelector("#setup-workspace-path");
+const setupLocalPath = document.querySelector("#setup-local-path");
+const setupConnectionRef = document.querySelector("#setup-connection-ref");
+const connectedSystemFields = document.querySelector("#connected-system-fields");
+const setupSapAdtStatus = document.querySelector("#setup-sap-adt-status");
+const setupInstallVscode = document.querySelector("#setup-install-vscode");
+const setupInstallSapAdt = document.querySelector("#setup-install-sap-adt");
+const setupSapAdtCommand = document.querySelector("#setup-sap-adt-command");
+const setupCheckSapAdt = document.querySelector("#setup-check-sap-adt");
+const setupSapLogonSystem = document.querySelector("#setup-sap-logon-system");
+const setupSapWorkflow = document.querySelector("#setup-sap-workflow");
+const setupLoadSapLogon = document.querySelector("#setup-load-sap-logon");
+const setupSapLogonStatus = document.querySelector("#setup-sap-logon-status");
+const setupSystem = document.querySelector("#setup-system");
+const setupClient = document.querySelector("#setup-client");
+const setupPackage = document.querySelector("#setup-package");
+const setupTransport = document.querySelector("#setup-transport");
+const setupObject = document.querySelector("#setup-object");
+const setupWorkspaceMessage = document.querySelector("#setup-workspace-message");
+const setupSelectWorkspace = document.querySelector("#setup-select-workspace");
+const setupDiscoverySummary = document.querySelector("#setup-discovery-summary");
+const setupLiveKind = document.querySelector("#setup-live-kind");
+const setupLiveFields = document.querySelector("#setup-live-fields");
+const setupLiveAuth = document.querySelector("#setup-live-auth");
+const setupLiveMessage = document.querySelector("#setup-live-message");
+const setupLiveAppSuggestion = document.querySelector("#setup-live-app-suggestion");
+const setupLiveRunnerSuggestion = document.querySelector("#setup-live-runner-suggestion");
+const setupLiveSuggestionMessage = document.querySelector("#setup-live-suggestion-message");
+let setupLiveSuggestions = { applications: [], runners: [] };
+const setupDefaultModel = document.querySelector("#setup-default-model");
+const setupSapModel = document.querySelector("#setup-sap-model");
+const setupSapModelField = document.querySelector("#setup-sap-model-field");
+const setupModelMessage = document.querySelector("#setup-model-message");
+const setupProfileReview = document.querySelector("#setup-profile-review");
+const setupReviewMessage = document.querySelector("#setup-review-message");
+const setupApproveProfile = document.querySelector("#setup-approve-profile");
+
+const workspaceSwitcher = document.querySelector("#workspace-switcher");
+const workspaceSelect = document.querySelector("#workspace-select");
+const workspaceAdd = document.querySelector("#workspace-add");
+const workspaceAddForm = document.querySelector("#workspace-add-form");
+const workspaceAddPath = document.querySelector("#workspace-add-path");
+const workspaceOpen = document.querySelector("#workspace-open");
+const workspaceSwitcherMessage = document.querySelector("#workspace-switcher-message");
+const setupStepNames = ["Readiness", "AI connection", "Workspace", "Discovery", "Models", "Review"];
+let setupStep = 0;
+let setupWorkspaceTypeValue = "local-repository";
+let setupSapTechnologyDetected = false;
+function escapeSetupHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/gu, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+}
+function setDashboardMode(mode) {
+  const dialog = document.querySelector("#setup-dialog");
+  if (mode === "setup" && !dialog.open) { dialog.showModal(); }
+  else if (mode !== "setup" && dialog.open) { dialog.close(); }
+}
+async function refreshWorkspaceList() {
+  try {
+    const result = await fetchJson("/api/workspaces");
+    workspaceSwitcher.hidden = !result.available;
+    if (!result.available) {
+      return;
+    }
+    const current = result.workspaces.find((workspace) => workspace.current);
+    workspaceSelect.replaceChildren(
+      new Option("Select a repository", ""),
+      ...result.workspaces.map((workspace) =>
+        new Option(`${workspace.name} — ${workspace.path} [${workspace.url ? "active" : "saved, inactive"}]`, workspace.path)
+      )
+    );
+    workspaceSelect.value = current?.path ?? "";
+    workspaceSwitcherMessage.textContent = result.warning ?? "";
+  } catch {
+    workspaceSwitcher.hidden = true;
+  }
+}
+
+function localWorkspaceUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
+      url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("The workspace address is not local.");
+  }
+  return url;
+}
+
+async function openWorkspace(path) {
+  workspaceOpen.disabled = true;
+  workspaceSelect.disabled = true;
+  workspaceSwitcherMessage.textContent = "Opening repository…";
+  try {
+    const workspace = await fetchJson("/api/workspaces/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path })
+    });
+    const url = localWorkspaceUrl(workspace.url);
+    window.location.assign(url.href);
+  } catch (error) {
+    workspaceSwitcherMessage.textContent = error.message;
+    workspaceOpen.disabled = false;
+    workspaceSelect.disabled = false;
+  }
+}
+
+workspaceAdd.addEventListener("click", () => {
+  workspaceAddForm.hidden = !workspaceAddForm.hidden;
+  if (!workspaceAddForm.hidden) {
+    workspaceAddPath.focus();
+  }
+});
+workspaceOpen.addEventListener("click", () => openWorkspace(workspaceAddPath.value.trim()));
+workspaceSelect.addEventListener("change", () => {
+  if (workspaceSelect.value) {
+    openWorkspace(workspaceSelect.value);
+  }
+});
+
+
+function renderSetupStep() {
+  setupStepTitle.textContent = setupStepNames[setupStep];
+  setupProgress.textContent = `Step ${setupStep + 1} of 6`;
+  setupProgressBar.setAttribute("aria-valuenow", String(setupStep + 1));
+  setupProgressBar.style.setProperty(
+    "--setup-progress",
+    `${((setupStep + 1) / 6) * 100}%`
+  );
+  setupBack.disabled = setupStep === 0;
+  setupContinue.textContent =
+    setupStep === 5 ? "Finish setup" : "Continue";
+  for (const item of setupStepList.querySelectorAll("[data-step]")) {
+    const step = Number(item.dataset.step);
+    item.classList.toggle("active", step === setupStep);
+  }
+  const setupStepIds = [
+    "setup-step-readiness",
+    "setup-step-ai",
+    "setup-step-workspace",
+    "setup-step-discovery",
+    "setup-step-models",
+    "setup-step-review"
+  ];
+  setupStepIds.forEach((id, index) => {
+    document.querySelector(`#${id}`).hidden = index !== setupStep;
+  });
+}
+
+async function refreshSetupReadiness() {
+  try {
+    const result = await fetchJson("/api/setup/readiness");
+    if (!setupWorkspacePath.value) {
+      setupWorkspacePath.value = result.workspace.repository || "";
+    }
+    const statuses = [
+      ["FixLab", true, result.fixlab.detail],
+      ["Node.js", result.node.available && result.node.compatible !== false, result.node.version || "Not detected"],
+      ["npm", result.npm, result.npm ? "Available" : "Not detected"],
+      ["Git", result.git, "Available"],
+      ["PowerShell 7", result.powershell, "Available"],
+      ["Copilot runtime", result.runtime.available, result.runtime.name],
+      ["Workspace", result.workspace.repositoryReady, result.workspace.repository]
+    ];
+    setupReadinessList.replaceChildren(
+      ...statuses.map(([name, ready, detail]) => {
+        const card = document.createElement("article");
+        card.className = `setup-status-card ${ready ? "ready" : "blocked"}`;
+        card.innerHTML = `<strong>${escapeSetupHtml(name)}</strong><span>${ready ? "Ready" : "Action needed"}</span><small>${escapeSetupHtml(detail)}</small>`;
+        return card;
+      })
+    );
+    setupReadinessMessage.textContent =
+      statuses.every((status) => status[1])
+        ? "Core prerequisites detected."
+        : "Some capabilities are unavailable. Setup can continue when the remaining items are not required.";
+  } catch (error) {
+    setupReadinessMessage.textContent = error.message;
+  }
+}
+
+async function refreshSetupModels() {
+  try {
+    const result = await fetchJson("/api/models");
+    const options = [
+      { id: "default", name: "Copilot default" },
+      ...(Array.isArray(result.models) ? result.models : [])
+        .filter((model) => model.id !== "default")
+    ];
+    setupDefaultModel.replaceChildren(
+      ...options.map((model) => new Option(model.name, model.id))
+    );
+    setupSapModel.replaceChildren(
+      new Option("Inherit default", ""),
+      ...options
+        .filter((model) => model.id !== "default")
+        .map((model) => new Option(model.name, model.id))
+    );
+    setupAiStatus.textContent = result.warning
+      ? `Copilot not ready: ${result.warning}`
+      : "Copilot model discovery ready.";
+    setupModelMessage.textContent =
+      options.length > 1
+        ? "Task and default model preferences are optional."
+        : "Copilot default is available.";
+  } catch (error) {
+    setupAiStatus.textContent =
+      `Model discovery unavailable: ${error.message}`;
+  }
+}
+
+function updateSetupSapModelVisibility() {
+  const applicable =
+    setupSapTechnologyDetected ||
+    (setupWorkspaceTypeValue !== "local-repository" && setupSapWorkflow.checked);
+  setupSapModelField.hidden = !applicable;
+  setupSapModel.disabled = !applicable;
+}
+
+function updateSetupLiveTestFields() {
+  const api = setupLiveKind.value === "api";
+  setupLiveFields.hidden = !setupLiveKind.value;
+  document.querySelector("#setup-live-api-warning").hidden = !api;
+  document.querySelector("#setup-live-api-fields").hidden = !api;
+  document.querySelector("#setup-live-auth-fields").hidden = setupLiveAuth.value !== "required";
+  document.querySelector("#setup-live-api-proof-field").hidden = !api;
+  setupLiveMessage.textContent = "";
+  renderSetupLiveSuggestions();
+}
+
+function renderSetupLiveSuggestions() {
+  const kind = setupLiveKind.value;
+  for (const [select, entries, placeholder] of [
+    [setupLiveAppSuggestion, setupLiveSuggestions.applications, "Select an application"],
+    [setupLiveRunnerSuggestion, setupLiveSuggestions.runners, "Select a runner"]
+  ]) {
+    const previous = select.value;
+    select.replaceChildren(new Option(placeholder, ""),
+      ...entries.map((entry, index) => ({ entry, index }))
+        .filter(({ entry }) => entry.kind === kind || entry.kind === "both")
+        .map(({ entry, index }) => new Option(
+          `${entry.directory || "Unspecified directory"} — ${entry.command || "command not identified"} (${entry.source})`,
+          String(index)
+        )));
+    if ([...select.options].some((option) => option.value === previous)) {
+      select.value = previous;
+    }
+  }
+}
+
+async function refreshSetupLiveSuggestions() {
+  setupLiveSuggestionMessage.textContent = "Checking repository files…";
+  try {
+    const result = await fetchJson("/api/setup/discovery");
+    setupLiveSuggestions = result.liveTestSuggestions ?? { applications: [], runners: [] };
+    renderSetupLiveSuggestions();
+    setupLiveSuggestionMessage.textContent =
+      `${setupLiveSuggestions.applications.length} application and ${setupLiveSuggestions.runners.length} runner suggestion(s) found. Authentication and health checks still need review.`;
+  } catch (error) {
+    setupLiveSuggestions = { applications: [], runners: [] };
+    renderSetupLiveSuggestions();
+    setupLiveSuggestionMessage.textContent = `Discovery unavailable: ${error.message}`;
+  }
+}
+
+document.querySelector("#setup-live-apply-suggestions").addEventListener("click", () => {
+  const app = setupLiveAppSuggestion.value === ""
+    ? null : setupLiveSuggestions.applications[Number(setupLiveAppSuggestion.value)];
+  const runner = setupLiveRunnerSuggestion.value === ""
+    ? null : setupLiveSuggestions.runners[Number(setupLiveRunnerSuggestion.value)];
+  if (!app && !runner) {
+    setupLiveSuggestionMessage.textContent = "Select an application or runner first.";
+    return;
+  }
+  for (const [id, value] of [
+    ["setup-live-app-dir", app?.directory],
+    ["setup-live-app-command", app?.command],
+    ["setup-live-port", app?.port],
+    ["setup-live-health", app?.healthUrl],
+    ["setup-live-test-dir", runner?.directory],
+    ["setup-live-test-command", runner?.command]
+  ]) {
+    const field = document.querySelector(`#${id}`);
+    if (!field.value && value !== null && value !== undefined) {
+      field.value = String(value);
+    }
+  }
+  setupLiveSuggestionMessage.textContent =
+    "Suggestions filled empty fields only. Review all values and choose authentication explicitly.";
+});
+
+let previousSetupLiveKind = "";
+const setupLiveDrafts = new Map();
+const setupLiveDraftFields = [
+  "setup-live-app-dir", "setup-live-app-command", "setup-live-port", "setup-live-health",
+  "setup-live-test-dir", "setup-live-test-command", "setup-live-auth",
+  "setup-live-auth-command", "setup-live-auth-paths", "setup-live-api-proof",
+  "setup-live-api-origins"
+];
+setupLiveKind.addEventListener("change", () => {
+  if (previousSetupLiveKind) {
+    setupLiveDrafts.set(previousSetupLiveKind, Object.fromEntries(
+      setupLiveDraftFields.map((id) => [id, document.getElementById(id).value])
+    ));
+  }
+  const draft = setupLiveDrafts.get(setupLiveKind.value) ?? {};
+  for (const id of setupLiveDraftFields) {
+    document.getElementById(id).value = draft[id] ?? "";
+  }
+  previousSetupLiveKind = setupLiveKind.value;
+  updateSetupLiveTestFields();
+});
+setupLiveAuth.addEventListener("change", updateSetupLiveTestFields);
+
+async function assertSetupApiGuard() {
+  try {
+    const capabilities = await fetchJson("/api/setup/live-test-capabilities");
+    if (capabilities.apiConfiguration === true) {
+      return;
+    }
+  } catch {
+    // Older servers do not expose this capability.
+  }
+  throw new Error("API setup capability is unavailable. Use the reviewed repository setup instead.");
+}
+
+function configureSetupLiveTest(profile) {
+  const mode = setupLiveKind.value;
+  if (!mode) {
+    return;
+  }
+  const value = (id) => document.querySelector(`#${id}`).value.trim();
+  const required = (id, label) => {
+    const text = value(id);
+    if (!text) {
+      throw new Error(`${label} is required for live-test configuration.`);
+    }
+    return text;
+  };
+  const relativePath = (id, label) => {
+    const path = required(id, label);
+    if (/^(?:[A-Za-z]:|[/\\])|(?:^|[/\\])\.\.(?:[/\\]|$)/u.test(path)) {
+      throw new Error(`${label} must be relative to the repository without parent traversal.`);
+    }
+    return path;
+  };
+  const appDirectory = relativePath("setup-live-app-dir", "Application working directory");
+  const appCommand = required("setup-live-app-command", "Application startup command");
+  const port = Number(required("setup-live-port", "Local application port"));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Local application port must be between 1 and 65535.");
+  }
+  let healthUrl;
+  try {
+    healthUrl = new URL(required("setup-live-health", "Local health URL"));
+  } catch {
+    throw new Error("Enter a valid local health URL.");
+  }
+  if (!["http:", "https:"].includes(healthUrl.protocol) ||
+      !["localhost", "127.0.0.1"].includes(healthUrl.hostname) ||
+      healthUrl.username || healthUrl.password || healthUrl.search || healthUrl.hash) {
+    throw new Error("The health URL must be a credential-free loopback URL without query or fragment.");
+  }
+  const testDirectory = relativePath("setup-live-test-dir", "Playwright working directory");
+  const testCommand = required("setup-live-test-command", "Playwright test command");
+  if (!setupLiveAuth.value) {
+    throw new Error("Select whether authentication is required.");
+  }
+  const existing = profile.browserAutomation ?? {};
+  const authentication = {
+    ...(existing.authentication ?? {}),
+    required: setupLiveAuth.value === "required"
+  };
+  if (authentication.required) {
+    authentication.command = required("setup-live-auth-command", "Sign-in command");
+    authentication.statusPaths = required("setup-live-auth-paths", "Authentication status paths")
+      .split(/\r?\n/u).map((path) => path.trim()).filter(Boolean);
+    if (authentication.statusPaths.some((path) =>
+      /^(?:[A-Za-z]:|[/\\])|(?:^|[/\\])\.\.(?:[/\\]|$)/u.test(path))) {
+      throw new Error("Authentication status paths must be relative without parent traversal.");
+    }
+    if (mode === "api") {
+      authentication.proofCommand = required("setup-live-api-proof", "API authentication proof command");
+    }
+  }
+  const dataSafety = { ...(existing.dataSafety ?? {}), productionAllowed: false };
+  if (mode === "api") {
+    dataSafety.allowedOrigins = required("setup-live-api-origins", "Approved API origins")
+      .split(/\r?\n/u).map((origin) => origin.trim()).filter(Boolean);
+    if (dataSafety.allowedOrigins.length > 16 || dataSafety.allowedOrigins.some((origin) => {
+      try {
+        const url = new URL(origin);
+        return url.origin !== origin || !(url.protocol === "https:" ||
+          (url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)));
+      } catch {
+        return true;
+      }
+    })) {
+      throw new Error("API origins must be credential-free HTTPS origins or loopback HTTP origins.");
+    }
+    dataSafety.allowedMethods = ["GET", "HEAD", "OPTIONS"];
+    dataSafety.policy = "Use approved non-production origins and read-only API requests.";
+  } else {
+    dataSafety.policy = "Use synthetic data and intercept mutating requests.";
+  }
+  const appName = mode === "api" ? "backend" : "frontend";
+  profile.applications = {
+    ...profile.applications,
+    [appName]: { ...profile.applications?.[appName], workingDirectory: appDirectory,
+      command: appCommand, port, healthUrl: healthUrl.href }
+  };
+  profile.browserAutomation = {
+    ...existing, mode, workingDirectory: testDirectory, package: "@playwright/test",
+    ...(mode === "browser" ? { browser: existing.browser ?? "chromium" } : {}),
+    testCommand, authentication, dataSafety,
+    testSynthesis: {
+      ...existing.testSynthesis,
+      enabled: true,
+      defaultDataSource: mode === "api" ? "non-production-read-only" : "synthetic-intercepted",
+      mutationMode: mode === "api" ? "none" : "intercepted",
+      requireScenarioEvidence: true
+    }
+  };
+}
+
+async function discoverSetupWorkspace() {
+  try {
+    const result = await fetchJson("/api/setup/discovery");
+    const components = result.proposed.components ?? [];
+    setupSapTechnologyDetected = [...components, ...(result.existing?.components ?? [])].some(
+      (component) => typeof component.technology === "string" &&
+        component.technology.startsWith("sap-")
+    );
+    updateSetupSapModelVisibility();
+    setupDiscoverySummary.replaceChildren(
+      ...components.map((component) => {
+        const card = document.createElement("article");
+        card.className = "setup-status-card";
+        card.innerHTML = `<strong>${escapeSetupHtml(component.id)}</strong><span>${escapeSetupHtml(component.technology)}</span><small>${escapeSetupHtml(component.path)}</small>`;
+        return card;
+      })
+    );
+    if (components.length === 0) {
+      setupDiscoverySummary.textContent =
+        "No manifests were discovered. The workspace can still be reviewed for generic commands.";
+    }
+    const profile = {
+      ...result.proposed,
+      ...result.existing,
+      components: result.existing?.components?.length
+        ? result.existing.components
+        : components
+    };
+    if (setupLiveKind.value === "api") {
+      await assertSetupApiGuard();
+    }
+    configureSetupLiveTest(profile);
+    if (result.workspaceContext) {
+      profile.workspaceType =
+        result.workspaceContext.workspaceType === "connected-system"
+          ? "connected-system"
+          : "repository";
+      profile.sapDevelopmentEnabled =
+        result.workspaceContext.sapDevelopmentEnabled === true;
+      if (
+        result.workspaceContext.connectionRef ||
+        result.workspaceContext.system ||
+        result.workspaceContext.client ||
+        result.workspaceContext.package ||
+        result.workspaceContext.transport ||
+        result.workspaceContext.objectRef
+      ) {
+        profile.provider = {
+          type: "approved-connection",
+          connectionRef: result.workspaceContext.connectionRef,
+          system: result.workspaceContext.system,
+          client: result.workspaceContext.client,
+          package: result.workspaceContext.package,
+          transport: result.workspaceContext.transport,
+          objectRef: result.workspaceContext.objectRef
+        };
+      }
+    }
+    if (setupDefaultModel.value !== "default") {
+      profile.ai = profile.ai ?? { taskModels: {} };
+      profile.ai.defaultModel = setupDefaultModel.value;
+    }
+    if (!setupSapModel.disabled && setupSapModel.value) {
+      profile.ai = profile.ai ?? { taskModels: {} };
+      profile.ai.taskModels = profile.ai.taskModels ?? {};
+      profile.ai.taskModels.sapDevelopment = setupSapModel.value;
+    }
+    setupProfileReview.textContent = JSON.stringify(profile, null, 2);
+    setupLiveMessage.textContent = "";
+    return true;
+  } catch (error) {
+    setupDiscoverySummary.textContent = error.message;
+    setupLiveMessage.textContent = error.message;
+    return false;
+  }
+}
+
+
+setupBack.addEventListener("click", () => {
+  if (setupStep > 0) {
+    setupStep -= 1;
+    renderSetupStep();
+  }
+});
+
+function setupWorkspaceRequest() {
+  const workspace = {
+    workspaceType: setupWorkspaceTypeValue,
+    workspacePath: setupWorkspacePath.value
+  };
+  if (setupWorkspaceTypeValue !== "local-repository") {
+    Object.assign(workspace, {
+      sapDevelopmentEnabled: setupSapWorkflow.checked,
+      connectionRef: setupConnectionRef.value,
+      system: setupSystem.value,
+      client: setupClient.value,
+      package: setupPackage.value,
+      transport: setupTransport.value,
+      objectRef: setupObject.value
+    });
+  }
+  return workspace;
+}
+
+function navigateToSetupWorkspace(body, step) {
+  if (body.status !== "switch") {
+    return false;
+  }
+  const url = localWorkspaceUrl(body.url);
+  url.hash = `setup=${step}`;
+  window.location.assign(url.href);
+  return true;
+}
+
+async function restoreSetupWorkspace() {
+  const step = new URLSearchParams(window.location.hash.slice(1)).get("setup");
+  if (step !== "workspace" && step !== "discovery") {
+    return;
+  }
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  setDashboardMode("setup");
+  setupStep = step === "workspace" ? 2 : 3;
+  renderSetupStep();
+  setupContinue.disabled = true;
+  setupSelectWorkspace.disabled = true;
+  try {
+    const result = await fetchJson("/api/setup/context");
+    const context = result.workspaceContext;
+    const card = [...document.querySelectorAll(".setup-workspace-card")]
+      .find((item) => item.dataset.workspaceType === context.workspaceType);
+    if (!card) {
+      throw new Error("Could not restore the selected workspace type.");
+    }
+    card.click();
+    setupWorkspacePath.value = result.workspacePath || "";
+    setupSapWorkflow.checked = context.sapDevelopmentEnabled === true;
+    setupConnectionRef.value = context.connectionRef || "";
+    setupSystem.value = context.system || "";
+    setupClient.value = context.client || "";
+    setupPackage.value = context.package || "";
+    setupTransport.value = context.transport || "";
+    setupObject.value = context.objectRef || "";
+    updateSetupSapModelVisibility();
+    setupWorkspaceMessage.textContent = `Workspace selected: ${context.workspaceType}.`;
+    if (setupStep === 3) {
+      await refreshSetupLiveSuggestions();
+    }
+  } catch (error) {
+    setupStep = 2;
+    renderSetupStep();
+    setupWorkspaceMessage.textContent = `Could not restore setup: ${error.message}`;
+  } finally {
+    setupContinue.disabled = false;
+    setupSelectWorkspace.disabled = false;
+  }
+}
+
+async function refreshSapAdtPrerequisites() {
+  setupSapAdtStatus.textContent = "Checking VS Code and SAP ADT…";
+  setupInstallVscode.hidden = true;
+  setupInstallSapAdt.hidden = true;
+  setupSapAdtCommand.hidden = true;
+  try {
+    const result = await fetchJson("/api/setup/sap-adt");
+    const vscode = result.vscode.detected
+      ? `VS Code found: ${result.vscode.path}`
+      : "VS Code was not found in standard locations or PATH.";
+    const extension = result.extension.installed === true
+      ? "SAP ADT extension found in the default VS Code extensions folder."
+      : result.extension.installed === false
+        ? "SAP ADT extension not found in the default VS Code extensions folder."
+        : "Could not inspect the default VS Code extensions folder.";
+    setupSapAdtStatus.textContent = `${vscode} ${extension} Custom installations may not be detected.`;
+    setupInstallVscode.hidden = result.vscode.detected;
+    setupInstallSapAdt.hidden = result.extension.installed === true;
+    setupSapAdtCommand.hidden =
+      !result.vscode.detected || result.extension.installed === true;
+  } catch {
+    setupSapAdtStatus.textContent = "Could not check SAP ADT prerequisites. Check your VS Code installation manually.";
+    setupInstallVscode.hidden = false;
+    setupInstallSapAdt.hidden = false;
+  }
+}
+
+setupCheckSapAdt.addEventListener("click", refreshSapAdtPrerequisites);
+
+setupLoadSapLogon.addEventListener("click", async () => {
+  setupLoadSapLogon.disabled = true;
+  setupSapLogonStatus.textContent = "Reading SAP Logon system names…";
+  try {
+    const result = await fetchJson("/api/setup/sap-logon-systems", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    const systems = Array.isArray(result.systems) ? result.systems : [];
+    setupSapLogonSystem.replaceChildren(
+      new Option(systems.length ? "Select a system" : "No systems found", ""),
+      ...systems.map((name) => new Option(name, name))
+    );
+    setupSapLogonSystem.disabled = systems.length === 0;
+    setupSapLogonStatus.textContent =
+      `${systems.length} system(s) found. Selecting a name does not connect or create an ADT destination.${result.warning ? ` ${result.warning}` : ""}`;
+  } catch {
+    setupSapLogonSystem.disabled = true;
+    setupSapLogonStatus.textContent = "Could not load SAP Logon systems. You can enter a system reference manually.";
+  } finally {
+    setupLoadSapLogon.disabled = false;
+  }
+});
+
+setupSapLogonSystem.addEventListener("change", () => {
+  if (setupSapLogonSystem.value) {
+    setupSystem.value = setupSapLogonSystem.value;
+    setupSapWorkflow.checked = true;
+    updateSetupSapModelVisibility();
+  }
+});
+
+setupSapWorkflow.addEventListener("change", updateSetupSapModelVisibility);
+
+setupSelectWorkspace.addEventListener("click", async () => {
+  setupWorkspaceMessage.textContent = "";
+  try {
+    const body = await fetchJson("/api/setup/workspace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(setupWorkspaceRequest())
+    });
+    if (navigateToSetupWorkspace(body, "workspace")) {
+      return;
+    }
+    setupWorkspaceMessage.textContent =
+      `Workspace selected: ${body.workspaceType}.`;
+    await refreshWorkspaceList();
+  } catch (error) {
+    setupWorkspaceMessage.textContent = error.message;
+  }
+});
+
+setupRefreshModels.addEventListener("click", refreshSetupModels);
+
+function openReviewedRepositorySetup() {
+  setDashboardMode("workspace");
+  document.querySelector("#add-local-repository").click();
+  document.querySelector("#repository-onboarding-answer").value = setupWorkspacePath.value;
+  document.querySelector("#repository-onboarding-message").textContent = "Review and approve the repository plan here. Model and connected-provider preferences shown in the previous wizard have not been saved.";
+}
+setupApproveProfile.addEventListener("click", openReviewedRepositorySetup);
+document.querySelector("#setup-open-reviewed").addEventListener("click", openReviewedRepositorySetup);
+
+setupContinue.addEventListener("click", async () => {
+  if (setupStep === 0) {
+    await refreshSetupReadiness();
+  } else if (setupStep === 1) {
+    await refreshSetupModels();
+  } else if (setupStep === 2) {
+    try {
+      const body = await fetchJson("/api/setup/workspace", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(setupWorkspaceRequest())
+      });
+      if (navigateToSetupWorkspace(body, "discovery")) {
+        return;
+      }
+    } catch (error) {
+      setupWorkspaceMessage.textContent = error.message;
+      return;
+    }
+  } else if (setupStep === 3) {
+    if (!await discoverSetupWorkspace()) { return; }
+  } else if (setupStep === 4) {
+    if (!await discoverSetupWorkspace()) { return; }
+  } else if (setupStep === 5) {
+    setupReviewMessage.textContent =
+      "Continue to the separate reviewed repository setup. Model and provider preferences are not saved there.";
+  }
+  if (setupStep < 5) {
+    setupStep += 1;
+    renderSetupStep();
+    if (setupStep === 3) {
+      await refreshSetupLiveSuggestions();
+    }
+  }
+});
+
+for (const card of document.querySelectorAll(".setup-workspace-card")) {
+  card.addEventListener("click", () => {
+    for (const sibling of document.querySelectorAll(".setup-workspace-card")) {
+      sibling.classList.remove("selected");
+      sibling.setAttribute("aria-pressed", "false");
+    }
+    card.classList.add("selected");
+    card.setAttribute("aria-pressed", "true");
+    setupWorkspaceTypeValue = card.dataset.workspaceType;
+    setupSapTechnologyDetected = false;
+    updateSetupSapModelVisibility();
+    const connected = setupWorkspaceTypeValue === "connected-system";
+    setupWorkspacePath.disabled = connected;
+    setupLocalPath.hidden = connected;
+    connectedSystemFields.hidden = !connected;
+    if (connected) {
+      refreshSapAdtPrerequisites();
+    }
+    setupConnectionRef.disabled = !connected;
+    setupSystem.disabled = !connected;
+    setupClient.disabled = !connected;
+    setupPackage.disabled = !connected;
+    setupTransport.disabled = !connected;
+    setupObject.disabled = !connected;
+  });
+}
+
+
+document.querySelector("#setup-wizard-open").addEventListener("click", () => {
+  setDashboardMode("setup");
+  renderSetupStep();
+  void refreshSetupReadiness();
+});
+document.querySelector("#setup-dialog-close").addEventListener("click", () => setDashboardMode("workspace"));
+renderSetupStep();
+
+const refreshModelsButton = document.querySelector("#refresh-models");
+const modelStatus = document.querySelector("#model-status");
+const providerCapabilitiesStatus = document.querySelector("#provider-capabilities-status");
+const sapContextGrid = document.querySelector("#sap-context-grid");
+const jobTargetField = document.querySelector("#job-target-field");
+const jobTargetSelect = document.querySelector("#job-target");
+const sapTaskOption = document.querySelector("#sap-task-option");
+const taskTypeSelect = document.querySelector("#task-type");
+const useModelPreference = document.querySelector("#use-model-preference");
+let sapJobAvailable = false;
+
+async function refreshAvailableModels() {
+  refreshModelsButton.disabled = true;
+  try {
+    const result = await fetchJson("/api/models");
+    const previous = modelSelect.value;
+    const models = Array.isArray(result.models) ? result.models : [];
+    if (result.warning && models.every((model) => model.id === "default")) {
+      taskTypeSelect.disabled = true;
+      useModelPreference.checked = false;
+      useModelPreference.disabled = true;
+      modelStatus.textContent = `${result.warning} The configured model remains unchanged.`;
+      return;
+    }
+    modelSelect.replaceChildren(
+      new Option("Copilot default", ""),
+      ...models.filter((model) => model.id !== "default").map((model) => new Option(model.name, model.id))
+    );
+    if (previous && ![...modelSelect.options].some((option) => option.value === previous)) {
+      modelSelect.add(new Option(`${previous} (current, not discovered)`, previous));
+    }
+    if ([...modelSelect.options].some((option) => option.value === previous)) {modelSelect.value = previous;}
+    modelControl.hidden = result.runtime !== "copilot";
+    modelSelect.disabled = result.runtime !== "copilot";
+    useModelPreference.disabled = result.runtime !== "copilot" || result.taskPreferencesSupported !== true;
+    if (useModelPreference.disabled) { useModelPreference.checked = false; }
+    taskTypeSelect.disabled = useModelPreference.disabled || !useModelPreference.checked;
+    modelConfigured = true;
+    modelStatus.textContent = result.warning || (useModelPreference.disabled
+      ? "Models loaded. Task-specific preferences are unavailable on this server."
+      : "Models and task preferences are available.");
+  } catch (error) {
+    taskTypeSelect.disabled = true;
+    useModelPreference.checked = false;
+    useModelPreference.disabled = true;
+    modelStatus.textContent = `Model discovery unavailable; the configured model remains unchanged. ${error.message}`;
+  } finally {
+    refreshModelsButton.disabled = false;
+  }
+}
+
+useModelPreference.addEventListener("change", () => {
+  taskTypeSelect.disabled = useModelPreference.disabled || !useModelPreference.checked;
+});
+
+async function refreshProviderCapabilities() {
+  try {
+    const result = await fetchJson("/api/provider-capabilities");
+    const sapAvailable = result.sapAvailable === true;
+    const supportedWorkspace = ["repository", "connected-system", "hybrid"].includes(result.workspaceType);
+    sapJobAvailable = sapAvailable && supportedWorkspace;
+    jobTargetField.hidden = !sapJobAvailable;
+    jobTargetSelect.disabled = !sapJobAvailable;
+    jobTargetSelect.querySelector('option[value="repository"]').disabled =
+      result.workspaceType === "connected-system";
+    if (!sapJobAvailable) {
+      jobTargetSelect.value = "repository";
+    } else if (result.workspaceType === "connected-system") {
+      jobTargetSelect.value = "sap";
+    }
+    updateSapJobFields();
+    if (result.provider) {
+      providerCapabilitiesStatus.textContent =
+        `Connected workspace: ${result.workspaceType}; provider ${result.provider.type ?? "configured"}; operations ${result.operations?.join(", ") || "none available"}.`;
+    } else {
+      providerCapabilitiesStatus.textContent =
+        `Workspace: ${result.workspaceType}. No connected-system provider is configured; local repository workflows remain available.`;
+    }
+    if (Array.isArray(result.limitations) && result.limitations.length) {
+      providerCapabilitiesStatus.textContent += ` ${result.limitations.join(" ")}`;
+    }
+  } catch (error) {
+    sapContextGrid.hidden = true;
+    sapJobAvailable = false;
+    jobTargetField.hidden = true;
+    jobTargetSelect.disabled = true;
+    for (const input of sapContextGrid.querySelectorAll("input")) {
+      input.disabled = true;
+    }
+    sapTaskOption.hidden = true;
+    sapTaskOption.disabled = true;
+    if (taskTypeSelect.value === "sapDevelopment") {
+      taskTypeSelect.value = "";
+    }
+    providerCapabilitiesStatus.textContent =
+      `Provider capability discovery unavailable: ${error.message}`;
+  }
+}
+
+function updateSapJobFields() {
+  const sapTarget = sapJobAvailable && jobTargetSelect.value === "sap";
+  sapContextGrid.hidden = !sapTarget;
+  sapTaskOption.hidden = !sapTarget;
+  sapTaskOption.disabled = !sapTarget;
+  if (!sapTarget && taskTypeSelect.value === "sapDevelopment") {
+    taskTypeSelect.value = "";
+  }
+  for (const input of sapContextGrid.querySelectorAll("input")) {
+    input.disabled = sapContextGrid.hidden;
+  }
+}
+
+jobTargetSelect.addEventListener("change", updateSapJobFields);
+
+refreshModelsButton.addEventListener("click", refreshAvailableModels);
+
+const setupOnlyLanding = document.querySelector("#setup-only-landing");
+const setupOnlyStatus = document.querySelector("#setup-only-status");
+const setupOnlyOpen = document.querySelector("#setup-only-open");
+const setupOnlyRetry = document.querySelector("#setup-only-retry");
+const setupOnlyDialog = document.querySelector("#setup-only-dialog");
+const setupOnlyForm = document.querySelector("#setup-only-form");
+const setupOnlyRepository = document.querySelector("#setup-only-repository");
+const setupOnlySaved = document.querySelector("#setup-only-saved");
+const setupOnlyRefreshWorkspaces = document.querySelector("#setup-only-refresh-workspaces");
+const setupOnlyWorkspacesMessage = document.querySelector("#setup-only-workspaces-message");
+const setupOnlySubmit = document.querySelector("#setup-only-submit");
+const setupOnlyMessage = document.querySelector("#setup-only-message");
+const setupOnlyReadiness = document.querySelector("#setup-only-readiness");
+const appShell = document.querySelector(".app-shell");
+let setupOnlyCanSelect = false;
+let setupOnlyBusy = false;
+
+function setDashboardAvailability(mode, status) {
+  const changed = dashboardAvailability !== mode;
+  dashboardAvailability = mode;
+  appShell.hidden = mode !== "attached";
+  appShell.inert = mode !== "attached";
+  setupOnlyLanding.hidden = mode === "attached";
+  if (mode === "attached") {
+    if (setupOnlyDialog.open) { setupOnlyDialog.close(); }
+    return changed;
+  }
+  setupOnlyCanSelect = status.capabilities?.repositorySelection === true;
+  setupOnlyOpen.hidden = !setupOnlyCanSelect;
+  setupOnlyRetry.hidden = true;
+  setupOnlyStatus.textContent = setupOnlyCanSelect
+    ? "Choose an existing configured repository to open its dashboard. No job is running here."
+    : "Repository selection is unavailable on this setup host.";
+  if (changed) {
+    activeJob = null;
+    selectedJobId = null;
+    dashboardRepository = "";
+    observedJobs.clear();
+    for (const dialog of document.querySelectorAll("dialog[open]")) {
+      if (dialog !== setupOnlyDialog) { dialog.close(); }
+    }
+    if (setupOnlyCanSelect && !setupOnlyDialog.open) { setupOnlyDialog.showModal(); }
+    void refreshSetupOnlyReadiness();
+    if (setupOnlyCanSelect) { void refreshSetupOnlyWorkspaces(); }
+  }
+  return changed;
+}
+
+async function refreshSetupOnlyReadiness() {
+  setupOnlyReadiness.textContent = "Checking local prerequisites…";
+  try {
+    const readiness = await fetchJson("/api/setup/readiness");
+    const missing = [];
+    if (!readiness.node?.available || readiness.node.compatible === false) { missing.push("compatible Node.js"); }
+    if (!readiness.git) { missing.push("Git"); }
+    if (!readiness.npm) { missing.push("npm"); }
+    if (dashboardAvailability !== "setup-only") { return; }
+    setupOnlyReadiness.textContent = missing.length
+      ? `Check these prerequisites: ${missing.join(", ")}.`
+      : "Node.js, npm and Git were detected. Repository readiness is checked when opened.";
+  } catch {
+    if (dashboardAvailability === "setup-only") {
+      setupOnlyReadiness.textContent = "Could not check prerequisites; verify them manually.";
+    }
+  }
+}
+
+async function refreshSetupOnlyWorkspaces() {
+  setupOnlyRefreshWorkspaces.disabled = true;
+  setupOnlyWorkspacesMessage.textContent = "Loading saved repositories…";
+  try {
+    const result = await fetchJson("/api/workspaces");
+    if (dashboardAvailability !== "setup-only") { return; }
+    if (!result.available || !Array.isArray(result.workspaces)) {
+      throw new Error("Saved repositories are unavailable.");
+    }
+    const workspaces = result.workspaces.filter((workspace) =>
+      typeof workspace.path === "string" && workspace.path.trim());
+    setupOnlySaved.replaceChildren(
+      new Option("Enter a path or choose a saved repository", ""),
+      ...workspaces.map((workspace) => new Option(
+        `${typeof workspace.name === "string" && workspace.name ? workspace.name : workspace.path} — ${workspace.path}`,
+        workspace.path
+      ))
+    );
+    setupOnlyWorkspacesMessage.textContent = result.warning ||
+      (workspaces.length ? "Choosing a repository only fills the path; opening still requires confirmation." :
+        "No saved repositories. Enter a configured repository path.");
+  } catch {
+    if (dashboardAvailability === "setup-only") {
+      setupOnlyWorkspacesMessage.textContent = "Saved repositories are unavailable. Enter a configured repository path.";
+    }
+  } finally {
+    setupOnlyRefreshWorkspaces.disabled = false;
+  }
+}
+
+setupOnlySaved.addEventListener("change", () => {
+  if (setupOnlySaved.value) { setupOnlyRepository.value = setupOnlySaved.value; }
+});
+setupOnlyRefreshWorkspaces.addEventListener("click", () => { void refreshSetupOnlyWorkspaces(); });
+
+setupOnlyOpen.addEventListener("click", () => {
+  if (dashboardAvailability === "setup-only" && setupOnlyCanSelect && !setupOnlyDialog.open) {
+    setupOnlyDialog.showModal();
+  }
+});
+document.querySelector("#setup-only-close").addEventListener("click", () => setupOnlyDialog.close());
+setupOnlyRetry.addEventListener("click", () => { void refresh(); });
+setupOnlyForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const repository = setupOnlyRepository.value.trim();
+  const instanceId = dashboardInstanceId;
+  if (dashboardAvailability !== "setup-only" || !setupOnlyCanSelect ||
+      !instanceId || !repository || setupOnlyBusy) {
+    setupOnlyMessage.textContent = "Choose a repository after the setup host is ready.";
+    return;
+  }
+  if (!window.confirm(`Open the existing configured repository at:\n${repository}\n\nNo profile will be created or changed, and no job will be started.`)) {
+    return;
+  }
+  setupOnlyBusy = true;
+  setupOnlySubmit.disabled = true;
+  setupOnlyMessage.textContent = "Checking repository…";
+  try {
+    const result = await fetchJson("/api/setup/workspace", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, repository, confirmed: true })
+    });
+    if (dashboardAvailability !== "setup-only" || dashboardInstanceId !== instanceId ||
+        result.status !== "switch" || result.startedJob !== false) {
+      throw new Error("The setup host changed or did not return a safe workspace handoff.");
+    }
+    window.location.assign(localWorkspaceUrl(result.url).href);
+  } catch (error) {
+    setupOnlyMessage.textContent = `${error.message} No repository profile was changed.`;
+  } finally {
+    setupOnlyBusy = false;
+    setupOnlySubmit.disabled = false;
+  }
+});
+
+function startRepositoryServices() {
+  void refreshMetrics();
+  void refreshPlaywrightStatus();
+  void refreshFrontendStatus();
+  void refreshPlaywrightEvidence();
+  void refreshOnboarding();
+  void refreshRepositories();
+  void refreshWatcherHistory();
+  void refreshSessions();
+  void refreshLiveConfig();
+  void refreshBrowserSettings();
+  void refreshWorkspaceList();
+  void restoreSetupWorkspace();
+  void refreshProviderCapabilities();
+}
+
+void refresh();
 setInterval(refresh, 1000);
-setInterval(refreshMetrics, 5000);
-setInterval(refreshPlaywrightStatus, 5000);
-setInterval(refreshPlaywrightEvidence, 10000);
+for (const [callback, interval] of [
+  [refreshMetrics, 5000], [refreshWatcherHistory, 5000], [refreshPlaywrightStatus, 5000],
+  [refreshFrontendStatus, 5000], [refreshSessions, 5000], [refreshPlaywrightEvidence, 10000]
+]) {
+  setInterval(() => { if (dashboardAvailability === "attached") { void callback(); } }, interval);
+}

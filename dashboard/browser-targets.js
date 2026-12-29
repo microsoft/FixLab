@@ -1,38 +1,9 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
+import { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
+export { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
 
-export function configuredValidationEnvironments(profile) {
-  const configured = Array.isArray(profile?.environments)
-    ? profile.environments
-    : Object.keys(profile?.environments ?? {});
-  const seen = new Set();
-  return configured.filter((value) => {
-    if (typeof value !== "string") { return false; }
-    const normalized = value.trim().toLowerCase();
-    if (!normalized || value.trim().length > 64 ||
-        ["prod", "prd", "production"].includes(normalized) || seen.has(normalized)) {
-      return false;
-    }
-    seen.add(normalized);
-    return true;
-  }).map((value) => value.trim());
-}
-
-export function validateTargetEnvironment(value, environments) {
-  if (value === undefined || value === null || value === "") { return ""; }
-  if (typeof value !== "string") { throw new Error("targetEnvironment must be a string"); }
-  const requested = value.trim();
-  if (["prod", "prd", "production"].includes(requested.toLowerCase())) {
-    throw new Error("targetEnvironment must be a non-production environment");
-  }
-  const selected = environments.find((environment) => environment.toLowerCase() === requested.toLowerCase());
-  if (!selected) {
-    throw new Error("targetEnvironment must be one of the repository profile environments");
-  }
-  return selected;
-}
-
-export function canonicalStatePath(path, workingDirectory) {
+export function canonicalBrowserStatePath(path, workingDirectory) {
   const absolute = resolve(workingDirectory, path.replaceAll("\\", sep).replaceAll("/", sep));
   let parent = absolute;
   const suffix = [];
@@ -52,6 +23,8 @@ export function canonicalStatePath(path, workingDirectory) {
     }
   }
 }
+
+export const canonicalStatePath = canonicalBrowserStatePath;
 
 export function configuredBrowserWriteScopes(profile) {
   const configured = profile.browserAutomation?.dataSafety?.browserWrites ?? {};
@@ -153,7 +126,25 @@ export function updateBrowserSettings(profile, rows, repository) {
   return next;
 }
 
-export function configuredBrowserTargets(profile, repository) {
+export function browserAuthenticationProtectedPaths(profile, repository) {
+  const browser = profile.browserAutomation ?? {};
+  const local = browser.authentication?.statusPaths ?? [];
+  if (!Array.isArray(local) || local.some(path => typeof path !== "string")) {
+    throw new Error("Authentication status paths must be an array of strings.");
+  }
+  const workingDirectory = resolve(repository, browser.workingDirectory ??
+    profile.applications?.frontend?.workingDirectory ?? ".");
+  return [
+    ...local,
+    ...Object.values(configuredBrowserTargets(profile, repository)).flatMap(target => target.statusPaths)
+  ].map(path => canonicalBrowserStatePath(path, workingDirectory));
+}
+
+function overlaps(a, b) {
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+export function configuredBrowserTargets(profile, repository = process.cwd()) {
   const writeScopes = configuredBrowserWriteScopes(profile);
   const targets = profile.browserAutomation?.targets;
   if (targets === undefined) { return {}; }
@@ -164,21 +155,24 @@ export function configuredBrowserTargets(profile, repository) {
     throw new Error("Hosted browser targets require at most eight explicitly non-production UI targets.");
   }
   const environments = configuredValidationEnvironments(profile);
-  const localPaths = profile.browserAutomation.authentication?.statusPaths ?? [];
-  if (!Array.isArray(localPaths) || localPaths.some((path) => typeof path !== "string")) {
-    throw new Error("Authentication status paths must be an array of strings.");
+  const localStatePaths = profile.browserAutomation.authentication?.statusPaths ?? [];
+  if (!Array.isArray(localStatePaths) || localStatePaths.some(path => typeof path !== "string")) {
+    throw new Error("Local authentication status paths must be an array of strings before configuring hosted targets.");
   }
   const workingDirectory = resolve(repository, profile.browserAutomation.workingDirectory ??
     profile.applications?.frontend?.workingDirectory ?? ".");
-  const stateRoot = canonicalStatePath(".", workingDirectory).replace(/\/?$/u, "/");
-  const statePaths = localPaths.map((path) => canonicalStatePath(path, workingDirectory));
-  const normalized = {};
+  const canonicalWorkingDirectory = canonicalBrowserStatePath(".", workingDirectory);
+  const stateRoot = canonicalWorkingDirectory.endsWith("/")
+    ? canonicalWorkingDirectory : `${canonicalWorkingDirectory}/`;
+  const statePaths = localStatePaths.map(path => canonicalBrowserStatePath(path, workingDirectory));
+  const normalizedTargets = {};
   for (const [id, target] of Object.entries(targets)) {
     if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || id === "local" ||
         !target || typeof target !== "object" || Array.isArray(target) ||
-        Object.keys(target).some((key) => !["environment", "url", "statusPaths"].includes(key)) ||
+        Object.keys(target).some(key => !["environment", "url", "statusPaths"].includes(key)) ||
         typeof target.environment !== "string" ||
-        !environments.some((environment) => environment.toLowerCase() === target.environment.trim().toLowerCase())) {
+        !environments.some(environment => environment.toLowerCase() === target.environment.trim().toLowerCase()) ||
+        /^(?:prod|prd|production|live|local)$/iu.test(target.environment.trim())) {
       throw new Error("Each hosted browser target requires a named, profile-approved non-production environment.");
     }
     if (typeof target.url !== "string" || target.url.length > 2000) {
@@ -190,32 +184,29 @@ export function configuredBrowserTargets(profile, repository) {
       throw new Error("Hosted browser targets require exact credential-free HTTPS origins.");
     }
     if (!Array.isArray(target.statusPaths) || !target.statusPaths.length ||
-        target.statusPaths.length > 8 || target.statusPaths.some((path) =>
+        target.statusPaths.length > 8 || target.statusPaths.some(path =>
           typeof path !== "string" || !path || path.length > 500 || path !== path.trim() ||
-          !path.replaceAll("\\", "/").split("/").some((part) => part && part !== ".") ||
+          !path.replaceAll("\\", "/").split("/").some(part => part && part !== ".") ||
           /[\u0000-\u001f]|^[\\/]|:|(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(path))) {
       throw new Error("Hosted browser targets require repository-contained authentication status paths.");
     }
-    for (const path of target.statusPaths.map((value) => canonicalStatePath(value, workingDirectory))) {
-      if (!path.startsWith(stateRoot)) {
-        throw new Error("Hosted authentication state must remain inside its working directory.");
+    for (const path of target.statusPaths.map(path => canonicalBrowserStatePath(path, workingDirectory))) {
+      if (path === canonicalWorkingDirectory || !path.startsWith(stateRoot)) {
+        throw new Error("Hosted authentication status paths must remain contained within their working directory.");
       }
-      if (statePaths.some((existing) => path === existing ||
-          path.startsWith(`${existing}/`) || existing.startsWith(`${path}/`))) {
-        throw new Error("Hosted authentication state must be separate from local and other target state.");
+      if (statePaths.some(existing => overlaps(path, existing))) {
+        throw new Error("Hosted authentication status paths must be separate from local and other target state.");
       }
       statePaths.push(path);
     }
-    normalized[id] = {
-      ...target, url: url.origin,
+    normalizedTargets[id] = { ...target, url: url.origin,
       environment: validateTargetEnvironment(target.environment, environments),
-      writeScope: writeScopes[target.environment.toLowerCase()] ?? null
-    };
+      writeScope: writeScopes[target.environment.trim().toLowerCase()] ?? null };
   }
-  return normalized;
+  return normalizedTargets;
 }
 
-export function selectedBrowserTarget(profile, id, environment, mode, repository) {
+export function selectedBrowserTarget(profile, id = "", environment, mode, repository = process.cwd()) {
   const targets = configuredBrowserTargets(profile, repository);
   if (id === "" || id === "local" || id === undefined) { return null; }
   if (typeof id !== "string" || !Object.hasOwn(targets, id)) {
@@ -224,7 +215,7 @@ export function selectedBrowserTarget(profile, id, environment, mode, repository
   const target = targets[id];
   if (mode !== "playwright-only" ||
       validateTargetEnvironment(environment, configuredValidationEnvironments(profile)) !== target.environment) {
-    throw new Error("Live-site targets require Playwright validation only and their approved environment.");
+    throw new Error("Hosted browser targets require a browser-only job in their explicitly selected environment.");
   }
   return { id, ...target };
 }

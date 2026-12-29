@@ -1,24 +1,42 @@
 #!/usr/bin/env node
 
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+  constants,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
-  readFileSync
+  readFileSync,
+  statSync,
+  unlinkSync,
+  writeFileSync
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { componentRetrievalGuidance } from "../dashboard/affected-surface.js";
+import { createInterface } from "node:readline/promises";
+import { createServer as createNetServer } from "node:net";
 import { fileURLToPath } from "node:url";
+import { normalizeExecutionMode } from "../core/capability-registry.js";
+import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
 import {
   buildAgencyInvocation,
   buildCopilotInvocation,
+  copilotModelArguments,
   configuredValidationEnvironments,
+  configuredTestSynthesis,
   createDashboardServer,
+  createSetupOnlyDashboardServer,
+  createRuntimeExecutor,
   DEFAULT_DASHBOARD_PORT,
   FIXLAB_RUNTIMES,
+  HYDRAFUSION_MODEL,
   inspectRepository,
   storeJobStageInputs,
+  linkedDependencyDirectories,
+  validateCopilotModel,
   validateTargetEnvironment,
   validateLiveTestProfile,
   validateStateNamespace,
@@ -38,6 +56,39 @@ import {
   repositoryTestFile,
   testingStageGuidance
 } from "../dashboard/testing.js";
+import { runChat } from "../dashboard/chat.js";
+import { probeTimeoutMs, runJobPreflight } from "../dashboard/preflight.js";
+import {
+  parseKeepAwakeMinutes,
+  runKeepAwake,
+  startKeepAwake,
+  stopKeepAwake
+} from "./keep-awake.js";
+import { runStructuredCommand } from "./structured-command.js";
+import { launchSetupOnlyDashboard } from "./setup-only-dashboard.js";
+import { createWorkspaceRegistry } from "../dashboard/workspace-registry.js";
+import {
+  applyWorktreeSetup,
+  browserConfigurationErrors,
+  buildQuerySetupPrompt,
+  planWorktreeSetup,
+  REPOSITORY_PROMPT_NAMES,
+  setupPath
+} from "../dashboard/repository-setup.js";
+import { runValidationGate } from "./validation-gate-client.js";
+import { applySharedSetup, planSharedSetup } from "../dashboard/shared-worktree.js";
+import { quoteWindowsArgument } from "../dashboard/windows-executor.js";
+import { installNotifications } from "./notifications.js";
+import { linkedApiProofPlan, runLinkedApiProof } from "../dashboard/linked-api-proof.js";
+import { runPortalApiProof } from "../dashboard/portal-api-proof.js";
+import { ticketAutomationPlan, watchTickets, executeVersionedTicketAgent, reviewInterruptedTicket, reconcileInterruptedTicket } from "../dashboard/ticket-automation.js";
+import { configuredWorkflow, efficientWorkflowGuidance, allowsDraftIntegrationDeferral, allowsPostPrLiveReview, workItemValidationEvidenceGuidance, USER_FRIENDLY_UPDATE_GUIDANCE, UNVERIFIED_DRAFT_GUIDANCE, OPTIONAL_INTEGRATION_GUIDANCE, AUTONOMOUS_RECOVERY_GUIDANCE, DRAFT_INTEGRATION_GUIDANCE, COPILOT_EXECUTION_GUIDANCE, RUNTIME_RECOVERY_GUIDANCE, PERSISTENT_DEV_API_GUIDANCE, READ_ONLY_POST_GUIDANCE, API_ONLY_PLAYWRIGHT_GUIDANCE, UNIT_TEST_ONLY_GUIDANCE, TRANSIENT_PLAYWRIGHT_GUIDANCE, SCENARIO_VALIDATION_GUIDANCE, PORTAL_SCREENSHOT_GUIDANCE, CONCISE_PR_GUIDANCE, PR_LEARNING_GUIDANCE, PR_TEAM_REVIEW_GUIDANCE } from "../dashboard/workflow-policy.js";
+import { analysisEvidenceContext, configuredAnalysisEvidence } from "../dashboard/analysis-evidence.js";
+import { issuePlanConfiguration, issuePlanContext, runIssuePlanCommand, SOURCE_GUIDED_ANALYSIS } from "../dashboard/issue-plans.js";
+import { runSessionRecoveryCommand } from "../dashboard/session-recovery.js";
+import { createExecutorLease } from "../dashboard/executor-lease.js";
+import { restoreJobWorktree } from "../dashboard/job-worktree.js";
+import { discoverSecurityEvidence, securityEvidenceContext, securityEvidenceReadiness, securityRemediationProfile } from "../dashboard/security-evidence.js";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const profileRelativePath = join(
@@ -45,19 +96,15 @@ const profileRelativePath = join(
   "fixlab",
   "repository-profile.json"
 );
-const promptNames = [
-  "fixlab.bugfix.prompt.md",
-  "fixlab.intake.prompt.md",
-  "fixlab.diagnose.prompt.md",
-  "fixlab.reproduce.prompt.md",
-  "fixlab.fix.prompt.md",
-  "fixlab.validate.prompt.md",
-  "fixlab.live-test.prompt.md",
-  "fixlab.pr.prompt.md"
-];
+const profileExampleRelativePath = join(
+  ".github",
+  "fixlab",
+  "repository-profile.example.json"
+);
+const promptNames = REPOSITORY_PROMPT_NAMES;
 const vscodeAgentName = "fixlab-autofix.agent.md";
 const troubleshootingUrl =
-  "https://github.com/MonaDevAI/FixLab/blob/main/docs/troubleshooting.md";
+  "https://github.com/microsoft/FixLab/blob/main/docs/troubleshooting.md";
 
 function printTroubleshooting() {
   console.error(`Troubleshooting: ${troubleshootingUrl}`);
@@ -80,40 +127,86 @@ function printUsage() {
   console.log(`FixLab CLI
 
 Usage:
+  fixlab <repository> [--runtime <agency|copilot>] [--model <model>]
+  fixlab onboard [repository] [--from <source-checkout> | --reuse-setup] [--yes] [--authenticate] [--check-security-access] [--start-dashboard] [--runtime <agency|copilot>] [--model <model>]
+  fixlab security-evidence [repository] [--check-access | --work-item <ADO-URL>]
   fixlab init [repository]
-  fixlab prepare [repository] [--yes]
+  fixlab notifications [repository] [--yes]
+  fixlab prepare [repository] [--application=frontend|backend|browser] [--yes]
   fixlab doctor [repository] [--runtime <agency|copilot>]
   fixlab setup-playwright [repository] [--yes]
+  fixlab setup-queries [repository] --environment <name> [--yes] [--runtime <agency|copilot>] [--model <model>]
   fixlab authenticate [repository] [--yes]
-  fixlab run [repository] [--runtime <agency|copilot>] [--environment <name>] [--] [request...]
+  fixlab linked-api-proof [repository] [--authenticate|--proof] [--yes]
+  fixlab portal-api-proof [repository] [--authenticate|--proof] --yes
+  fixlab issue-plan [repository] --environment <name> [--plan <file|->] [--execute] [--allow-production-evidence] [--allow-dev-writes] [--error-preview-approval <file>]
+  fixlab recover-sessions [repository] [--review-token <value> --confirm-quiescent --yes]
+  fixlab exec [repository] [--cwd <path>] [--stage <name>] [--reuse] [--timeout-seconds <seconds>] -- <command> [args...]
+  fixlab gate --port <port> --job <id> --gate <id> --repository <worktree>
+  fixlab gate --port <port> --job <id> --resource local-testing --repository <worktree>
   fixlab sync-base [repository] [--base-branch <name>] [--fetch-only]
   fixlab test [repository] --runner <id> [--test-file <relative-path>] [--yes]
-  fixlab validate [repository] --pr <number> [--runtime <agency|copilot>]
-  fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>] [--state-namespace <id>] [--skip-live-test]
+  fixlab run [repository] [--runtime <agency|copilot>] [--model <model>] [--environment <name>] [--mode <mode>] [--base-branch <name>] [--] [request...]
+  fixlab watch [repository] --runtime <agency|copilot> [--model <model>] --environment <name> [--once] [--resolve-on-completion] [--allow-production-evidence] [--yes --allow-all-tools]
+  fixlab watch-review [repository] --ticket <id>
+  fixlab watch-recover [repository] --ticket <id> --decision <accept|retry|leave> --review-token <value> --yes
+  fixlab validate [repository] --pr <number> [--runtime <agency|copilot>] [--model <model>]
+  fixlab dashboard [repository] [--prepare [--yes]] [--port <number>] [--open|--no-open] [--keep-awake-minutes <minutes>] [--diagnostics] [--stop] [--runtime <agency|copilot>] [--model <model>]
+  fixlab dashboard --no-repository [--port <number>] [--open|--no-open] [--runtime <agency|copilot>] [--model <model>]
+  fixlab chat [repository] [--port <number>] [--runtime <agency|copilot>] [--model <model>]
+  fixlab keep-awake --minutes <minutes>
   fixlab --help
 
 Commands:
+  <repository>
+            Open an interactive FixLab shell for setup, fixes, and validation.
+  onboard   Run the plan-first repository onboarding workflow.
+  security-evidence
+            Report optional scanner readiness or discover approved linked findings.
+  watch     Review or run tagged ADO ticket-to-draft-PR or Discussion automation.
   init      Add the FixLab repository profile template.
+  notifications
+            Plan or install change-only Copilot notifications (no AI polling).
   prepare   Plan or run repository-owned frontend and backend restore commands.
   doctor    Check required tools and repository configuration.
   setup-playwright
-            Plan or install the repository-local Playwright package and browser.
+            Plan or install Playwright; API-only profiles need no browser.
+  setup-queries
+            Review or repair verified read-only query coverage in repository adapters.
   authenticate
-            Plan or run the repository-owned browser authentication command.
+            Plan or run the repository-owned browser or API authentication command.
+  linked-api-proof
+            Request fresh API proof from an explicitly linked frontend owner.
+  portal-api-proof
+            Run the portal-owned in-memory APIRequestContext authentication helper.
+  exec      Run a command with compact structured output and private evidence.
+  issue-plan Describe, compile or explicitly execute bounded trace/browser issue plans.
+  recover-sessions Review obsolete dashboard registrations and confirm stopped-owner recovery.
+  gate      Run a profile-defined validation gate owned by a dashboard job.
   run       Launch the FixLab agent for a request.
-  sync-base Fetch the base branch and rebase the current working branch onto it.
+  sync-base Fetch the base and rebase only an unpublished working branch.
   test      Plan or execute a repository testing runner without an AI session.
   validate  Launch validation-only mode for a pull request.
-  dashboard Start the local FixLab dashboard (127.0.0.1:${DEFAULT_DASHBOARD_PORT}).
+  dashboard Start or stop the local FixLab dashboard (127.0.0.1:${DEFAULT_DASHBOARD_PORT}).
+  chat      Chat with the active dashboard job, starting it when necessary.
+  keep-awake
+            Temporarily prevent system sleep for a bounded number of minutes.
 
 Runtime:
   agency    Use Agency Copilot (default).
   copilot   Use GitHub Copilot CLI directly.
 
 Set FIXLAB_RUNTIME or pass --runtime to select the runtime.
+Set FIXLAB_MODEL or pass --model to select a GitHub Copilot CLI model.
+HydraFusion research preview: --runtime copilot --model ${HYDRAFUSION_MODEL}.
 Run with --environment to select an allowed non-production environment from the repository profile.
 Run also accepts --review-file <path>, --test-instructions-file <path>,
 --test-file <path> (repeatable), and --runner <id>. Paths are repository-relative.
+Run with --mode to select investigate, impact, fix, generate-tests, test, build,
+api, browser, sap-investigate, evidence, feature, or full.
+Modes guide the agent; runtime and managed permissions remain authoritative.
+Run with --draft-without-checks for an unverified draft, --skip-live-tests to defer integration, or --deployed-backend to use the approved non-production API without local .NET.
+For the Agency-like interactive experience, run FixLab with only the repository path.
 
 Troubleshooting:
   ${troubleshootingUrl}`);
@@ -132,7 +225,7 @@ function findExecutable(command) {
   const result = spawnSync(
     process.platform === "win32" ? "where.exe" : "which",
     [command],
-    { encoding: "utf8", shell: false }
+    { encoding: "utf8", shell: false, windowsHide: true }
   );
   return result.status === 0;
 }
@@ -149,7 +242,8 @@ function checkDotnetSdk(repository) {
   const result = spawnSync("dotnet", ["--version"], {
     cwd: repository,
     encoding: "utf8",
-    shell: false
+    shell: false,
+    windowsHide: true
   });
   const version = result.stdout?.trim();
   if (result.status === 0 && version) {
@@ -201,11 +295,12 @@ function checkPackageManager(command, workingDirectory) {
   }
 
   const manager = match[1];
+  const timeout = probeTimeoutMs();
   const result = spawnSync(`${manager} --version`, {
     cwd: workingDirectory,
     encoding: "utf8",
     shell: true,
-    timeout: 15000,
+    timeout,
     windowsHide: true
   });
   const version = result.stdout?.trim();
@@ -213,6 +308,11 @@ function checkPackageManager(command, workingDirectory) {
     result.error?.message ??
     result.stderr?.trim().split(/\r?\n/, 1)[0] ??
     `${manager} --version failed`;
+  const timedOut = (error) =>
+    error?.code === "ETIMEDOUT"
+      ? `${error.message} after ${timeout} ms; set FIXLAB_DOCTOR_TIMEOUT_MS to allow more time on a slow machine`
+      : error?.message;
+  failure = timedOut(result.error) ?? failure;
   if (result.status === 0 && version) {
     if (/^npm(?:\.cmd)?$/i.test(manager)) {
       const integrityResult = spawnSync(
@@ -221,7 +321,7 @@ function checkPackageManager(command, workingDirectory) {
           cwd: packageRoot,
           encoding: "utf8",
           shell: true,
-          timeout: 15000,
+          timeout,
           windowsHide: true
         }
       );
@@ -240,7 +340,7 @@ function checkPackageManager(command, workingDirectory) {
         };
       }
       failure =
-        integrityResult.error?.message ??
+        timedOut(integrityResult.error) ??
         internalFailure?.[0]?.replace(/[",]+$/, "") ??
         "npm dependency graph probe failed internally";
     } else {
@@ -280,8 +380,22 @@ function loadProfile(repository) {
   }
 }
 
+function playwrightWorkingDirectoryError(workingDirectory) {
+  const exists = existsSync(workingDirectory);
+  if (exists && statSync(workingDirectory).isDirectory()) {
+    return null;
+  }
+  return [
+    `working directory is ${exists ? "not a directory" : "missing"}: ${workingDirectory}.`,
+    `Update browserAutomation.workingDirectory (or its applications.frontend.workingDirectory fallback) in ${profileRelativePath} to the actual existing application or test directory, relative to the repository root.`,
+    "The template's frontend path is an example. Do not create an empty frontend folder to satisfy this check."
+  ].join(" ");
+}
+
 function checkPlaywright(repository, profile) {
   const configuration = profile?.browserAutomation ?? {};
+  const apiOnly = configuration.mode === "api";
+  const runtimeName = apiOnly ? "Playwright API" : "Playwright browser";
   const workingDirectory = resolve(
     repository,
     configuration.workingDirectory ??
@@ -297,11 +411,11 @@ function checkPlaywright(repository, profile) {
   const browserName = configuration.browser ?? "chromium";
   const browserChannel = configuration.channel;
 
-  if (!existsSync(workingDirectory)) {
-    const detail = `working directory is missing: ${workingDirectory}`;
+  const directoryError = playwrightWorkingDirectoryError(workingDirectory);
+  if (directoryError) {
     return {
-      packageCheck: { name: "Playwright package", ok: false, detail },
-      browserCheck: { name: "Playwright browser", ok: false, detail }
+      packageCheck: { name: "Playwright package", ok: false, detail: directoryError },
+      browserCheck: { name: runtimeName, ok: false, detail: directoryError }
     };
   }
 
@@ -320,7 +434,8 @@ function checkPlaywright(repository, profile) {
   const packageResult = spawnSync(process.execPath, ["-e", packageProbe], {
     cwd: workingDirectory,
     encoding: "utf8",
-    timeout: 15000
+    timeout: 15000,
+    windowsHide: true
   });
   const resolvedPackage = packageResult.stdout?.trim();
   const packageCheck = {
@@ -328,18 +443,50 @@ function checkPlaywright(repository, profile) {
     ok: packageResult.status === 0 && Boolean(resolvedPackage),
     detail:
       packageResult.error?.message ??
-      resolvedPackage ??
-      packageResult.stderr?.trim() ??
-      "package resolution failed"
+      (resolvedPackage ||
+        packageResult.stderr?.trim() ||
+        "package resolution failed")
   };
 
   if (!packageCheck.ok) {
+    packageCheck.detail += `; verify browserAutomation.workingDirectory in ${profileRelativePath} points to the real application or test directory before reviewing "fixlab setup-playwright". An empty frontend folder does not configure the application.`;
     return {
       packageCheck,
       browserCheck: {
-        name: "Playwright browser",
+        name: runtimeName,
         ok: false,
         detail: "not checked because the Playwright package is unavailable"
+      }
+    };
+  }
+
+  if (apiOnly) {
+    const apiProbe = `
+      const { request } = require(${JSON.stringify(resolvedPackage)});
+      (async () => {
+        const context = await request.newContext();
+        await context.dispose();
+        process.stdout.write("APIRequestContext initialized without a browser");
+      })().catch(() => {
+        process.stderr.write("Playwright APIRequestContext initialization failed");
+        process.exit(1);
+      });
+    `;
+    const apiResult = spawnSync(process.execPath, ["-e", apiProbe], {
+      cwd: workingDirectory,
+      encoding: "utf8",
+      timeout: 15000,
+      windowsHide: true
+    });
+    const expected = "APIRequestContext initialized without a browser";
+    return {
+      packageCheck,
+      browserCheck: {
+        name: runtimeName,
+        ok: apiResult.status === 0 && apiResult.stdout === expected,
+        detail: apiResult.status === 0 && apiResult.stdout === expected
+          ? expected
+          : "Playwright APIRequestContext initialization failed; verify the configured package"
       }
     };
   }
@@ -367,7 +514,8 @@ function checkPlaywright(repository, profile) {
   const browserResult = spawnSync(process.execPath, ["-e", browserProbe], {
     cwd: workingDirectory,
     encoding: "utf8",
-    timeout: 45000
+    timeout: 45000,
+    windowsHide: true
   });
   const launchedBrowser = browserResult.stdout?.trim();
   const expectedBrowser = browserChannel
@@ -387,7 +535,7 @@ function checkPlaywright(repository, profile) {
   return { packageCheck, browserCheck };
 }
 
-function init(repository) {
+function initializeProfile(repository) {
   const destination = join(repository, profileRelativePath);
   let created = 0;
   if (existsSync(destination)) {
@@ -408,15 +556,50 @@ function init(repository) {
       );
     }
   } else {
+    const examplePath = join(repository, profileExampleRelativePath);
+    const example = lstatSync(examplePath, { throwIfNoEntry: false });
+    let templatePath = join(packageRoot, "templates", "repository-profile.json");
+    if (example) {
+      if (!example.isFile()) {
+        throw new Error(`Repository profile example must be a regular file: ${examplePath}`);
+      }
+      const contents = readFileSync(examplePath, "utf8");
+      let profile;
+      try {
+        profile = JSON.parse(contents);
+      } catch (error) {
+        throw new Error(`Repository profile example is not valid JSON: ${examplePath}`, { cause: error });
+      }
+      if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+        throw new Error(`Repository profile example must contain a JSON object: ${examplePath}`);
+      }
+      templatePath = examplePath;
+    }
     mkdirSync(dirname(destination), { recursive: true });
-    copyFileSync(
-      join(packageRoot, "templates", "repository-profile.json"),
-      destination
-    );
+    copyFileSync(templatePath, destination, constants.COPYFILE_EXCL);
     console.log(`Created ${destination}`);
+    if (example) {
+      console.log(`Reused repository-owned profile example: ${examplePath}`);
+    }
     created += 1;
   }
+  return created;
+}
 
+function init(repository) {
+  try {
+    const proposal = scanRepositoryCapabilities(repository);
+    console.log(`Discovery proposal: ${proposal.components.length} component(s), ${proposal.discoveries.length} manifest(s); no commands executed.`);
+    for (const component of proposal.components.slice(0, 50)) {
+      console.log(`  ${component.id}: ${component.technology} at ${redactCommandForDisplay(component.path)}`);
+    }
+    if (proposal.components.length > 50) {
+      console.log("Additional discovery results omitted; review the repository before configuration.");
+    }
+  } catch (error) {
+    console.log(`Discovery blocked: ${redactCommandForDisplay(error.message)}`);
+  }
+  let created = initializeProfile(repository);
   const promptDirectory = join(repository, ".github", "prompts");
   mkdirSync(promptDirectory, { recursive: true });
   for (const promptName of promptNames) {
@@ -450,6 +633,10 @@ function init(repository) {
       : "FixLab repository setup is already present."
   );
   console.log("Update its paths, commands, ports, and allowed environments.");
+  console.log(
+    "The frontend and backend directories are example paths, not folders to create. Configure the actual application and test paths in the repository profile."
+  );
+  console.log("Do not create empty application folders to satisfy Doctor.");
   return 0;
 }
 
@@ -465,6 +652,7 @@ function validateRuntime(value) {
 
 function parseRuntimeArguments(args) {
   let runtime;
+  let model = process.env.FIXLAB_MODEL ?? "";
   try {
     runtime = validateRuntime(process.env.FIXLAB_RUNTIME ?? "agency");
   } catch (error) {
@@ -499,9 +687,29 @@ function parseRuntimeArguments(args) {
       }
       continue;
     }
+    if (!afterSeparator && argument === "--model") {
+      if (!args[index + 1]) {
+        return { error: "--model requires a model identifier" };
+      }
+      model = args[index + 1];
+      index += 1;
+      continue;
+    }
+    if (!afterSeparator && argument.startsWith("--model=")) {
+      model = argument.slice("--model=".length);
+      if (!model) {
+        return { error: "--model requires a model identifier" };
+      }
+      continue;
+    }
     remaining.push(argument);
   }
-  return { runtime, args: remaining };
+  try {
+    model = validateCopilotModel(model, runtime);
+  } catch (error) {
+    return { error: error.message };
+  }
+  return { runtime, model, args: remaining };
 }
 
 function doctor(repository, runtime) {
@@ -525,13 +733,24 @@ function doctor(repository, runtime) {
     ok: Boolean(profile),
     detail: error ?? profilePath
   });
+  const grantedDirectories = new Set(linkedDependencyDirectories(repository));
+  const unapprovedDirectories = linkedDependencyDirectories(repository, { discover: true })
+    .filter((directory) => !grantedDirectories.has(directory));
+  checks.push({
+    name: "Runtime dependency access",
+    ok: unapprovedDirectories.length === 0,
+    detail: unapprovedDirectories.length
+      ? `unapproved linked dependencies: ${unapprovedDirectories.join(", ")}; review fixlab onboard "${repository}" --runtime ${runtime}, then approve with --yes`
+      : "no unapproved external dependency directories"
+  });
   const frontendWorkingDirectory = resolve(
     repository,
     profile?.applications?.frontend?.workingDirectory ?? "."
   );
   const packageManager = checkPackageManager(
     profile?.validation?.commands?.frontendRestore,
-    existsSync(frontendWorkingDirectory) ? frontendWorkingDirectory : repository
+    existsSync(frontendWorkingDirectory) && statSync(frontendWorkingDirectory).isDirectory()
+      ? frontendWorkingDirectory : repository
   );
   if (packageManager) {
     checks.push(packageManager);
@@ -540,7 +759,7 @@ function doctor(repository, runtime) {
     ? validateLiveTestProfile(profile, repository)
     : { ok: false, detail: "not checked because the repository profile is unavailable" };
   checks.push({
-    name: "Live-test profile",
+    name: profile?.validation?.liveTestsRequired === false ? "Unit-test validation profile" : "Live-test profile",
     ok: liveTestProfile.ok,
     detail: liveTestProfile.detail
   });
@@ -549,7 +768,7 @@ function doctor(repository, runtime) {
     ok: existsSync(join(repository, ".git")),
     detail: repository
   });
-  if (profile?.browserAutomation?.enabled !== false) {
+  if (profile?.browserAutomation?.enabled !== false && profile?.validation?.liveTestsRequired !== false) {
     const playwright = checkPlaywright(repository, profile);
     checks.push(playwright.packageCheck, playwright.browserCheck);
   }
@@ -569,6 +788,11 @@ function doctor(repository, runtime) {
     console.log(`${check.ok ? "PASS" : "FAIL"}  ${check.name} (${check.detail})`);
   }
 
+  console.log(profile?.validation?.liveTestsRequired === false
+    ? "SKIP  Live tests and authentication (explicit repository unit-test-only policy; no integration coverage)."
+    : profile?.browserAutomation?.mode === "api"
+    ? "Doctor does not prove API health or API authentication. Live validation needs the owning job's fresh API proof."
+    : "Doctor does not prove an authenticated browser session. Required sign-in needs the owning job's fresh authentication proof.");
   const failed = checks.filter((check) => !check.ok);
   if (failed.length > 0) {
     console.error(`FixLab doctor found ${failed.length} blocking check(s).`);
@@ -601,11 +825,11 @@ function doctor(repository, runtime) {
     return 1;
   }
 
-  console.log(`FixLab is ready for ${profile.name ?? repository}.`);
+  console.log(`FixLab configuration checks passed for ${profile.name ?? repository}.`);
   return 0;
 }
 
-function prepare(repository, approved) {
+function prepare(repository, approved, selectedApplication = "") {
   const { profile, error } = loadProfile(repository);
   if (error) {
     console.error(
@@ -618,21 +842,26 @@ function prepare(repository, approved) {
   const commands = profile.validation?.commands ?? {};
   const steps = [
     ["frontend", commands.frontendRestore],
-    ["backend", commands.backendRestore]
+    ["backend", commands.backendRestore],
+    ["browser", commands.browserRestore]
   ]
-    .filter(([, command]) => typeof command === "string" && command.trim())
+    .filter(([application, command]) => (!selectedApplication || application === selectedApplication) &&
+      typeof command === "string" && command.trim())
     .map(([application, command]) => ({
       application,
       command: command.trim(),
       workingDirectory: resolve(
         repository,
-        profile.applications?.[application]?.workingDirectory ?? "."
+        application === "browser"
+          ? profile.browserAutomation?.workingDirectory ??
+            profile.applications?.frontend?.workingDirectory ?? "."
+          : profile.applications?.[application]?.workingDirectory ?? "."
       )
     }));
 
   if (steps.length === 0) {
     console.error(
-      "Repository profile has no frontendRestore or backendRestore command."
+      "Repository profile has no frontendRestore, backendRestore or browserRestore command."
     );
     printTroubleshooting();
     return 1;
@@ -748,14 +977,20 @@ function setupPlaywright(repository, approved) {
   }
 
   const configuration = profile.browserAutomation ?? {};
+  if (configuration.mode !== undefined && !["browser", "api"].includes(configuration.mode)) {
+    console.error("browserAutomation.mode must be browser or api before Playwright setup.");
+    return 1;
+  }
   const workingDirectory = resolve(
     repository,
     configuration.workingDirectory ??
       profile.applications?.frontend?.workingDirectory ??
       "."
   );
-  if (!existsSync(workingDirectory)) {
-    console.error(`Playwright working directory is missing: ${workingDirectory}`);
+  const directoryError = playwrightWorkingDirectoryError(workingDirectory);
+  if (directoryError) {
+    console.error(`Playwright ${directoryError}`);
+    printTroubleshooting();
     return 1;
   }
 
@@ -779,7 +1014,9 @@ function setupPlaywright(repository, approved) {
     packageManager,
     packageName,
     browserTarget
-  ).filter((_, index) => index > 0 || !current.packageCheck.ok);
+  ).filter((_, index) => index === 0
+    ? !current.packageCheck.ok
+    : configuration.mode !== "api");
 
   console.log(`Playwright setup directory: ${workingDirectory}`);
   console.log(`Detected package manager: ${packageManager}`);
@@ -797,7 +1034,8 @@ function setupPlaywright(repository, approved) {
     const result = spawnSync(command, args, {
       cwd: workingDirectory,
       stdio: "inherit",
-      shell: process.platform === "win32"
+      shell: process.platform === "win32",
+      windowsHide: true
     });
     if (result.status !== 0) {
       console.error(`Playwright setup failed: ${formatCommand(command, args)}`);
@@ -814,11 +1052,13 @@ function setupPlaywright(repository, approved) {
     return 1;
   }
 
-  console.log("Playwright setup and browser launch verification completed.");
+  console.log(configuration.mode === "api"
+    ? "Playwright API setup and request-context verification completed; no browser installed."
+    : "Playwright setup and browser launch verification completed.");
   return 0;
 }
 
-function authenticate(repository, approved) {
+function authenticate(repository, approved, { reuseExisting = false } = {}) {
   const { profile, error } = loadProfile(repository);
   if (error) {
     console.error(
@@ -829,6 +1069,12 @@ function authenticate(repository, approved) {
   }
 
   const browserAutomation = profile.browserAutomation ?? {};
+  if (browserAutomation.apiAuthentication?.productionDatabaseReadOnly &&
+      browserAutomation.mode !== "api") {
+    console.error("Production database approval permits dedicated portal-api-proof only, not ordinary portal UI authentication.");
+    return 1;
+  }
+  const authenticationLabel = browserAutomation.mode === "api" ? "API" : "Browser";
   const authentication = browserAutomation.authentication ?? {};
   if (
     authentication.required !== true ||
@@ -836,7 +1082,7 @@ function authenticate(repository, approved) {
     !authentication.command.trim()
   ) {
     console.error(
-      "Repository profile does not define a required browser authentication command."
+      `Repository profile does not define a required ${authenticationLabel.toLowerCase()} authentication command.`
     );
     printTroubleshooting();
     return 1;
@@ -850,15 +1096,22 @@ function authenticate(repository, approved) {
   );
   if (!existsSync(workingDirectory)) {
     console.error(
-      `Browser authentication working directory is missing: ${workingDirectory}`
+      `${authenticationLabel} authentication working directory is missing: ${workingDirectory}`
     );
     printTroubleshooting();
     return 1;
   }
 
-  const command = authentication.command.trim();
+  const existingState = Array.isArray(authentication.statusPaths) && authentication.statusPaths.length > 0 &&
+    authentication.statusPaths.every((path) => typeof path === "string" && existsSync(
+      reuseExisting ? setupPath(workingDirectory, path) : resolve(workingDirectory, path)
+    ));
+  const reusing = reuseExisting && browserAutomation.mode !== "api" && existingState &&
+    typeof authentication.proofCommand === "string" && authentication.proofCommand.trim();
+  const command = reusing ? authentication.proofCommand.trim() : authentication.command.trim();
   const authenticationEnvironment = authentication.environment ?? {};
-  console.log("Browser authentication plan:");
+  console.log(`${authenticationLabel} authentication plan:`);
+  if (reusing) {console.log("  Reuse existing state in place; run fresh repository-owned proof before accepting sign-in.");}
   console.log(`  command: ${redactCommandForDisplay(command)}`);
   console.log(`  working directory: ${workingDirectory}`);
   console.log("  authentication access: FIXLAB_BROWSER_WRITE_MODE=none");
@@ -882,7 +1135,8 @@ function authenticate(repository, approved) {
     windowsHide: true
   });
   if (result.status !== 0) {
-    console.error(`Browser authentication failed with exit code ${result.status ?? 1}.`);
+    if (reusing) {console.error("Existing sign-in could not be verified. No automatic login retry was made; review the proof failure or run fixlab authenticate with --yes for human sign-in.");}
+    console.error(`${authenticationLabel} authentication failed with exit code ${result.status ?? 1}.`);
     printTroubleshooting();
     return result.status ?? 1;
   }
@@ -892,17 +1146,19 @@ function authenticate(repository, approved) {
     .filter((statusPath) => !existsSync(statusPath));
   if (missingStatusPaths.length > 0) {
     console.error(
-      `Browser authentication command completed, but required state is missing: ${missingStatusPaths.join(", ")}`
+      `${authenticationLabel} authentication command completed, but required state is missing: ${missingStatusPaths.join(", ")}`
     );
     printTroubleshooting();
     return 1;
   }
 
-  console.log("Browser authentication completed and required state is ready.");
+  console.log(reusing ? "Existing browser sign-in verified; each job still requires fresh environment-bound proof." : browserAutomation.mode === "api"
+    ? "API authentication helper completed and its status is present; this does not replace the owning job's fresh API proof."
+    : "Browser authentication helper completed and required state is present; this does not prove sign-in. Run the repository-owned authenticated browser proof for the selected job and environment.");
   return 0;
 }
 
-function launch(repository, request, runtime, targetEnvironment = "", testing = {}, mode = "fix-and-validate", baseBranch = "") {
+function launch(repository, request, runtime, targetEnvironment = "", model = "", readOnly = false, interactiveRequest = "", choices = {}, testing = {}, baseBranch = "", executionMode = "") {
   const { profile, error } = loadProfile(repository);
   if (error) {
     console.error(
@@ -910,14 +1166,44 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
     );
     return 1;
   }
-  if (profile.browserAutomation?.mode === "api") {
-    console.error("API-only live execution is not supported by this FixLab version. Configure browser mode before running an agent.");
+  if (executionMode && !["fix", "feature", "full", "generate-tests"].includes(executionMode)) {
+    readOnly = true;
+  }
+  const canPublish = !readOnly && (!executionMode || ["fix", "feature", "full"].includes(executionMode));
+  if (!canPublish && choices.deferValidation) {
+    console.error("The selected execution mode cannot create an unverified draft.");
+    return 1;
+  }
+  if ((executionMode === "api" || executionMode === "browser") &&
+      (choices.deferValidation || choices.skipLiveTests)) {
+    console.error(`--mode ${executionMode} cannot be combined with deferred or skipped live tests.`);
+    return 1;
+  }
+  if (profile.browserAutomation?.apiAuthentication?.productionDatabaseReadOnly ||
+      profile.browserAutomation?.testSynthesis?.defaultDataSource === "production-read-only") {
+    console.error("Production-backed API jobs require dashboard-owned, fresh job-bound authentication and the database read-only check. Use fixlab dashboard or fixlab chat; direct run/validate does not grant production access.");
+    return 1;
+  }
+  if (profile.browserAutomation?.validationPhases !== undefined) {
+    console.error("Staged synthetic and DEV business-write validation requires dashboard-owned gate execution. Use fixlab dashboard or fixlab chat; direct run/validate cannot skip phase dependencies.");
+    return 1;
+  }
+  if (profile.worktreeSetup?.mode === "shared" && !readOnly &&
+      !(choices.ticketAutomation && choices.ownedTicketSnapshot)) {
+    console.error(
+      "Shared worktree jobs require dashboard-owned branch acquisition and resumption. Use fixlab dashboard or fixlab chat for this repository."
+    );
     return 1;
   }
 
   let selectedEnvironment;
   let testingInput;
+  let workflow;
+  let testEvidence;
+  let analysisEvidence;
+  let issuePlans;
   try {
+    workflow = configuredWorkflow(profile);
     selectedEnvironment = validateTargetEnvironment(
       targetEnvironment,
       configuredValidationEnvironments(profile)
@@ -928,11 +1214,26 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
       runnerId: testing.runnerId ?? "",
       files: (testing.files ?? []).map((path) => ({ path }))
     }, repository, profile);
-    if (profile.browserAutomation?.enabled === false) {
+    if (profile.browserAutomation?.enabled === false || profile.validation?.liveTestsRequired === false) {
       if (testingInput.runners.some((runner) => runner.id === testingInput.runnerId && runner.framework === "playwright")) {
-        throw new Error("A browser runner cannot be selected while browser automation is disabled.");
+        throw new Error("A browser runner cannot be selected while browser automation is disabled or live tests are disabled by policy.");
       }
       testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
+    }
+    testEvidence = configuredTestSynthesis(profile, "", undefined, selectedEnvironment);
+    if (executionMode === "browser" &&
+        (profile.browserAutomation?.enabled === false ||
+         profile.browserAutomation?.mode === "api" || testEvidence.unitTestsOnly)) {
+      throw new Error("--mode browser is unavailable under the current live-test policy.");
+    }
+    analysisEvidence = configuredAnalysisEvidence(repository, profile, selectedEnvironment);
+    issuePlans = issuePlanConfiguration(repository, profile, selectedEnvironment);
+    if (choices.useDeployedBackend && (!/^(dev|development|ppe|sit|uat)$/iu.test(selectedEnvironment) ||
+        testEvidence.unitTestsOnly)) {
+      throw new Error("--deployed-backend requires an explicitly selected, profile-approved DEV/SIT/UAT/PPE environment permitting live access.");
+    }
+    if (choices.deferValidation || choices.skipLiveTests || choices.ticketAutomation) {
+      workflow = { ...workflow, publication: "draft" };
     }
   } catch (validationError) {
     console.error(validationError.message);
@@ -946,53 +1247,122 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
     return 1;
   }
 
-  const stored = storeScreenshots({ repository, jobId: randomUUID(), createDirectory: true });
+  const hasTestingInputs = Boolean(testing.reviewFile || testing.instructionsFile ||
+    testing.runnerId || testing.files?.length);
+  const stored = hasTestingInputs
+    ? storeScreenshots({ repository, jobId: randomUUID(), createDirectory: true })
+    : null;
   try {
     return launchPrepared({
       repository, request, runtime, selectedEnvironment, testing, testingInput,
-      profile, mode, baseBranch, directory: stored.directory
+      profile, mode: readOnly ? "validate-only" : "fix-and-validate",
+      baseBranch, directory: stored?.directory, model, readOnly, interactiveRequest,
+      choices, workflow, testEvidence, analysisEvidence, issuePlans, executionMode, canPublish
     });
   } finally {
-    removeArtifactDirectory(stored.directory);
+    if (stored) {
+      removeArtifactDirectory(stored.directory);
+    }
   }
 }
 
 function launchPrepared({
   repository, request, runtime, selectedEnvironment, testing, testingInput,
-  profile, mode, baseBranch, directory
+  profile, mode, baseBranch, directory, model, readOnly, interactiveRequest,
+  choices, workflow, testEvidence, analysisEvidence, issuePlans, executionMode, canPublish
 }) {
   const options = {
     request: request || "Work interactively with the user to establish a measurable task.",
     mode,
     targetEnvironment: selectedEnvironment,
     browserEnabled: profile.browserAutomation?.enabled !== false,
-    testEvidence: {
-      enabled: profile.browserAutomation?.enabled !== false,
-      source: profile.browserAutomation?.testSynthesis?.defaultDataSource ?? "profile-defined",
-      mutationMode: profile.browserAutomation?.testSynthesis?.mutationMode ?? "profile-defined",
-      requireScenarioEvidence: true
-    }
+    testEvidence,
+    workflow,
+    baseBranch,
+    ...choices
   };
-  const stageInputs = storeJobStageInputs(directory, testingInput, options);
+  const stageInputs = directory ? storeJobStageInputs(directory, testingInput, options) : null;
+  const executionModeGuidance = executionMode
+    ? `Execution mode: ${executionMode}. Execute only the selected mode and its necessary approved prerequisites; do not start unrelated stages. Follow all repository, managed permission, authentication, environment and data-safety policies. These restrictions override broader workflow or stage-input guidance. ${canPublish ? "Publication still requires the configured workflow and explicit authorization." : executionMode === "generate-tests" ? "Change only relevant tests or fixtures, not production source. Do not commit, push or publish a pull request." : "Do not modify source, commit, push, or publish a pull request."} Never infer authorization for business updates.`
+    : "";
   const guidance = [
+    executionModeGuidance,
     mode === "validate-only"
       ? "Read-only validation: do not modify source, create commits, push, create or update pull requests."
       : "",
-    mode === "fix-and-validate" && request
+    canPublish && profile.workspaceType !== "connected-system" && request && !choices.ownedTicketSnapshot
       ? branchSyncInstructions(baseBranch)
-      : mode === "fix-and-validate" && baseBranch
+      : canPublish && profile.workspaceType !== "connected-system" && baseBranch
         ? `Use ${baseBranch} as the base branch and follow the agent sync-base workflow.`
         : "",
     testingStageGuidance(stageInputs).replace(/\r?\n/gu, " "),
     profile.browserAutomation?.enabled === false
       ? "Browser automation is explicitly disabled. Use configured test runners; do not install Playwright. Mark browser gates skipped, never passed."
       : "",
+    ...(request ? [securityEvidenceContext(request)] : []),
+    ...(analysisEvidence.length ? [analysisEvidenceContext(analysisEvidence)] : []),
+    issuePlanContext(issuePlans),
+    ...(analysisEvidence.length || issuePlans.traces.length ? [SOURCE_GUIDED_ANALYSIS] : []),
+    COPILOT_EXECUTION_GUIDANCE,
+    ...(request ? [RUNTIME_RECOVERY_GUIDANCE] : []),
+    // Interactive sessions use packaged guidance; request prompts go through stdin.
+    ...(request && profile.validation?.liveTestsRequired !== false &&
+      profile.browserAutomation?.mode !== "api" && !testEvidence.persistentDevApi ? [READ_ONLY_POST_GUIDANCE] : []),
+    ...(request && testEvidence.persistentDevApi ? [PERSISTENT_DEV_API_GUIDANCE] : []),
+    ...(request && profile.validation?.liveTestsRequired !== false &&
+      profile.browserAutomation?.mode !== "api" ? [PORTAL_SCREENSHOT_GUIDANCE] : []),
+    ...(request && (!executionMode || ["fix", "feature", "full", "browser"].includes(executionMode)) &&
+      !choices.deferValidation && !choices.skipLiveTests &&
+      profile.validation?.liveTestsRequired !== false &&
+      profile.browserAutomation?.mode !== "api" ? [SCENARIO_VALIDATION_GUIDANCE] : []),
+    ...(request ? [componentRetrievalGuidance(profile, request)] : []),
+    ...(profile.validation?.liveTestsRequired === false ? [UNIT_TEST_ONLY_GUIDANCE] : []),
+    ...(readOnly ? [TRANSIENT_PLAYWRIGHT_GUIDANCE] : []),
+    ...(canPublish ? [CONCISE_PR_GUIDANCE] : []),
+    ...(canPublish && request ? [USER_FRIENDLY_UPDATE_GUIDANCE] : []),
+    ...(canPublish ? (!readOnly && request ? [PR_LEARNING_GUIDANCE] : []) : []),
+    ...(canPublish ? (!readOnly && request && workflow.reviewTeams?.length
+      ? [PR_TEAM_REVIEW_GUIDANCE, `Reviewed team identities: ${JSON.stringify(workflow.reviewTeams)}. Profile changes require a fresh review.`] : []) : []),
+    ...(canPublish && request && !choices.deferValidation ? [AUTONOMOUS_RECOVERY_GUIDANCE] : []),
+    ...(profile.browserAutomation?.mode === "api" ? [API_ONLY_PLAYWRIGHT_GUIDANCE] : []),
+    ...(canPublish && request && !choices.deferValidation && allowsDraftIntegrationDeferral({ mode: readOnly ? "validate-only" : "fix-and-validate", workflow })
+      ? [DRAFT_INTEGRATION_GUIDANCE] : []),
+    ...(choices.deferValidation ? [UNVERIFIED_DRAFT_GUIDANCE] : []),
+    ...(choices.skipLiveTests || choices.useDeployedBackend || choices.deferValidation
+      ? [OPTIONAL_INTEGRATION_GUIDANCE,
+        `Selected job choices: deferValidation=${choices.deferValidation === true}; skipLiveTests=${choices.skipLiveTests === true || choices.deferValidation === true}; useDeployedBackend=${choices.useDeployedBackend === true}.`] : []),
+    ...(request ? [
+      "For known external-folder prerequisites, offer permissionPreflight before executor launch; it only opens review, never grants access. Use reviewed component path-to-gate policies for change-aware validation; unknown paths, full-validation paths, explicit full coverage, and previously executed gates retain their required checks.",
+      "Use fixlab_dashboard_control for user-authorized dashboard operations. Read status first and bind its instance and current job. Do not ask again for routine steps already authorized; ask only for missing decisions or required approvals. For 'test this PR', verify the assigned checkout matches the PR source commit, then start playwright-only using the repository's Playwright configuration, selected environment and human-controlled authentication. Do not change code or use another checkout's evidence. Normal guards apply.",
+      "For a connected host conversation, use fixlab_dashboard_status and fixlab_dashboard_reply to surface a recovery question using the host's question UI and submit only the user's explicit answer to the same instance and job. Never infer approval. Honor user-selected scoped iteration: full regression is explicitly deferred, not passed; for strict ready publication, PR readiness stays blocked. Draft publication follows the local/integration distinction above. Efficient delivery permits publication after focused checks and explicitly required pre-publication gates. Continue independent safe checks after unrelated failures without bypassing dependencies. Reviewed workspace reuse must preserve the current branch, uncommitted work and existing PR; a changed fingerprint requires a new review. Runtime permissions and human authentication remain separate approvals."
+    ] : ["Read the repository-owned FixLab profile and follow the packaged fixlab agent's setup, isolation, validation, runtime-permission, authentication and publication rules. This interactive session grants no new access or approvals."]),
+    ...(request ? [workItemValidationEvidenceGuidance({
+      mode: readOnly ? "validate-only" : "fix-and-validate", testEvidence, ...choices
+    })] : []),
+    !canPublish ? "The selected mode does not authorize PR publication." : choices.deferValidation ? "Explicit unverified draft overrides the default focused-check-before-publication checkpoint; preserve every actual gate outcome." : workflow.mode === "efficient"
+      ? efficientWorkflowGuidance(workflow, { dashboard: false,
+        automaticLiveTesting: Boolean(request),
+        postPrLiveReview: Boolean(request) && allowsPostPrLiveReview({ mode: "fix-and-validate", workflow, testEvidence, ...choices }) })
+      : "Use strict delivery: all applicable local gates and required approvals remain mandatory before readiness. Honor the saved draft/ready publication choice. Read-only runs never create or update a PR.",
+    ...(request ? [
+      "Do not delete or edit transient test artifacts while validation is discovering or executing them; wait for owned validation to finish before cleanup.",
+      ...(choices.ownedTicketSnapshot ? [] : [
+        "Only if the user explicitly selects an isolated worktree, plan `fixlab onboard WORKTREE --from SOURCE --runtime RUNTIME` before validation. After scoped setup approval, add `--yes`. The source profile declares non-sensitive configuration in `worktreeSetup.files`. Never copy credentials or browser state. Missing configuration, authentication or denied runtime access is a blocker for the dependent check; do not retry unchanged approvals or grant blanket path access. Sign-in and MFA remain human-controlled. In read-only modes, do not provision or alter configuration; report missing prerequisites as blocked."
+      ]),
+      "Default to the existing working folder; do not create a new worktree unless the user explicitly selects isolation. If isolation is selected, continue the same job in its owned checkout; coordinate concurrent jobs without overwriting work. Before directly starting local applications, authentication helpers or live checks outside configured gates, acquire the assigned dashboard's `fixlab gate --port <port> --job <id> --resource local-testing --repository <worktree>`. Local-stack/live-test gates reserve shared testing automatically and wait without failing. A kept-open preview retains the reservation until it stops. Acquisition is not validation evidence; never clear another owner's reservation or copy credentials, runtime grants or validation evidence.",
+      "Prefix FixLab-created pull-request titles with `FLAB:` followed by a concise coding-change description. Use the repository's PR template with clear Markdown sections for the problem, changes, validation and risks, and accurate validation checkboxes."
+    ] : []),
+    !canPublish
+      ? "Do not publish a pull request or change its draft status in the selected mode."
+      : workflow.publication === "draft"
+        ? `Keep the published PR draft and read back provider isDraft=true before reporting publication passed. Marking ready requires a separate reviewed decision. ${choices.deferValidation ? "Local and live checks are deferred, not passed." : "Strict required checks remain mandatory."}`
+      : "After required local validation and approval gates pass or have an explicitly accepted outcome, publish the authorized PR by marking it ready for review. Do not wait for remote PR CI or build completion before publication; publication can trigger those checks. Verify the PR is no longer draft before reporting the PR stage passed. Report remote checks as pending, not passed, and leave merge policies intact. Use `gh pr ready PR_NUMBER` for GitHub or `az repos pr update --id PR_ID --draft false` for Azure DevOps, then read back `isDraft` from the provider to confirm it is false. If publication or state verification fails, report the PR stage blocked or failed, not passed.",
     "Treat runtime-synthesized Playwright scenarios as transient validation artifacts by default. Remove their source files and validation-only configuration edits before review, commit, push, or pull-request creation. Do not add newly generated authenticated tests such as *.auth.spec.ts unless the user explicitly requests permanent browser-test coverage or repository instructions require that exact persisted test.",
     ...(selectedEnvironment
       ? [
         `Use ${selectedEnvironment} as the user-selected validation environment for profile-defined application startup and Playwright live testing. Do not silently fall back to another environment; block with the exact prerequisite if ${selectedEnvironment} is unavailable or unsafe.`,
-        ...(profile.browserAutomation?.testSynthesis?.defaultDataSource ===
-        "non-production-read-only"
+        ...(profile.browserAutomation?.mode !== "api" &&
+        testEvidence.source === "non-production-read-only"
           ? [
               `Use the selected ${selectedEnvironment} backend and API as the primary business-data source. Keep backend access read-only and intercept every mutating request.`,
               "Do not fulfill or intercept business-data reads while the selected backend is available and returns safe records that can prove the required assertions.",
@@ -1003,37 +1373,75 @@ function launchPrepared({
           : [])
       ]
       : [])
-  ].join(" ");
+  ].join(" ").replace(/\s+/gu, " ");
+  const startupGuidance = request ? guidance : [
+    COPILOT_EXECUTION_GUIDANCE,
+    ...(executionModeGuidance ? [executionModeGuidance] : []),
+    ...(canPublish && profile.workspaceType !== "connected-system" && baseBranch ? [branchSyncInstructions(baseBranch)] : []),
+    ...(testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
+      ? [testingStageGuidance(stageInputs).replace(/\r?\n/gu, " ")] : []),
+    ...(profile.browserAutomation?.enabled === false
+      ? ["Browser automation is explicitly disabled. Use configured test runners; do not install Playwright. Mark browser gates skipped, never passed."] : []),
+    "Follow the packaged FixLab agent and repository-owned profile. Reuse their setup, recovery, tool, publication and data-safety instructions instead of requesting the same decisions again. No runtime permission or business-write approval is granted by this startup context.",
+    ...(profile.validation?.liveTestsRequired === false ? [UNIT_TEST_ONLY_GUIDANCE] : []),
+    ...(profile.browserAutomation?.mode === "api" ? [API_ONLY_PLAYWRIGHT_GUIDANCE] : []),
+    ...(readOnly ? [TRANSIENT_PLAYWRIGHT_GUIDANCE, "Read-only runs must not change product source, publish a PR or change its draft status."] : []),
+    ...(choices.deferValidation ? [UNVERIFIED_DRAFT_GUIDANCE] : []),
+    ...(choices.skipLiveTests || choices.useDeployedBackend || choices.deferValidation
+      ? [OPTIONAL_INTEGRATION_GUIDANCE,
+        `Selected job choices: deferValidation=${choices.deferValidation === true}; skipLiveTests=${choices.skipLiveTests === true || choices.deferValidation === true}; useDeployedBackend=${choices.useDeployedBackend === true}.`] : []),
+    !canPublish ? "The selected mode does not authorize PR publication." : workflow.mode === "efficient"
+      ? efficientWorkflowGuidance(workflow, { dashboard: false, automaticLiveTesting: false, postPrLiveReview: false })
+      : "Use strict delivery: required local gates and approvals remain mandatory. Honor the saved publication choice.",
+    ...(selectedEnvironment ? [
+      `Use ${selectedEnvironment} as the user-selected validation environment for profile-defined application startup and Playwright live testing. Do not silently fall back to another environment; block with the exact prerequisite if ${selectedEnvironment} is unavailable or unsafe.`
+    ] : [])
+  ].join(" ").replace(/\s+/gu, " ");
   const prompt =
-    request || selectedEnvironment || baseBranch || testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
-      ? `${guidance}${request ? ` Request: ${request}` : ""}`
+    request || selectedEnvironment || interactiveRequest || Object.keys(choices).length || baseBranch || executionMode || testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
+      ? `${request ? guidance : startupGuidance}${request || interactiveRequest ? ` Request: ${request || interactiveRequest}` : ""}`
       : "";
   const invocation = request
     ? runtime === "copilot"
       ? buildCopilotInvocation({
           packageRoot,
           prompt,
-          sessionId: randomUUID()
+          sessionId: randomUUID(),
+          model,
+          additionalDirs: linkedDependencyDirectories(repository)
         })
       : buildAgencyInvocation({
           packageRoot,
+          profile,
           prompt,
-          sessionId: randomUUID()
+          sessionId: randomUUID(),
+          additionalDirs: linkedDependencyDirectories(repository)
         })
     : {
         args: [
-          ...(runtime === "agency" ? ["copilot"] : []),
+          ...(runtime === "agency" ? [
+            "copilot",
+            ...(securityRemediationProfile(profile) ? ["--profile", securityRemediationProfile(profile)] : [])
+          ] : []),
           "--plugin-dir",
           packageRoot,
           "--agent",
           "fixlab:fixlab",
+          ...linkedDependencyDirectories(repository).flatMap((directory) => ["--add-dir", directory]),
+          ...(runtime === "copilot" ? copilotModelArguments(model) : []),
           ...(prompt ? ["--interactive", prompt] : [])
         ]
       };
   const forwardsPrompt =
     typeof invocation.input === "string" && invocation.input.length > 0;
-  const result = spawnSync(runtime, invocation.args, {
+  if (choices.execute) {
+    return choices.execute({ repository, prompt });
+  }
+  const result = spawnSync(runtime, process.platform === "win32"
+    ? invocation.args.map(quoteWindowsArgument) : invocation.args, {
     cwd: repository,
+    env: { ...process.env, FIXLAB_HELPER_ROOT: packageRoot,
+      FIXLAB_REPOSITORY: repository, FIXLAB_DEV_API_ENVIRONMENT: selectedEnvironment ?? "" },
     stdio: forwardsPrompt ? ["pipe", "inherit", "inherit"] : "inherit",
     input: forwardsPrompt ? invocation.input : undefined,
     shell: process.platform === "win32"
@@ -1041,12 +1449,63 @@ function launchPrepared({
   return result.status ?? 1;
 }
 
+function setupQueries(args) {
+  const parsed = parseRuntimeArguments(args);
+  if (parsed.error) { throw new Error(parsed.error); }
+  let repositoryArgument;
+  let environment;
+  let approved = false;
+  for (let index = 0; index < parsed.args.length; index += 1) {
+    const value = parsed.args[index];
+    if (value === "--environment" && environment === undefined &&
+        parsed.args[index + 1] && !parsed.args[index + 1].startsWith("-")) {
+      environment = parsed.args[++index];
+    } else if (value === "--yes" && !approved) {
+      approved = true;
+    } else if (!value.startsWith("-") && repositoryArgument === undefined) {
+      repositoryArgument = value;
+    } else {
+      throw new Error("Usage: fixlab setup-queries [repository] --environment <name> [--yes] [--runtime <agency|copilot>] [--model <model>]");
+    }
+  }
+  const repository = resolveRepository(repositoryArgument);
+  const { profile, error } = loadProfile(repository);
+  if (error) { throw new Error(`Cannot review query setup because ${error}.`); }
+  const selectedEnvironment = validateTargetEnvironment(environment ?? "", configuredValidationEnvironments(profile)).toLowerCase();
+  const prompt = buildQuerySetupPrompt({ environment: selectedEnvironment, approved });
+  const evidence = configuredTestSynthesis(profile, "", undefined, selectedEnvironment);
+  if (profile.browserAutomation?.dataSafety?.productionAllowed !== false ||
+      evidence.apiOnly || evidence.unitTestsOnly || evidence.productionDatabaseReadOnly ||
+      !["non-production-read-only", "non-production-approved"].includes(evidence.source)) {
+    throw new Error("Query setup requires an existing approved non-production browser read scope; it cannot override API-only, unit-only, synthetic-only or production policy.");
+  }
+  if (!findExecutable(parsed.runtime)) {
+    throw new Error(`Cannot review query setup because ${parsed.runtime} is unavailable. Install and authenticate the selected runtime first.`);
+  }
+  console.log(`FixLab query setup: ${approved ? "reviewed repair" : "plan only"} (${selectedEnvironment})`);
+  const runtimeArgs = [
+    ...(parsed.runtime === "agency" ? ["copilot"] : []),
+    "--plugin-dir", packageRoot, "--agent", "fixlab:fixlab",
+    ...(parsed.runtime === "copilot" ? copilotModelArguments(parsed.model) : []),
+    "--interactive", prompt
+  ];
+  const result = spawnSync(parsed.runtime,
+    process.platform === "win32" ? runtimeArgs.map(quoteWindowsArgument) : runtimeArgs,
+    { cwd: repository, stdio: "inherit", shell: process.platform === "win32" });
+  if (result.error) {
+    console.error(`Query setup runtime could not start: ${result.error.message}`);
+  }
+  return result.status ?? 1;
+}
+
 function parseRunArguments(args) {
   let repositoryArgument;
   let targetEnvironment = "";
   let baseBranch = "";
+  let executionMode = "";
   const request = [];
   const testing = { reviewFile: "", instructionsFile: "", runnerId: "", files: [] };
+  const choices = {};
   let afterSeparator = false;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
@@ -1063,6 +1522,17 @@ function parseRunArguments(args) {
       }
       continue;
     }
+    if (!afterSeparator && (argument === "--mode" || argument.startsWith("--mode="))) {
+      const value = argument === "--mode" ? args[++index] : argument.slice("--mode=".length);
+      if (!value || value.startsWith("-")) {
+        return { error: "run requires a value after --mode" };
+      }
+      executionMode = normalizeExecutionMode(value);
+      if (!executionMode) {
+        return { error: "unsupported execution mode" };
+      }
+      continue;
+    }
     if (!afterSeparator && ["--review-file", "--test-instructions-file", "--test-file", "--runner"].includes(argument)) {
       const value = args[index + 1];
       if (!value || value.startsWith("--")) {
@@ -1074,6 +1544,12 @@ function parseRunArguments(args) {
         testing[{ "--review-file": "reviewFile", "--test-instructions-file": "instructionsFile", "--runner": "runnerId" }[argument]] = value;
       }
       index += 1;
+      continue;
+    }
+    if (!afterSeparator && ["--draft-without-checks", "--skip-live-tests", "--deployed-backend"].includes(argument)) {
+      const key = argument === "--draft-without-checks" ? "deferValidation"
+        : argument === "--skip-live-tests" ? "skipLiveTests" : "useDeployedBackend";
+      choices[key] = true;
       continue;
     }
     if (!afterSeparator && argument === "--environment") {
@@ -1102,7 +1578,9 @@ function parseRunArguments(args) {
     request: request.join(" ").trim(),
     targetEnvironment,
     testing,
-    baseBranch
+    baseBranch,
+    executionMode,
+    choices
   };
 }
 
@@ -1142,7 +1620,8 @@ function executeTests(args) {
     throw new Error("test requires --runner selecting a repository-configured runner");
   }
   if (runner.framework === "playwright" &&
-      (profile.browserAutomation?.enabled === false || profile.browserAutomation?.mode === "api")) {
+      (profile.browserAutomation?.enabled === false || profile.browserAutomation?.mode === "api" ||
+       profile.validation?.liveTestsRequired === false)) {
     throw new Error("The selected browser runner is unavailable under the current live-test policy.");
   }
   const cwd = resolve(repository, runner.workingDirectory);
@@ -1189,12 +1668,22 @@ function parseValidateArguments(args) {
 
 function parseDashboardArguments(args) {
   let repositoryArgument;
+  let noRepository = false;
   let port = DEFAULT_DASHBOARD_PORT;
-  let open = true;
+  let open = false;
   let stateNamespace = "";
   let skipLiveTest = false;
+  let keepAwakeMinutes = 0;
+  let stop = false;
+  let prepareRequested = false;
+  let preparationApproved = false;
+  let diagnostics = false;
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
+    if (argument === "--no-repository") {
+      noRepository = true;
+      continue;
+    }
     if (argument === "--skip-live-test") {
       skipLiveTest = true;
       continue;
@@ -1208,6 +1697,26 @@ function parseDashboardArguments(args) {
       } catch (error) {
         return { error: error.message };
       }
+      continue;
+    }
+    if (argument === "--diagnostics") {
+      diagnostics = true;
+      continue;
+    }
+    if (argument === "--stop") {
+      stop = true;
+      continue;
+    }
+    if (argument === "--prepare") {
+      prepareRequested = true;
+      continue;
+    }
+    if (argument === "--yes") {
+      preparationApproved = true;
+      continue;
+    }
+    if (argument === "--open") {
+      open = true;
       continue;
     }
     if (argument === "--no-open") {
@@ -1226,6 +1735,23 @@ function parseDashboardArguments(args) {
       index += 1;
       continue;
     }
+    if (argument === "--keep-awake-minutes") {
+      if (!args[index + 1]) {
+        return {
+          error: "dashboard requires a value after --keep-awake-minutes"
+        };
+      }
+      try {
+        keepAwakeMinutes = parseKeepAwakeMinutes(
+          args[index + 1],
+          "--keep-awake-minutes"
+        );
+      } catch (error) {
+        return { error: error.message };
+      }
+      index += 1;
+      continue;
+    }
     if (argument.startsWith("-")) {
       return { error: `unknown dashboard option: ${argument}` };
     }
@@ -1234,13 +1760,479 @@ function parseDashboardArguments(args) {
     }
     repositoryArgument = argument;
   }
+  if (preparationApproved && !prepareRequested) {
+    return { error: "dashboard --yes requires --prepare" };
+  }
+  if (stop && diagnostics) {
+    return { error: "dashboard --diagnostics cannot be combined with --stop" };
+  }
+  if (noRepository && (repositoryArgument ||
+      args.some((argument) => ["--prepare", "--yes", "--stop", "--state-namespace",
+        "--skip-live-test", "--diagnostics", "--keep-awake-minutes"].includes(argument)))) {
+    return { error: "dashboard --no-repository cannot be combined with a repository path or repository-specific options" };
+  }
   return {
-    repository: resolveRepository(repositoryArgument),
+    repository: noRepository ? null : resolveRepository(repositoryArgument),
+    noRepository,
     port,
     open,
     stateNamespace,
-    skipLiveTest
+    skipLiveTest,
+    keepAwakeMinutes,
+    stop,
+    prepareRequested,
+    preparationApproved,
+    diagnostics
   };
+}
+
+function parseChatArguments(args) {
+  let repositoryArgument;
+  let port = DEFAULT_DASHBOARD_PORT;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--port") {
+      if (!args[index + 1]) {
+        return { error: "chat requires a value after --port" };
+      }
+      try {
+        port = validatePort(args[index + 1]);
+      } catch (error) {
+        return { error: error.message };
+      }
+      index += 1;
+      continue;
+    }
+    if (argument.startsWith("-")) {
+      return { error: `unknown chat option: ${argument}` };
+    }
+    if (repositoryArgument) {
+      return { error: "chat accepts at most one repository path" };
+    }
+    repositoryArgument = argument;
+  }
+  return { port, repositoryArgument };
+}
+
+function dashboardControlPath(repository, stateNamespace = "") {
+  const identity = createHash("sha256")
+    .update(resolve(repository) + (stateNamespace ? `\0${stateNamespace}` : ""))
+    .digest("hex")
+    .slice(0, 20);
+  return join(
+    tmpdir(),
+    "fixlab-dashboard-control",
+    identity,
+    "dashboard.json"
+  );
+}
+
+function dashboardControlDirectory(repository, create, stateNamespace = "") {
+  const controlPath = dashboardControlPath(repository, stateNamespace);
+  const root = dirname(dirname(controlPath));
+  const directory = dirname(controlPath);
+  for (const candidate of [root, directory]) {
+    if (!existsSync(candidate)) {
+      if (!create) {
+        return { controlPath, directoryExists: false };
+      }
+      try {
+        mkdirSync(candidate, { mode: 0o700 });
+      } catch (error) {
+        if (error.code !== "EEXIST") {
+          throw error;
+        }
+      }
+    }
+    const status = lstatSync(candidate);
+    if (status.isSymbolicLink() || !status.isDirectory()) {
+      throw new Error(
+        `dashboard control directory is not a trusted local directory: ${candidate}`
+      );
+    }
+  }
+  return { controlPath, directoryExists: true };
+}
+
+function assertDashboardControlFile(controlPath) {
+  const status = lstatSync(controlPath);
+  if (status.isSymbolicLink() || !status.isFile()) {
+    throw new Error(
+      `dashboard control record is not a trusted local file: ${controlPath}`
+    );
+  }
+}
+
+function writeDashboardControl(repository, port, token, stateNamespace = "") {
+  const { controlPath } = dashboardControlDirectory(repository, true, stateNamespace);
+  writeFileSync(
+    controlPath,
+    JSON.stringify({
+      version: 1,
+      repository: resolve(repository),
+      host: "127.0.0.1",
+      stateNamespace,
+      port,
+      pid: process.pid,
+      token
+    }),
+    { flag: "wx", mode: 0o600 }
+  );
+  assertDashboardControlFile(controlPath);
+  return controlPath;
+}
+
+function removeDashboardControl(controlPath, token) {
+  try {
+    assertDashboardControlFile(controlPath);
+    const record = JSON.parse(readFileSync(controlPath, "utf8"));
+    if (record.token === token) {
+      unlinkSync(controlPath);
+      return true;
+    }
+  } catch {
+    // A missing or replaced record does not belong to this dashboard instance.
+  }
+  return false;
+}
+
+async function stopDashboard(repository, stateNamespace = "") {
+  let controlPath;
+  let directoryExists;
+  try {
+    ({ controlPath, directoryExists } = dashboardControlDirectory(
+      repository,
+      false,
+      stateNamespace
+    ));
+  } catch (error) {
+    console.error(`Cannot use FixLab dashboard stop control: ${error.message}`);
+    return 1;
+  }
+  if (!directoryExists || !existsSync(controlPath)) {
+    console.log(`No running FixLab dashboard is registered for ${repository}.`);
+    return 0;
+  }
+
+  let record;
+  try {
+    assertDashboardControlFile(controlPath);
+    record = JSON.parse(readFileSync(controlPath, "utf8"));
+  } catch (error) {
+    console.error(
+      `FixLab dashboard control record is invalid: ${controlPath} (${error.message})`
+    );
+    return 1;
+  }
+  if (
+    record.version !== 1 ||
+    record.repository !== resolve(repository) ||
+    (record.stateNamespace ?? "") !== stateNamespace ||
+    record.host !== "127.0.0.1" ||
+    !Number.isSafeInteger(record.port) ||
+    record.port < 1 ||
+    record.port > 65535 ||
+    typeof record.token !== "string" ||
+    !/^[0-9a-f-]{36}$/iu.test(record.token)
+  ) {
+    console.error(`FixLab dashboard control record is invalid: ${controlPath}`);
+    return 1;
+  }
+
+  try {
+    const response = await fetch(
+      `http://127.0.0.1:${record.port}/api/control/stop`,
+      {
+        method: "POST",
+        headers: { "X-FixLab-Shutdown-Token": record.token },
+        signal: AbortSignal.timeout(5000)
+      }
+    );
+    if (response.status !== 202) {
+      console.error(
+        `FixLab dashboard refused the stop request (HTTP ${response.status}).`
+      );
+      return 1;
+    }
+  } catch {
+    if (removeDashboardControl(controlPath, record.token)) {
+      console.log(
+        `No running FixLab dashboard was found; removed stale control record for ${repository}.`
+      );
+      return 0;
+    }
+    console.error(
+      `No running FixLab dashboard was found, but its control record could not be removed: ${controlPath}`
+    );
+    return 1;
+  }
+
+  console.log(`Stopping FixLab dashboard for ${repository}.`);
+  return 0;
+}
+
+function parseOnboardArguments(args) {
+  const runtimeArguments = parseRuntimeArguments(args);
+  if (runtimeArguments.error) {
+    return runtimeArguments;
+  }
+
+  let repositoryArgument;
+  let approved = false;
+  let source;
+  let authenticateBrowser = false;
+  let startDashboard = false;
+  let reuseSetup = false;
+  let checkSecurityAccess = false;
+  for (let index = 0; index < runtimeArguments.args.length; index += 1) {
+    const argument = runtimeArguments.args[index];
+    if (argument === "--reuse-setup") {
+      reuseSetup = true;
+      continue;
+    }
+    if (argument === "--check-security-access") {
+      checkSecurityAccess = true;
+      continue;
+    }
+    if (argument === "--from") {
+      const value = runtimeArguments.args[++index];
+      if (!value || value.startsWith("-")) {
+        return { error: "onboard requires a source checkout after --from" };
+      }
+      source = resolveRepository(value);
+      continue;
+    }
+    if (argument === "--yes") {
+      approved = true;
+      continue;
+    }
+    if (argument === "--authenticate") {
+      authenticateBrowser = true;
+      continue;
+    }
+    if (argument === "--start-dashboard") {
+      startDashboard = true;
+      continue;
+    }
+    if (argument.startsWith("-")) {
+      return { error: `unknown onboard option: ${argument}` };
+    }
+    if (repositoryArgument) {
+      return { error: "onboard accepts at most one repository path" };
+    }
+    repositoryArgument = argument;
+  }
+
+  if (source && reuseSetup) {return { error: "Choose --reuse-setup for one existing checkout or --from for a separate worktree, not both" };}
+  return {
+    repository: resolveRepository(repositoryArgument),
+    runtime: runtimeArguments.runtime,
+    model: runtimeArguments.model,
+    source,
+    reuseSetup,
+    checkSecurityAccess,
+    approved,
+    authenticateBrowser,
+    startDashboard
+  };
+}
+
+async function onboard({
+  repository,
+  runtime,
+  model,
+  source,
+  reuseSetup,
+  checkSecurityAccess,
+  approved,
+  authenticateBrowser,
+  startDashboard
+}) {
+  const profilePath = join(repository, profileRelativePath);
+  let profileExisted = existsSync(profilePath);
+
+  console.log("FixLab onboarding");
+  console.log(`  repository: ${repository}`);
+  console.log(`  runtime: ${runtime}`);
+  if (model) {
+    console.log(`  model: ${model}`);
+  }
+  if (reuseSetup) {
+    const plan = planSharedSetup(repository);
+    console.log(`Reuse existing setup in this checkout; new jobs use branches from ${plan.configuration.remote}/${plan.configuration.baseBranch}.`);
+    console.log(`Branch prefix: ${plan.configuration.prefix}; automatic source stashing: ${plan.configuration.autoStash ? "enabled by existing profile" : "off"}.`);
+    console.log(`Branch preparation: ${plan.configuration.refreshAllJobs ? "all new job modes, including validation-only and Playwright-only" : "new fix-and-validate jobs only; validation keeps the selected branch"}.`);
+    console.log("Preserve dependencies, authentication helpers and private browser state in place. Do not copy credentials or start a job.");
+    if (plan.profile.worktreeSetup.bindExpectedCommit) {console.log("Bind the ignored local profile to the selected job branch commit; fresh job proof remains required.");}
+    if (!approved) {
+      console.log("No files or commands changed. Review the existing profile and rerun with --reuse-setup --yes.");
+      return 0;
+    }
+    applySharedSetup(plan);
+  }
+
+  if (source) {
+    const plan = planWorktreeSetup({
+      source,
+      repository,
+      templatePath: join(packageRoot, "templates", "repository-profile.json")
+    });
+    console.log(`  source profile: ${join(plan.source, profileRelativePath)}`);
+    for (const file of plan.files) {
+      console.log(`  ${file.replaceTemplate ? "Replace unchanged example" : file.previous ? "Preserve matching file" : "Provision"}: ${file.name}`);
+    }
+    if (!approved) {
+      console.log("No files or commands changed. Review the source profile, declared worktreeSetup.files and restore commands, then rerun with --yes.");
+      return 0;
+    }
+    applyWorktreeSetup(plan);
+    profileExisted = true;
+  }
+
+  const initResult = init(repository);
+  if (initResult !== 0) {
+    return initResult;
+  }
+
+  console.log("");
+  console.log("Review this repository-owned profile before approving setup:");
+  console.log(`  ${profilePath}`);
+  console.log("Optional tagged-ticket defaults: review `fixlab watch` for Agency or Copilot ADO bug/story/feature investigation, draft PRs when code changes are warranted, or Discussion feedback otherwise. Onboarding never starts the watcher or grants publication/tool access.");
+  console.log("");
+
+  if (!profileExisted && !lstatSync(join(repository, profileExampleRelativePath), { throwIfNoEntry: false })) {
+    console.log("FixLab created a new example profile.");
+    console.log(
+      "Update its frontend/backend paths, commands, ports, environments, and authentication settings."
+    );
+    console.log("Then rerun fixlab onboard for this repository.");
+    return 0;
+  }
+
+  const { profile, error } = loadProfile(repository);
+  if (error) {
+    console.error(`Cannot onboard repository because ${error}.`);
+    return 1;
+  }
+  console.log("Optional security evidence readiness (separate from application setup):");
+  try {
+    console.log(JSON.stringify(await securityEvidenceReadiness(repository, profile, {
+      checkAccess: approved && checkSecurityAccess
+    }), null, 2));
+  } catch (securityError) {
+    console.error(`Optional security evidence is blocked: ${securityError.message}`);
+  }
+  console.log("Configure analysis.securityEvidence; use fixlab security-evidence for its separate readiness report. No scanner helper is executed automatically.");
+  if (checkSecurityAccess && !approved) {
+    console.log("Security access was not checked. Review the plan before adding --yes --check-security-access.");
+  }
+  const configurationErrors = browserConfigurationErrors(profile, repository);
+  if (configurationErrors.length) {
+    console.error(configurationErrors.join("\n"));
+    return 1;
+  }
+  if (profile.trustedDependencyRoots !== undefined && !Array.isArray(profile.trustedDependencyRoots)) {
+    console.error("trustedDependencyRoots must be an array of approved absolute dependency-directory paths.");
+    return 1;
+  }
+  const grantedDirectories = new Set(linkedDependencyDirectories(repository));
+  const dependencyDirectories = linkedDependencyDirectories(repository, { discover: true })
+    .filter((directory) => !grantedDirectories.has(directory));
+  for (const directory of dependencyDirectories) {
+    console.log(`Runtime path approval required for linked dependencies: ${directory}`);
+  }
+
+  const preparationPlan = reuseSetup ? 0 : prepare(repository, false);
+  if (preparationPlan !== 0) {
+    return preparationPlan;
+  }
+  const playwrightPlan = setupPlaywright(repository, false);
+  if (playwrightPlan !== 0) {
+    return playwrightPlan;
+  }
+
+  if (!approved) {
+    console.log("");
+    console.log("No restore or Playwright installation commands were executed.");
+    console.log("After reviewing the profile and plans, rerun with --yes.");
+    console.log(
+      "Add --authenticate to perform repository-owned browser sign-in."
+    );
+    console.log(
+      "Add --start-dashboard to start the dashboard after Doctor passes."
+    );
+    return 0;
+  }
+
+  if (dependencyDirectories.length) {
+    profile.trustedDependencyRoots = [
+      ...(profile.trustedDependencyRoots ?? []),
+      ...dependencyDirectories
+    ];
+    writeFileSync(profilePath, `${JSON.stringify(profile, null, 2)}\n`);
+    console.log("Approved only the listed linked dependency directories; runtime deny rules remain in force.");
+  }
+
+  if (reuseSetup) {console.log("Existing dependencies preserved. Branch-specific tests must verify them; run fixlab prepare only when restore is needed.");}
+  const preparationResult = reuseSetup ? 0 : prepare(repository, true);
+  if (preparationResult !== 0) {
+    return preparationResult;
+  }
+  const playwrightResult = setupPlaywright(repository, true);
+  if (playwrightResult !== 0) {
+    return playwrightResult;
+  }
+  if (authenticateBrowser) {
+    const authenticationResult = authenticate(repository, true, { reuseExisting: reuseSetup });
+    if (authenticationResult !== 0) {
+      return authenticationResult;
+    }
+  }
+
+  const doctorResult = doctor(repository, runtime);
+  if (doctorResult !== 0) {
+    return doctorResult;
+  }
+  if (startDashboard) {
+    return dashboard(repository, DEFAULT_DASHBOARD_PORT, false, runtime, 0, model);
+  }
+
+  console.log("");
+  console.log("FixLab onboarding is ready.");
+  console.log("Optional security evidence retains the separate readiness/blocker report above; application readiness does not establish scanner access.");
+  console.log("Start the dashboard with:");
+  console.log(`  fixlab dashboard "${repository}" --runtime ${runtime}${model ? ` --model ${model}` : ""}`);
+  return 0;
+}
+
+async function securityEvidence(args) {
+  let repositoryArgument;
+  let workItem;
+  let checkAccess = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index];
+    if (argument === "--check-access" && !checkAccess) {
+      checkAccess = true;
+    } else if (argument === "--work-item" && workItem === undefined && args[index + 1] &&
+        !args[index + 1].startsWith("-")) {
+      workItem = args[++index];
+    } else if (!argument.startsWith("-") && repositoryArgument === undefined) {
+      repositoryArgument = argument;
+    } else {
+      throw new Error("Usage: fixlab security-evidence [repository] [--check-access | --work-item <ADO-URL>]");
+    }
+  }
+  if (checkAccess && workItem !== undefined) {
+    throw new Error("Choose --check-access or --work-item, not both.");
+  }
+  const repository = resolveRepository(repositoryArgument);
+  const { profile, error } = loadProfile(repository);
+  if (error) { throw new Error(error); }
+  const report = workItem === undefined
+    ? await securityEvidenceReadiness(repository, profile, { checkAccess })
+    : await discoverSecurityEvidence(repository, profile, workItem);
+  console.log(JSON.stringify(report, null, 2));
+  return report.status === "disabled" ? 0 : 2;
 }
 
 function openBrowser(url) {
@@ -1259,7 +2251,8 @@ function openBrowser(url) {
   const child = spawn(command, args, {
     detached: true,
     stdio: "ignore",
-    shell: false
+    shell: false,
+    windowsHide: true
   });
   child.on("error", (error) => {
     console.error(`Could not open the system browser: ${error.message}`);
@@ -1267,18 +2260,93 @@ function openBrowser(url) {
   child.unref();
 }
 
-async function dashboard(repository, port, shouldOpen, runtime, stateNamespace = "", skipLiveTest = false) {
+async function setupOnlyDashboard(port, shouldOpen, runtime, model) {
+  let launched;
+  try {
+    launched = await launchSetupOnlyDashboard({
+      port, shouldOpen, runtime, model, packageRoot,
+      createServer: createSetupOnlyDashboardServer, openBrowser, workspaceRegistry: createWorkspaceRegistry()
+    });
+  } catch (error) {
+    console.error(`Cannot start FixLab setup dashboard: ${error.message}`);
+    return 1;
+  }
+  const close = () => {
+    void launched.close().catch((error) => {
+      console.error(`Cannot close FixLab setup dashboard: ${error.message}`);
+      process.exitCode = 1;
+    });
+  };
+  process.once("SIGINT", close);
+  process.once("SIGTERM", close);
+  return 0;
+}
+
+async function dashboard(
+  repository,
+  port,
+  shouldOpen,
+  runtime,
+  keepAwakeMinutes = 0,
+  model = "",
+  prepareRequested = false,
+  preparationApproved = false,
+  diagnostics = false,
+  stateNamespace = "",
+  skipLiveTest = false
+) {
+  if (diagnostics && runtime !== "copilot") {
+    console.error("dashboard --diagnostics requires --runtime copilot");
+    return 1;
+  }
+  if (!existsSync(join(repository, profileRelativePath)) &&
+      lstatSync(join(repository, profileExampleRelativePath), { throwIfNoEntry: false })) {
+    initializeProfile(repository);
+  }
   const readiness = inspectRepository(repository, { skipLiveTest });
   if (!readiness.repositoryReady) {
     console.error(`Cannot start FixLab dashboard: ${readiness.error}`);
     return 1;
   }
+  if (prepareRequested) {
+    if (!readiness.configurationReady) {
+      console.error(`Cannot prepare FixLab dashboard: ${readiness.error}`);
+      return 1;
+    }
+    const preparationId = randomUUID();
+    const lease = preparationApproved
+      ? createExecutorLease(repository, preparationId).acquire(preparationId)
+      : null;
+    try {
+      for (const step of [prepare, setupPlaywright]) {
+        const result = step(repository, preparationApproved);
+        if (result !== 0) {
+          return result;
+        }
+      }
+    } finally {
+      lease?.release();
+    }
+    if (!preparationApproved) {
+      console.log("No dashboard started. Review the preparation plan and rerun with --prepare --yes.");
+      return 0;
+    }
+  }
+  const shutdownToken = randomUUID();
+  let close;
   const dashboardServer = createDashboardServer({
     repository,
     packageRoot,
     runtime,
     stateNamespace,
-    skipLiveTest
+    skipLiveTest,
+    workspaceRegistry: createWorkspaceRegistry(),
+    rememberWorkspaceOnListen: true,
+    model,
+    diagnostics,
+    preflight: runJobPreflight,
+    shutdownToken,
+    onShutdown: () => close?.()
   });
   let address;
   try {
@@ -1297,33 +2365,463 @@ async function dashboard(repository, port, shouldOpen, runtime, stateNamespace =
   if (skipLiveTest) {
     console.log("Live validation skipped for new jobs; focused unit/regression checks remain required.");
   }
-  console.log("Press Ctrl+C to stop the local dashboard.");
+  if (diagnostics) {
+    console.log("Opt-in diagnostics enabled: redacted bounded excerpts, not a complete transcript. Review ZIP exports before sharing.");
+  }
+  if (model) {
+    console.log(`Model: ${model}`);
+  }
+  let keepAwakeHandle;
+  if (keepAwakeMinutes > 0) {
+    try {
+      keepAwakeHandle = startKeepAwake(keepAwakeMinutes);
+      await keepAwakeHandle.ready;
+      keepAwakeHandle.child.once("error", (error) => {
+        console.error(`Keep-awake timer failed: ${error.message}`);
+      });
+      console.log(
+        `Keep-awake timer: ${keepAwakeMinutes} minute(s); screen locking is allowed, but interactive browser steps may require an unlocked desktop.`
+      );
+    } catch (error) {
+      stopKeepAwake(keepAwakeHandle);
+      await dashboardServer.close();
+      console.error(`Cannot start keep-awake timer: ${error.message}`);
+      return 1;
+    }
+  }
+  console.log(
+    `Press Ctrl+C or run "fixlab dashboard --stop${stateNamespace ? ` --state-namespace ${stateNamespace}` : ""}" from the repository directory to stop the local dashboard.`
+  );
+  let controlPath;
+  try {
+    controlPath = writeDashboardControl(repository, address.port, shutdownToken, stateNamespace);
+  } catch (error) {
+    stopKeepAwake(keepAwakeHandle);
+    await dashboardServer.close();
+    console.error(
+      `Cannot register FixLab dashboard stop control: ${error.message}`
+    );
+    return 1;
+  }
   if (shouldOpen) {
     openBrowser(address.url);
   }
 
   let closing = false;
-  const close = async () => {
+  close = async () => {
     if (closing) {
       return;
     }
     closing = true;
-    await dashboardServer.close();
+    stopKeepAwake(keepAwakeHandle);
+    try {
+      await dashboardServer.close();
+    } finally {
+      removeDashboardControl(controlPath, shutdownToken);
+    }
   };
-  process.once("SIGINT", close);
-  process.once("SIGTERM", close);
+  process.once("SIGINT", () => void close());
+  process.once("SIGTERM", () => void close());
   return 0;
 }
 
+async function promptForChatRepository() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error(
+      "no FixLab dashboard is running; rerun as fixlab chat <repository> or use an interactive terminal to choose the repository"
+    );
+  }
+  const readline = createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  try {
+    const answer = (
+      await readline.question(
+        `Repository path [${process.cwd()}]: `
+      )
+    ).trim();
+    return resolveRepository(answer || process.cwd());
+  } finally {
+    readline.close();
+  }
+}
+
+async function promptForRepositoryConfirmation(repository) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return "";
+  }
+  const readline = createInterface({
+    input: process.stdin,
+    output: process.stdout
+  });
+  try {
+    return (
+      await readline.question(
+        `Connected repository: ${repository}\nPress Enter to continue, or enter another repository path: `
+      )
+    ).trim();
+  } finally {
+    readline.close();
+  }
+}
+
+async function canListenOnPort(port) {
+  return new Promise((resolvePort) => {
+    const server = createNetServer();
+    server.unref();
+    server.once("error", () => resolvePort(false));
+    server.listen({ host: "127.0.0.1", port }, () => {
+      server.close(() => resolvePort(true));
+    });
+  });
+}
+
+async function findAvailableDashboardPort(startPort) {
+  for (
+    let candidate = startPort;
+    candidate <= Math.min(65535, startPort + 20);
+    candidate += 1
+  ) {
+    if (await canListenOnPort(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    `no available FixLab dashboard port was found from ${startPort} through ${Math.min(
+      65535,
+      startPort + 20
+    )}`
+  );
+}
+
+async function waitForDashboard(baseUrl, child) {
+  const deadline = Date.now() + 15000;
+  let lastError;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(
+        `the FixLab dashboard exited with code ${child.exitCode}`
+      );
+    }
+    try {
+      const response = await fetch(`${baseUrl}/api/status`, {
+        signal: AbortSignal.timeout(1000)
+      });
+      if (response.ok) {
+        return;
+      }
+      lastError = new Error(`dashboard returned HTTP ${response.status}`);
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
+  }
+  throw new Error(
+    `the FixLab dashboard did not become ready within 15 seconds${
+      lastError?.message ? `: ${lastError.message}` : ""
+    }`
+  );
+}
+
+async function startDashboardForChat({
+  repositoryArgument,
+  port,
+  runtime,
+  model,
+  baseUrl
+}) {
+  let repository;
+  if (repositoryArgument) {
+    repository = resolveRepository(repositoryArgument);
+  } else {
+    const currentRepository = resolveRepository(process.cwd());
+    repository = inspectRepository(currentRepository).repositoryReady
+      ? currentRepository
+      : await promptForChatRepository();
+  }
+  if (!existsSync(repository) || !statSync(repository).isDirectory()) {
+    throw new Error(`repository does not exist or is not a directory: ${repository}`);
+  }
+
+  let readiness = inspectRepository(repository);
+  if (!readiness.profileReady || doctor(repository, runtime) !== 0) {
+    if (!existsSync(join(repository, profileRelativePath))) {
+      const initResult = init(repository);
+      if (initResult !== 0) {
+        throw new Error(`could not initialize FixLab for ${repository}`);
+      }
+    }
+    console.log(
+      "The repository is not dashboard-ready. Opening the interactive FixLab onboarding session first."
+    );
+    const onboardingResult = launch(
+      repository, "", runtime, "", model, false,
+      `Set up this repository for FixLab. Read its instructions and manifests, configure the repository-owned profile, and review the setup plan with the user. Follow packaged read-only POST review guidance. Review optional ticketAutomation areas/tag defaults, but never start its watcher or grant tool/publication access during setup. After scoped approval, run fixlab onboard "${repository}" --runtime ${runtime} --yes. Add --authenticate only when the profile requires browser sign-in; let the user complete sign-in and MFA. Do not start a dashboard from this agent. Return only after Doctor passes, or report the exact unresolved prerequisite.`
+    );
+    if (onboardingResult !== 0) {
+      throw new Error(
+        `FixLab onboarding exited with code ${onboardingResult}`
+      );
+    }
+    readiness = inspectRepository(repository);
+    if (!readiness.profileReady || doctor(repository, runtime) !== 0) {
+      throw new Error(
+        `onboarding finished but the repository is not dashboard-ready: ${readiness.error}`
+      );
+    }
+  }
+
+  console.log(`Starting FixLab dashboard for ${repository}...`);
+  const child = spawn(
+    process.execPath,
+    [
+      fileURLToPath(import.meta.url),
+      "dashboard",
+      repository,
+      "--port",
+      String(port),
+      "--no-open",
+      "--runtime",
+      runtime,
+      ...(model ? ["--model", model] : [])
+    ],
+    {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true
+    }
+  );
+  await waitForDashboard(baseUrl, child);
+  child.unref();
+  console.log(`FixLab dashboard started at ${baseUrl}.`);
+  return baseUrl;
+}
+
 async function main(args) {
+  if (args[0] === "recover-sessions") {
+    return runSessionRecoveryCommand(args.slice(1));
+  }
+  if (args[0] === "issue-plan") {
+    return runIssuePlanCommand(args.slice(1));
+  }
   const [command, ...rest] = args;
   if (!command || command === "--help" || command === "-h") {
     printUsage();
     return 0;
   }
 
+  if (command === "onboard") {
+    const parsed = parseOnboardArguments(rest);
+    if (parsed.error) {
+      console.error(parsed.error);
+      return 1;
+    }
+    return onboard(parsed);
+  }
+  if (command === "security-evidence") {
+    return securityEvidence(rest);
+  }
+
+  if (command === "setup-queries") {
+    return setupQueries(rest);
+  }
+
   if (command === "init") {
     return init(resolveRepository(rest[0]));
+  }
+
+  if (command === "notifications") {
+    if (rest.filter((value) => !value.startsWith("-")).length > 1 ||
+        rest.some((value) => value.startsWith("-") && value !== "--yes")) {
+      throw new Error("Usage: fixlab notifications [repository] [--yes]");
+    }
+    const repository = resolveRepository(rest.find((value) => !value.startsWith("-")));
+    console.log(JSON.stringify(installNotifications(repository, packageRoot, rest.includes("--yes")), null, 2));
+    return 0;
+  }
+
+  if (command === "watch-review" || command === "watch-recover") {
+    let repositoryArgument;
+    const options = {};
+    for (let index = 0; index < rest.length; index += 1) {
+      const value = rest[index];
+      if (["--ticket", "--decision", "--review-token"].includes(value)) {
+        const argument = rest[++index];
+        if (!argument || argument.startsWith("-") || options[value] !== undefined) {
+          throw new Error(`Recovery requires one value after ${value}.`);
+        }
+        options[value] = argument;
+      } else if (value === "--yes") {
+        options.confirmed = true;
+      } else if (!value.startsWith("-") && !repositoryArgument) {
+        repositoryArgument = value;
+      } else {
+        throw new Error("Usage: fixlab watch-review [repository] --ticket <id>, or watch-recover with --decision <accept|retry|leave> --review-token <value> --yes.");
+      }
+    }
+    if (!/^[1-9]\d{0,14}$/u.test(options["--ticket"] ?? "")) {
+      throw new Error("Recovery requires a positive --ticket ID.");
+    }
+    if (command === "watch-review" && (options.confirmed || options["--decision"] || options["--review-token"])) {
+      throw new Error("watch-review is read-only; recovery decisions require watch-recover.");
+    }
+    const repository = resolveRepository(repositoryArgument);
+    const input = {
+      workItemId: Number(options["--ticket"]), decision: options["--decision"],
+      reviewToken: options["--review-token"], confirmed: options.confirmed === true
+    };
+    console.log(JSON.stringify(command === "watch-review"
+      ? await reviewInterruptedTicket(repository, input)
+      : await reconcileInterruptedTicket(repository, input), null, 2));
+    return 0;
+  }
+
+  if (command === "watch") {
+    const parsed = parseRuntimeArguments(rest);
+    if (parsed.error) {
+      throw new Error(parsed.error);
+    }
+    let repositoryArgument;
+    let environment;
+    let resumeWorkItemId;
+    const flags = new Set();
+    for (let index = 0; index < parsed.args.length; index += 1) {
+      const value = parsed.args[index];
+      if (value === "--environment") {
+        environment = parsed.args[++index];
+        if (!environment || environment.startsWith("-")) {
+          throw new Error("watch requires a value after --environment.");
+        }
+      } else if (value === "--resume-ticket") {
+        const id = parsed.args[++index];
+        if (resumeWorkItemId !== undefined || !/^[1-9]\d*$/u.test(id ?? "") || !Number.isSafeInteger(Number(id))) {
+          throw new Error("watch --resume-ticket requires one positive safe work-item ID.");
+        }
+        resumeWorkItemId = Number(id);
+      } else if (["--yes", "--once", "--allow-all-tools", "--resolve-on-completion", "--allow-production-evidence"].includes(value)) {
+        flags.add(value);
+      } else if (!value.startsWith("-") && !repositoryArgument) {
+        repositoryArgument = value;
+      } else {
+        throw new Error("Usage: fixlab watch [repository] --runtime <agency|copilot> [--model <model>] --environment <name> [--once] [--resolve-on-completion] [--allow-production-evidence] [--yes --allow-all-tools]");
+      }
+    }
+    const repository = resolveRepository(repositoryArgument);
+    const { profile, error } = loadProfile(repository);
+    if (error) {
+      throw new Error(error);
+    }
+    const plan = ticketAutomationPlan(repository, profile, {
+      environment, runtime: parsed.runtime,
+      allowProductionEvidence: flags.has("--allow-production-evidence"),
+      resolveOnCompletion: flags.has("--resolve-on-completion") || profile.ticketAutomation?.resolveOnCompletion === true
+    });
+    console.log(JSON.stringify({
+      organization: plan.organization, project: plan.project, repository: plan.repository,
+      tag: plan.tag, assignee: plan.assignee, areaPaths: plan.areaPaths, targetBranch: plan.targetBranch, environment: plan.environment,
+      runtime: parsed.runtime, model: parsed.model || null,
+      migrations: plan.migrations,
+      productionEvidence: plan.productionEvidence,
+      allowProductionEvidence: plan.allowProductionEvidence,
+      pollSeconds: plan.pollSeconds, outcome: plan.outcome, helperDirectory: packageRoot,
+      codeBaseline: "Fetch origin's configured target for each new ticket into a private ticket ref; investigate in an owned, commit-pinned snapshot. Resume keeps the same snapshot, never pulls into active work.",
+      versionReview: "Read-only deployed-versus-latest comparison before fix/PR work. Approved incident-time metadata only; otherwise deployed version unknown. Already-fixed findings produce analysis rather than duplicate fix PRs.",
+      dependencyPreparation: {
+        scope: "Before a fresh owned snapshot enters read-only review, run only its reviewed frontendRestore, backendRestore and browserRestore commands. No application/browser startup or sign-in; failed setup does not pass dependent tests.",
+        commands: Object.fromEntries(["frontendRestore", "backendRestore", "browserRestore"]
+          .filter(name => typeof profile.validation?.commands?.[name] === "string")
+          .map(name => [name, profile.validation.commands[name]]))
+      },
+      resolution: plan.resolveOnCompletion
+        ? "Resolved after a verified draft PR or a confirmed cause with evidence and next steps; investigation handoff only, not merged/deployed/live-tested."
+        : "No work-item state changes.",
+      requiresConfirmation: true,
+      permissions: `One explicitly started watcher session: tool commands and access to the installed FixLab helper and each assigned checkout's own command-evidence folder for its tagged-ticket jobs; draft PRs and feedback on those tickets${plan.resolveOnCompletion ? ", plus the displayed Resolved handoff rule" : ""} only. ${plan.allowProductionEvidence ? "Only the displayed ticket/correlation-bound production diagnostic readers are approved; no production application testing, business-data writes, merges or deployments." : "No business-data writes, production, merges or deployments."}`
+    }, null, 2));
+    if (!flags.has("--yes")) {
+      console.log("Plan only. Review this scope, then add --yes --allow-all-tools to start. Installing or onboarding alone never starts a watcher.");
+      return 0;
+    }
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    try {
+      await watchTickets({
+        repository, plan, once: flags.has("--once"), confirmed: true,
+        resumeWorkItemId,
+        allowAllTools: flags.has("--allow-all-tools"), signal: controller.signal,
+        execute: async ({ repository: snapshotRepository, workspace, phase, versionComparison, traceEvidence,
+          onPhase, onComparison, onTraceEvidence, request, onActivity, sessionId, resume, onSession }) => {
+          const result = await launch(snapshotRepository, request, parsed.runtime, environment, parsed.model, false, "", {
+            ticketAutomation: true, ownedTicketSnapshot: Boolean(workspace),
+            execute: ({ repository: checkout, prompt }) => executeVersionedTicketAgent({
+              workspace, phase, versionComparison, traceEvidence, onPhase, onComparison, onTraceEvidence,
+              executor: createRuntimeExecutor({ packageRoot, runtime: parsed.runtime, model: parsed.model, native: false }),
+              repository: checkout, prompt,
+              ...(sessionId ? { sessionId } : {}), resume: resume === true, onSession,
+              runtimeDirectories: [packageRoot], signal: controller.signal,
+              prepareWorkspace: assigned => restoreJobWorktree({
+                workspace: assigned, packageRoot, runtime: parsed.runtime,
+                dependenciesOnly: true, approvedProfile: profile, signal: controller.signal
+              }),
+              onActivity,
+              idleTimeoutMs: (profile.validation?.agentIdleTimeoutMinutes ?? 20) * 60000
+            })
+          });
+          return typeof result === "object" ? result : {
+            outcome: "blocked",
+            summary: `FixLab could not start the ticket investigation (exit ${result}). Review the local setup error. No validation or PR publication is claimed.`
+          };
+        }
+      });
+      return 0;
+    } catch (error) {
+      if (controller.signal.aborted && error.name === "AbortError") {
+        console.log("Ticket watcher stopped. Any interrupted execution remains recorded for review.");
+        return 0;
+      }
+      throw error;
+    } finally {
+      process.removeListener("SIGINT", stop);
+      process.removeListener("SIGTERM", stop);
+    }
+  }
+
+  if (command === "portal-api-proof" || command === "linked-api-proof") {
+    const positional = rest.filter((value) => !value.startsWith("-"));
+    if (positional.length > 1 || rest.some((value) => value.startsWith("-") &&
+        !["--authenticate", "--proof", "--yes"].includes(value)) ||
+        (rest.includes("--authenticate") && rest.includes("--proof"))) {
+      throw new Error(`Usage: fixlab ${command} [repository] [--authenticate|--proof] [--yes]`);
+    }
+    const repository = resolveRepository(positional[0]);
+    if (command === "portal-api-proof") {
+      if (!rest.includes("--yes")) {
+        throw new Error("Review portal API authentication in Repository Settings, then explicitly pass --yes.");
+      }
+      try {
+        console.log(JSON.stringify(await runPortalApiProof(repository, {
+          authenticate: rest.includes("--authenticate"), confirmed: true
+        })));
+        return 0;
+      } catch {
+        console.error("Portal-owned API proof failed. Inspect the repository session helper, approved API configuration and sign-in; credentials and response data were not logged.");
+        return 1;
+      }
+    }
+    if (!rest.includes("--yes")) {
+      const plan = linkedApiProofPlan(repository);
+      console.log(JSON.stringify({ application: plan.application, environment: plan.environment,
+        origin: plan.origin, method: plan.method, path: plan.path, requiresConfirmation: true }));
+      return 0;
+    }
+    const receipt = await runLinkedApiProof(repository, {
+      authenticate: rest.includes("--authenticate"), confirmed: true
+    });
+    console.log(JSON.stringify(receipt));
+    return 0;
   }
 
   if (command === "doctor") {
@@ -1336,10 +2834,17 @@ async function main(args) {
   }
 
   if (command === "prepare") {
+    const applications = rest.filter(value => value.startsWith("--application="));
+    const application = applications[0]?.slice("--application=".length) ?? "";
+    if (applications.length > 1 || (applications.length && !["frontend", "backend", "browser"].includes(application)) ||
+        rest.some(value => value.startsWith("-") && value !== "--yes" && !value.startsWith("--application=")) ||
+        rest.filter(value => !value.startsWith("-")).length > 1) {
+      throw new Error("Usage: fixlab prepare [repository] [--application=frontend|backend|browser] [--yes]");
+    }
     const repositoryArgument = rest.find((value) => !value.startsWith("-"));
     return prepare(
       resolveRepository(repositoryArgument),
-      rest.includes("--yes")
+      rest.includes("--yes"), application
     );
   }
 
@@ -1359,6 +2864,13 @@ async function main(args) {
     );
   }
 
+  if (command === "exec") {
+    return runStructuredCommand(rest, process.cwd());
+  }
+  if (command === "gate") {
+    return runValidationGate(rest);
+  }
+
   if (command === "run") {
     const parsed = parseRuntimeArguments(rest);
     if (parsed.error) {
@@ -1375,9 +2887,13 @@ async function main(args) {
       runArguments.request,
       parsed.runtime,
       runArguments.targetEnvironment,
+      parsed.model,
+      false,
+      "",
+      runArguments.choices,
       runArguments.testing,
-      "fix-and-validate",
-      runArguments.baseBranch
+      runArguments.baseBranch,
+      runArguments.executionMode
     );
   }
 
@@ -1430,8 +2946,8 @@ async function main(args) {
       `Validate pull request ${parsed.pullRequest} without modifying source code or the pull request.`,
       runtimeArguments.runtime,
       "",
-      {},
-      "validate-only"
+      runtimeArguments.model,
+      true
     );
   }
 
@@ -1446,13 +2962,145 @@ async function main(args) {
       console.error(parsed.error);
       return 1;
     }
+    if (parsed.noRepository) {
+      return setupOnlyDashboard(parsed.port, parsed.open, runtimeArguments.runtime, runtimeArguments.model);
+    }
+    if (parsed.stop) {
+      return stopDashboard(parsed.repository, parsed.stateNamespace);
+    }
     return dashboard(
       parsed.repository,
       parsed.port,
       parsed.open,
       runtimeArguments.runtime,
+      parsed.keepAwakeMinutes,
+      runtimeArguments.model,
+      parsed.prepareRequested,
+      parsed.preparationApproved,
+      parsed.diagnostics,
       parsed.stateNamespace,
       parsed.skipLiveTest
+    );
+  }
+
+  if (command === "keep-awake") {
+    if (
+      rest.length !== 2 ||
+      rest[0] !== "--minutes"
+    ) {
+      console.error("keep-awake requires --minutes <minutes>");
+      return 1;
+    }
+    try {
+      return runKeepAwake(parseKeepAwakeMinutes(rest[1]));
+    } catch (error) {
+      console.error(error.message);
+      return 1;
+    }
+  }
+
+  if (command === "chat") {
+    const runtimeArguments = parseRuntimeArguments(rest);
+    if (runtimeArguments.error) {
+      console.error(runtimeArguments.error);
+      return 1;
+    }
+    const parsed = parseChatArguments(runtimeArguments.args);
+    if (parsed.error) {
+      console.error(parsed.error);
+      return 1;
+    }
+    const baseUrl = `http://127.0.0.1:${parsed.port}`;
+    const switchRepository = async ({
+      baseUrl: currentBaseUrl = baseUrl,
+      readiness,
+      repository: requestedRepository
+    }) => {
+      const connectedRepository = readiness?.repository;
+      let repositoryArgument = requestedRepository;
+      if (!repositoryArgument) {
+        repositoryArgument = await promptForChatRepository();
+      }
+      const repository = resolveRepository(repositoryArgument);
+      if (
+        connectedRepository &&
+        repository.toLowerCase() ===
+          resolve(connectedRepository).toLowerCase()
+      ) {
+        return currentBaseUrl;
+      }
+      const alternatePort = await findAvailableDashboardPort(
+        parsed.port + 1
+      );
+      const alternateUrl = `http://127.0.0.1:${alternatePort}`;
+      return startDashboardForChat({
+        repositoryArgument: repository,
+        port: alternatePort,
+        runtime: runtimeArguments.runtime,
+        model: runtimeArguments.model,
+        baseUrl: alternateUrl
+      });
+    };
+    return runChat({
+      baseUrl,
+      model: runtimeArguments.model,
+      recoverConnection: () =>
+        startDashboardForChat({
+          repositoryArgument: parsed.repositoryArgument,
+          port: parsed.port,
+          runtime: runtimeArguments.runtime,
+          model: runtimeArguments.model,
+          baseUrl
+        }),
+      selectRepository: async ({ readiness }) => {
+        const connectedRepository = readiness?.repository;
+        let requestedRepository = parsed.repositoryArgument;
+        if (
+          requestedRepository &&
+          connectedRepository &&
+          resolve(requestedRepository).toLowerCase() ===
+            resolve(connectedRepository).toLowerCase()
+        ) {
+          return baseUrl;
+        }
+        if (!requestedRepository) {
+          requestedRepository = await promptForRepositoryConfirmation(
+            connectedRepository ?? "unknown"
+          );
+        }
+        if (!requestedRepository) {
+          return baseUrl;
+        }
+        return switchRepository({
+          baseUrl,
+          readiness,
+          repository: requestedRepository
+        });
+      },
+      switchRepository,
+      openDashboard: ({ baseUrl: dashboardUrl }) =>
+        openBrowser(dashboardUrl)
+    });
+  }
+
+  if (!command.startsWith("-")) {
+    const parsed = parseRuntimeArguments(args);
+    if (parsed.error) {
+      console.error(parsed.error);
+      return 1;
+    }
+    if (parsed.args.length !== 1) {
+      console.error(
+        "interactive FixLab accepts one repository path and optional --runtime and --model values"
+      );
+      return 1;
+    }
+    return launch(
+      resolveRepository(parsed.args[0]),
+      "",
+      parsed.runtime,
+      "",
+      parsed.model
     );
   }
 

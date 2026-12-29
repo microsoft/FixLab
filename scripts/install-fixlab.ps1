@@ -2,7 +2,7 @@
 param(
     [string]$Repository = (Get-Location).Path,
     [string]$NodeVersion = "",
-    [string]$Source = "github:MonaDevAI/FixLab",
+    [string]$Source = "github:microsoft/FixLab",
     [string]$NvmRoot = "",
     [switch]$InstallNode,
     [switch]$Yes
@@ -18,6 +18,37 @@ function Get-ExactVersion {
         return $normalized
     }
     return ""
+}
+
+function Get-SafeSourceDisplay {
+    param([string]$Value)
+
+    $display = [regex]::Replace(
+        $Value,
+        '(?i)(https?://)[^/@\s]+@',
+        '$1[REDACTED]@'
+    )
+    return [regex]::Replace(
+        $display,
+        '(?i)([?&](?:access_token|api_key|apikey|auth|password|secret|token)=)[^&\s]+',
+        '$1[REDACTED]'
+    )
+}
+
+function Get-PortableRepairCommand {
+    param(
+        [string]$Root,
+        [string]$Version
+    )
+
+    $repairScript = Join-Path $PSScriptRoot "repair-node-runtime.ps1"
+    $scriptLiteral = "'" + $repairScript.Replace("'", "''") + "'"
+    $rootLiteral = "'" + $Root.Replace("'", "''") + "'"
+    $command = "pwsh -File $scriptLiteral -Repository $rootLiteral"
+    if ($Version) {
+        $command += " -NodeVersion $Version"
+    }
+    return "$command -Yes"
 }
 
 function Get-RepositoryNodeVersion {
@@ -268,18 +299,27 @@ $nvmRoots | ForEach-Object { Write-Output "  $_" }
 
 $runtime = Find-NodeRuntime -Roots $nvmRoots -RequiredVersion $requestedVersion
 if (-not $runtime -and $requestedVersion) {
+    $repairCommand = Get-PortableRepairCommand `
+        -Root $repositoryRoot `
+        -Version $requestedVersion
     $nvmExecutable = $nvmRoots |
         ForEach-Object { Join-Path $_ "nvm.exe" } |
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
         Select-Object -First 1
     if (-not $nvmExecutable) {
-        throw "Node.js $requestedVersion is not installed coherently, and nvm.exe was not found under the discovered roots."
+        throw "Node.js $requestedVersion is not installed coherently, and nvm.exe was not found under the discovered roots. Portable alternative: $repairCommand"
     }
     if (-not $InstallNode) {
         Write-Output "Node.js $requestedVersion is not installed coherently."
         Write-Output "Next action: `"$nvmExecutable`" install $requestedVersion"
         Write-Output "Rerun this installer with -InstallNode to approve that installation."
+        Write-Output "Portable alternative: $repairCommand"
         exit 2
+    }
+    if (-not $Yes) {
+        Write-Output "Node.js $requestedVersion requires installation with $nvmExecutable."
+        Write-Output "No changes made. Rerun with -InstallNode -Yes to approve the Node.js installation."
+        exit 0
     }
 
     Write-Output "Installing Node.js $requestedVersion with $nvmExecutable..."
@@ -289,18 +329,24 @@ if (-not $runtime -and $requestedVersion) {
     }
     $runtime = Find-NodeRuntime -Roots $nvmRoots -RequiredVersion $requestedVersion
     if (-not $runtime) {
-        throw "NVM reported success but did not create a coherent Node.js $requestedVersion runtime. Repair or reinstall NVM for Windows, then retry."
+        Write-Warning "NVM reported success but did not create a coherent Node.js $requestedVersion runtime."
     }
 }
 
 if (-not $runtime) {
-    throw "No coherent NVM Node.js/npm installation was found. Install an exact repository-supported Node.js version and retry."
+    if ($requestedVersion) {
+        $repairCommand = Get-PortableRepairCommand `
+            -Root $repositoryRoot `
+            -Version $requestedVersion
+        throw "No coherent NVM Node.js/npm installation was found. Repair NVM or run: $repairCommand"
+    }
+    throw "No coherent NVM Node.js/npm installation was found, and the repository has no exact Node.js pin. Set toolchain.nodeVersion, .nvmrc, .node-version, or an exact package.json engines.node value, then retry; alternatively pass an exact major.minor.patch value to repair-node-runtime.ps1 with -NodeVersion."
 }
 
 Write-Output "Selected runtime:"
 Write-Output "  Node.js: $($runtime.Version) ($($runtime.Node))"
 Write-Output "  npm: $($runtime.NpmVersion) ($($runtime.Npm))"
-Write-Output "FixLab source: $Source"
+Write-Output "FixLab source: $(Get-SafeSourceDisplay -Value $Source)"
 
 if (-not $Yes) {
     Write-Output "No changes made. Review the plan and rerun with -Yes to install FixLab."

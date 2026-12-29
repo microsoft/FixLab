@@ -1,7 +1,27 @@
 {
   "version": 1,
+  "workflow": {
+    "mode": "efficient",
+    "unitTestsAfterPr": false,
+    "publication": "draft",
+    "optionalBuilds": false,
+    "askBeforeLiveTests": false
+  },
   "name": "Example React and .NET repository",
   "architecture": "React frontend with ASP.NET Core backend",
+  "ticketAutomation": {
+    "tag": "FixLab",
+    "areaPaths": [],
+    "pollSeconds": 300,
+    "outcome": "draft-pr-or-discussion"
+  },
+  "analysis": {
+    "securityEvidence": {
+      "enabled": false,
+      "azureDevOpsProjects": [],
+      "artifactMappings": []
+    }
+  },
   "components": [
     {
       "name": "frontend",
@@ -24,6 +44,30 @@
     }
   ],
   "validation": {
+    "gates": [
+      {
+        "id": "frontend-tests",
+        "command": "npm",
+        "args": ["test", "--", "--runInBand", "--watchAll=false"],
+        "workingDirectory": "frontend",
+        "timeoutSeconds": 300
+      },
+      {
+        "id": "frontend-typecheck",
+        "command": "npm",
+        "args": ["run", "type-check"],
+        "workingDirectory": "frontend",
+        "reuse": true,
+        "timeoutSeconds": 300
+      },
+      {
+        "id": "backend-tests",
+        "command": "dotnet",
+        "args": ["test"],
+        "workingDirectory": "backend",
+        "timeoutSeconds": 600
+      }
+    ],
     "commands": {
       "frontendRestore": "npm ci",
       "frontendTest": "npm test -- --runInBand",
@@ -62,6 +106,8 @@
     "testSynthesis": {
       "enabled": true,
       "defaultDataSource": "synthetic-intercepted",
+      "devReadOnly": true,
+      "ppeReadOnly": true,
       "mutationMode": "intercepted",
       "requireScenarioEvidence": true
     },
@@ -72,18 +118,21 @@
       "statusPaths": []
     },
     "dataSafety": {
-      "policy": "Use local mock data or intercept every mutating request; require explicit approval before using non-production records.",
+      "policy": "Use the reviewed test data source and intercept mutations; real writes require separate explicit authorization.",
       "productionAllowed": false
     }
   },
   "environments": [
     "local",
     "development",
-    "integration"
+    "test",
+    "integration",
+    "uat"
   ],
   "pullRequests": {
     "defaultTargetBranch": "develop",
     "requireConfirmation": true,
+    "reviewTeams": [],
     "branchNaming": {
       "userId": "your-user-id",
       "prefixTemplate": "users/{userId}"

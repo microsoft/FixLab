@@ -1,337 +1,193 @@
-# Getting started
+# Dashboard user guide
 
-Complete the [installation guide](installation.md) before onboarding a
-repository.
+## 1. Ask Copilot to set up FixLab
 
-## Prerequisites
-
-A FixLab runner typically needs:
-
-- Agency Copilot or GitHub Copilot CLI
-- Git
-- Node.js
-- PowerShell 7
-- The .NET SDK selected by the repository's `global.json`, when present
-- Microsoft Edge or another approved Playwright browser
-- Repository access
-- Access to the selected non-production validation environment
-
-Install only the tools required by the repository profile.
-
-## Onboard a repository
-
-1. Run `fixlab init` to create
-   `.github/fixlab/repository-profile.json` and the FixLab prompt commands
-   under `.github/prompts`.
-2. Declare the frontend and backend paths.
-3. Add deterministic restore, test, lint, build, and startup commands.
-4. Define safe validation environments.
-5. Add browser journeys that use non-sensitive test data.
-6. Document the repository's process ownership and cleanup rules.
-7. Validate the profile before enabling pull request creation.
-
-When the profile already exists, `fixlab init` preserves it and reports that
-new required fields must be merged manually. Run `fixlab doctor` after every
-FixLab update; a dashboard **Not ready** message identifies the exact missing
-or invalid profile field. See the
-[installation guide](installation.md#upgrade-an-existing-repository-profile)
-for the current profile-upgrade workflow.
-
-Review the repository-owned restore commands, then prepare the fresh checkout:
-
-```powershell
-fixlab prepare
-fixlab prepare --yes
-```
-
-The first command prints the frontend and backend restore plan without making
-changes. The approved command runs only `frontendRestore` and `backendRestore`
-from the repository profile in their configured application directories.
-
-Run `fixlab doctor` after preparation. Agency is the default runtime. To run
-the packaged plugin directly through GitHub Copilot CLI, use:
-
-```powershell
-fixlab doctor --runtime copilot
-fixlab dashboard --runtime copilot
-```
-
-The same selection can be made with `FIXLAB_RUNTIME=copilot`.
-
-To enable the dashboard authentication controls, define the repository-owned
-login command and the local files or directories that prove the session is
-ready:
-
-```json
-{
-  "browserAutomation": {
-    "workingDirectory": "frontend",
-    "package": "@playwright/test",
-    "browser": "chromium",
-    "testCommand": "npm run test:e2e",
-    "testSynthesis": {
-      "enabled": true,
-      "defaultDataSource": "synthetic-intercepted",
-      "mutationMode": "intercepted",
-      "requireScenarioEvidence": true
-    },
-    "authentication": {
-      "required": true,
-      "command": "npm run test:e2e:auth",
-      "environment": {
-        "E2E_START": "npm start"
-      },
-      "statusPaths": [
-        "e2e/.auth/user.json"
-      ]
-    },
-    "dataSafety": {
-      "policy": "Use local mock data or intercept every mutating request; require approval before using non-production records.",
-      "productionAllowed": false
-    }
-  }
-}
-```
-
-Do not place credentials, tokens, cookies, or browser-state contents in the
-profile. **Connect Playwright** runs only the configured local command.
-**Check status** reports whether every configured path exists without reading
-or returning its contents.
-
-The dashboard remains **Not ready** until the profile also includes a frontend
-startup command, loopback health URL, Playwright test command, explicit
-authentication requirement, and a production-excluding data-safety policy.
-
-With `testSynthesis` enabled, FixLab converts the reported behavior into the
-smallest focused Playwright scenario and measurable assertions before browser
-execution. `synthetic-intercepted` supplies business data through local
-fixtures or route fulfillment, while `intercepted` prevents mutating requests
-from reaching external systems. The dashboard highlights the configured data
-source and mutation mode, then replaces the pending description with the
-scenario reported by the agent.
-
-Generated Playwright scenario files are temporary by default and are removed
-before the product diff is committed or proposed. FixLab does not add a new
-authenticated `*.auth.spec.ts` file unless the request explicitly asks for
-permanent browser-test coverage or repository instructions require that exact
-test.
-
-When the profile declares `non-production-read-only` and the user explicitly
-selects DEV or SIT, FixLab queries that environment first without intercepting
-business-data reads. If the backend is unavailable or has no safe records
-capable of exercising the required behavior, FixLab records the limitation and
-uses `synthetic-intercepted` for the focused UI assertion. It does not replace
-an expected empty-state check with synthetic data or claim that a synthetic
-pass validated the selected backend.
-
-Start the local dashboard explicitly:
-
-```powershell
-fixlab dashboard
-```
-
-Installation and `fixlab init` do not start it automatically. The dashboard
-shows profile readiness, accepts `bug-fix` or `small-enhancement` requests, and
-offers fix-and-validate, validate-only, and Playwright-validation-only modes.
-Bug fix is the default request type. Start with validate-only when
-onboarding a repository; that mode prohibits edits, commits, pushes, and pull
-request changes.
-
-Choose **Playwright validation only** when a fix already exists and only the
-user-visible browser result needs confirmation. FixLab skips diagnosis,
-separate reproduction, implementation, review, non-browser validation, and
-pull-request work. It retains the required repository-profile setup,
-authentication check, application startup, focused Playwright journey, and
-exact browser evidence. Dependencies and authentication that are already
-available are reused.
-
-For multi-bug batches, FixLab defaults to **one common PR**: it implements all
-required fixes first and then runs shared validation against the combined diff.
-Select **Create a separate PR per bug** to isolate each bug's changes,
-validation evidence, and PR. Select **Run UI tests for all scenarios at the
-end** when the final gate must execute the repository's complete Playwright
-scenario set instead of only focused journeys.
-Select **Hold after Playwright for manual local testing** when the automated
-journey should leave the FixLab-owned local frontend running and pause before
-PR creation. Provide the manual result through the same dashboard job to stop
-the owned process and continue.
-
-Set `pullRequests.branchNaming.userId` during onboarding. With
-`"prefixTemplate": "users/{userId}"`, a configured user ID of `developer`
-produces branches beneath `users/developer/`.
-
-The Azure DevOps input accepts up to 20 comma-, space-, or newline-separated
-IDs or URLs. FixLab authenticates once, loads the unique bugs concurrently,
-shows the selected list before submission, and creates one bounded request
-with a result row for every bug. Outcomes distinguish repository fixes from
-already-fixed, expected, duplicate, no-change, blocked, and external causes.
-An external-system result identifies that system as the responsible boundary.
-FixLab creates a combined pull request only when at least one proven repository
-code change is needed; it does not create an empty pull request for
-external-only outcomes.
-While a job is running, the submit action changes to **Add to queue**. Up to 20
-pending jobs are shown by position. A passed job starts the next automatically;
-a blocked or failed job pauses the queue so its action-needed state remains
-available for same-session resume. An obsolete failed job can be dismissed
-explicitly; it remains failed in dashboard history and the next queued job
-starts without resuming the failed session.
-Use **Add comment to current job** for a new instruction that belongs to the
-active bug batch or existing pull request. FixLab queues the text for the same
-session and delivers it after the current agent turn instead of creating a
-separate job.
-
-The request field should contain only the bug or required enhancement. Do not
-copy profile-owned paths, commands, ports, systems, or environment choices into
-the request. FixLab reads that validation context from
-`.github/fixlab/repository-profile.json`.
-
-## Choose an intake path
-
-**Enter manually** is selected by default and is always available. Type the bug
-or required enhancement and optionally select screenshots.
-
-To load Azure DevOps fields, paste one or more IDs or full URLs such as:
+Open your application checkout in a signed-in Copilot session and paste:
 
 ```text
-https://dev.azure.com/your-organization/your-project/_workitems/edit/123
-456
+Install or reuse FixLab and onboard this repository with --runtime copilot.
+Follow https://github.com/microsoft/FixLab/blob/main/docs/FIXLAB-SETUP.md
+Ask me for missing setup details; do not guess paths, commands or environments.
+Review the profile and changes with me, then run Doctor.
+Ask before starting or reusing the matching dashboard and show its local URL.
+I will complete sign-in/MFA. Do not start a job or publish changes.
 ```
 
-For ID-only entry, add optional repository-owned context:
+Open the dashboard URL Copilot provides. Resolve required readiness failures
+before submitting work. Already set up? Ask Copilot to start or reuse the
+matching dashboard instead of reinstalling.
 
-```json
-{
-  "azureDevOps": {
-    "organization": "your-organization",
-    "project": "your-project"
-  }
-}
-```
+The optional `fixlab dashboard --no-repository` starts a loopback setup-only
+host. Select and confirm an existing configured Git workspace before running
+jobs; the saved-workspace picker fills the path but does not open it. This does
+not initialize or onboard a repository, and a saved path does not prove review
+or permissions. See the
+[command reference](commands.md#local-dashboard-command) for supported options
+and shutdown behavior.
 
-FixLab uses the developer's current Azure CLI authentication. Run `az login`
-with access to the organization when loading fails because authentication is
-unavailable. The access token is used only by the local HTTPS request and is
-not shown or retained. FixLab loads the newest 20 non-deleted comments along
-with the work-item text fields. If comment access alone fails, the selected bug
-shows an explicit comments warning and remains available. Comment attachments
-or attached files that are PNG, JPEG, or WebP are loaded locally within the
-same screenshot limits. Non-image attachments are never downloaded
-automatically.
+**Guided setup** provides a read-only preview for the current repository and hands off to **Open reviewed
+repository setup** for changes. Other-repository and connected-system selection
+and wizard API configuration are unavailable. Wizard model and provider
+choices are not saved.
+The sidebar's separate **Switch workspace** lists saved repository paths and
+verified active sessions when the registry is configured. **Add workspace**
+can open an accepted configured Git repository. Without a registry, the list
+contains active sessions only and is not saved.
+For clean, unambiguous new work, default admission fetches the selected or
+remote-default base and creates a job branch in the existing working folder.
+Dirty or ambiguous states block. For eligible dirty changes, **Review changes**
+shows the plan; explicit approval preserves them in a user-owned Git stash.
+Retry the same job separately. The stash is not automatically restored, and
+sensitive, unsupported, non-source, symlink, oversized or detached changes
+require manual handling.
 
-Up to five PNG, JPEG, or WebP screenshots may be attached, with limits of
-2 MiB per file and 8 MiB total. Select files or copy an image and press
-`Ctrl+V` anywhere on the dashboard; a local thumbnail confirms the paste.
-Other browser-readable clipboard image formats are converted to PNG. Images
-loaded from Azure DevOps share these count and size limits. All images are
-stored locally with generated names outside tracked source, passed to the agent
-by local path, and excluded from durable metadata and metrics. Clean shutdown
-and job replacement remove them; directories older than seven days are pruned
-when the dashboard starts.
+## 2. Submit a request
 
-After submission, the agent owns the complete lifecycle: acceptance or fix
-contract, diagnosis or affected-surface inspection, smallest required
-implementation, effective-diff self-review, focused tests/type-check/build,
-profile-defined application startup, repository-defined live testing against
-the allowed required system or environment, evidence collection, and the
-pull-request outcome. A pull request is created or updated only after required
-gates pass.
+Check the repository shown in the header. Open **Run options** and choose:
 
-Routine engineering steps require no human direction. Interaction is limited
-to authentication, unsafe-data approval, deployment or pull-request approval,
-or a genuine blocker. Environment choices are never hardcoded by the
-dashboard; the repository profile controls them.
+| Mode | Purpose |
+| --- | --- |
+| Validate only | Check an existing change or PR without edits or publication |
+| Fix and validate | Fix a bug or make a small enhancement |
+| Playwright validation only | Check a browser/API result without implementation or PR work |
 
-When a stage is blocked, the dashboard displays an **Action needed** panel.
-Enter the missing prerequisite, safe test record, approval, or manual result
-and resume. Failed jobs can be retried with corrected details, and completed
-jobs can accept one focused addition and update the existing pull request.
-FixLab resumes the same selected-runtime session rather than starting
-diagnosis again.
-A failed job that should not resume can use **Dismiss failed job and continue
-queue**. The dashboard asks for confirmation, retains the failed result in
-history, and starts the next queued job without changing repository work for
-the dismissed job.
-A controlled skip remains visibly recorded as an unverified risk.
-
-For efficient repeat work in the same repository, FixLab reads the profile and
-instructions first, checks git status and the effective diff, and searches only
-task-relevant symbols and files. It reuses the current job/session context and
-does not reread unchanged files, repeat completed diagnosis, reinstall
-available dependencies, or rerun broad checks unless new evidence requires it.
-Focused searches, focused tests, and risk-scaled validation are the default.
-
-The dashboard keeps concise stage summaries and a bounded local raw-log window.
-For Git repositories it also stores a small metadata-only cache in
-`.git\fixlab\dashboard-cache.json`, keyed by repository identity, `HEAD`, and
-profile-content hash. A matching later job can reuse sanitized profile shape,
-prior result, and stage summaries. Request text, raw logs, credentials,
-screenshots, and source contents are excluded, and the cache is limited to 20
-entries and 64 KiB.
-
-Workflow statistics are retained for the last 500 jobs in
-`.git\fixlab\dashboard-metrics.json` and can be filtered to 24 hours, 7 days,
-30 days, or all retained records. The cards show bugs queued, completed jobs,
-average execution time, and token totals when Copilot emits an exact terminal
-usage summary. Cache reuse is calculated as cached input divided by total
-input. It is not an exact token-reduction or cost-savings percentage without a
-comparable baseline. The metrics file excludes request text, comments,
-screenshots, credentials, raw logs, and source contents.
-
-`HEAD` or profile changes cause an automatic miss; instruction changes require
-the instructions to be reread. Non-Git repositories skip durable reuse. The
-cache is not a repository scan or source index, so the current diff and
-task-relevant files remain authoritative.
-
-Small enhancements follow a risk-scaled fast path. FixLab first records a
-concise acceptance contract, checks the affected surface, bounds the file
-scope, and uses the smallest existing focused test instead of inventing a
-failing defect reproduction. It skips broad suites and full builds unless the
-repository profile or user-visible/risk evidence requires them. This differs
-from a general coding agent because review, live-test, pull-request, and
-skipped-stage evidence remain mandatory, and unrelated changes remain
-prohibited.
-
-The installed prompt files provide the staged workflow:
+Select a profile-approved environment. For a first run, try **Validate only**:
 
 ```text
-/fixlab.intake
-/fixlab.diagnose
-/fixlab.reproduce
-/fixlab.fix
-/fixlab.validate
-/fixlab.live-test
-/fixlab.pr
+Validate PR 123 against its actual source commit. Do not edit source or update
+the PR. Report evidence and any failed, blocked, skipped or pending checks.
 ```
 
-See [FixLab commands](commands.md) for the purpose and completion gate of each
-stage.
+Replace `123` with your PR number. For a bug, describe what happens, what
+should happen, and how to reproduce it. Enter it manually or load an authorized
+Azure DevOps work item, then select **Start job**.
 
-Start with the template in
-[`templates/repository-profile.json`](../templates/repository-profile.json).
+In **Settings → Live-test access**, explicitly save DEV/SIT/UAT targets and
+reviewed update scopes. Saving a write-enabled scope requires confirmation.
+Eligible hosted browser-only jobs use its HTTPS API bases and POST/PUT/PATCH
+methods without a repeat per-job grant; production and DELETE are not permitted
+by these settings. Read-only choices and data-safety requirements still apply.
+Repository helpers must enforce the scope: FixLab does not enforce network
+origin or method restrictions.
 
-## Recommended first workflow
+## 3. Respond when needed
 
-Use validation-only mode for an existing pull request:
+Follow the conversation and **Run details**. When **Action needed** appears,
+read the blocker, supply the missing information, and use **Resume FixLab**
+when offered. Review runtime permission requests separately.
 
-1. Resolve the pull request source and target commits.
-2. Create an isolated worktree.
-3. Inspect the effective diff.
-4. Run focused tests selected from changed files.
-5. Run type checking and changed-file linting.
-6. Start only the applications required for the changed area.
-7. Execute the smallest browser journey that verifies the behavior.
-8. Capture logs, API assertions, and screenshots.
-9. Publish the result without modifying the pull request.
+For a live decision, the conversation shows the exact question and **Choose
+next step** opens its response panel. Choice-only questions must use an offered
+answer; the message composer cannot silently queue a different job as a reply.
+Permission waits instead offer **Review permission** and explicit allow/deny
+controls. Read-only MCP tools advertise read-only metadata; hosts still apply
+their own permission policies.
 
-After the team trusts validation-only runs, enable fix-and-validate mode with
-review and pull request controls.
+Connected Copilot status shows whether execution is waiting for input or
+permission. For a non-sensitive live question, answer through the host's
+question UI; the reply targets that exact question in the same executor.
+Do not use retry or comments as an answer. Native permissions and questions
+whose details must remain private still require the dashboard browser panel.
+When offered, **Deny and request safe recovery** rejects the blocked operation
+and lets Copilot try existing reviewed tests/helpers; it does not grant access.
+Native execution can reject one eligible unreviewable operation automatically
+to try those safe alternatives. A remaining blocker clearly reports that the
+attempt was used and gives next steps; it still needs your decision. Plain
+**Deny** rejects only the operation, not the whole job, and never passes a check.
+Managed restrictions, private-state paths and offered source-edit review remain
+manual. If no authorized alternative exists, the stage stays blocked.
 
-## Environment policy
+For complete PPE scenarios, select PPE and use the reviewed **Allow all PPE API
+writes** option. Its configured PPE origins and existing authentication support
+both GET reads and POST actions, plus PUT/PATCH/DELETE when the journey needs
+them. Reviewed browser guards use `forwardApprovedBrowserRequest` for that
+business traffic. A read-only/intercepted selection or narrower POST grant
+remains narrower. Missing configuration or sign-in blocks dependent scenarios;
+requesting all scenarios never marks unexecuted ones as passed.
 
-- Prefer local validation when dependencies can run safely.
-- Use a designated development environment for external integrations.
-- Use a designated integration environment only when development data is
-  insufficient.
-- Never select production automatically.
-- Keep environment URLs, client identifiers, and credentials outside this
-  documentation repository.
+For browser sign-in, open **Connections**, use **Check status** or
+**Connect Playwright**, and complete sign-in/MFA in the browser. Never paste
+credentials into chat. Backend-only jobs use their configured authentication.
+
+## 4. Review the result
+
+In **Run details**, check the changed source/branch, tests, browser/API evidence,
+and any PR link. Failed, blocked, skipped, or pending checks are not passes.
+Synthetic checks do not prove the real backend works.
+
+Open **Jobs** and select a current or saved job to review its recorded history.
+Use **View report** to open its summary and download the Word job report.
+Choose **Open details** for that job to download a Word technical-specification
+draft or Excel test-case draft. The Excel draft combines the recorded
+requirement, scenario and expected behavior with reviewable non-production
+live-test steps; gaps and not-run status are explicit. Review missing details
+and do not treat agent-reported findings as independent runner proof. Older
+logs may be absent.
+
+Portal browser evidence uses full-page Playwright screenshots (`fullPage: true`),
+unmasked by default for approved portal pages, without a separate screenshot-scope
+question. Close-ups are additional evidence, not a substitute. An existing
+crop-only journey can be supplemented in a job-owned transient wrapper without
+changing the original test or shared configuration. Native permissions still apply.
+Explicit privacy rules and sensitive content still require protection; never
+capture credentials, sign-in/MFA screens or private/customer data. Evidence stays
+local unless sharing is separately authorized.
+API-only and unit-test-only jobs do not require browser screenshots.
+
+By default, browser evidence covers the journey, not only its final grid:
+search/entry, mode selection, input/import preview, and verified result. Open
+**Selected job Playwright evidence** and choose **Refresh evidence**. Numbered
+screenshots are shown in step order, with the newest scenario directory first.
+Static labels and approved test values stay readable; full-page capture does not
+require blanket masking of unrelated page regions. For imports, evidence
+identifies the exact uploaded bytes by filename and SHA-256 and includes a labeled safe input preview;
+the original input is retained only when repository policy permits it.
+Expected/observed comparisons follow actual assertions. Save/Submit and
+persistence are not verified unless separately authorized and exercised.
+
+Fix-and-validate may produce an authorized draft PR while validation continues.
+Validate-only produces findings and evidence, not a new PR.
+
+## 5. Continue or start separate work
+
+Select the saved conversation to continue the same job and existing PR.
+Use **Hold selected job** / **Resume held job** to pause or continue work.
+**Restart selected job** creates a fresh job and keeps the original result.
+
+Use **New conversation** for a separate request. **Queue** shows waiting jobs;
+a blocked or failed job needs resolution or explicit dismissal before the queue
+advances. On small screens, use **Menu** to reach these controls.
+
+## 6. Stop or replace the dashboard
+
+Closing the browser tab does not stop the dashboard. Press **Ctrl+C in the
+dashboard terminal** to stop its server and release the port.
+If Copilot started it in the background, ask:
+
+> Shut down FixLab on port 4317 and only its owned processes. Leave other
+> applications running.
+
+Ask Copilot to start it again when needed. No reinstall or file deletion is
+required; saved jobs remain available.
+
+## Manual fallback and optional terminal chat
+
+If Copilot setup is unavailable, follow [installation](installation.md).
+Once ready, start the dashboard and open its printed local URL:
+
+```powershell
+fixlab dashboard C:\source\application --port 4317 --runtime copilot
+```
+
+Replace the example path with your checkout. Keep that terminal open.
+If the port is occupied by another application, choose a free port.
+
+The browser is enough. Optionally connect terminal chat from another terminal,
+using the same repository, runtime, and port:
+
+```powershell
+fixlab chat C:\source\application --port 4317 --runtime copilot
+```
+
+At `fixlab>`, `/stop` stops the job and leaves it resumable; `/exit` disconnects
+chat without stopping the dashboard.
