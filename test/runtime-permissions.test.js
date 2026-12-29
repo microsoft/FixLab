@@ -41,6 +41,18 @@ test("credential policy redacts JSON and rejects URL userinfo and sensitive comm
   assert.throws(() => updateLiveConfiguration({}, input, tmpdir(), (root) => root), /without credentials/);
 });
 
+test("live configuration shows harmless startup switches and reports other assignments as hidden", () => {
+  const view = (command) => liveConfigurationView({ applications: { frontend: { command } } });
+  const command = "pwsh -NoProfile -Command \"$env:PORT='3000'; $env:BROWSER='none'; npm start\"";
+  assert.equal(view(command).appCommand, command);
+  assert.equal(view(command).hidden, undefined);
+  for (const unsafe of ["set API_KEY=abc && npm start", "$env:PORT='3000'; $env:OTHER='x'; npm start",
+    "PORT=3000abc npm start"]) {
+    assert.equal(view(unsafe).appCommand, "");
+    assert.deepEqual(view(unsafe).hidden, ["Application startup command"]);
+  }
+});
+
 test("approved guidance cannot follow a directory junction outside the workspace", () => {
   const base = mkdtempSync(join(tmpdir(), "fixlab-guidance-"));
   try {

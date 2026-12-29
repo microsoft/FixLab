@@ -4079,6 +4079,52 @@ test("guided setup reviews discovery before handing off to the protected reposit
   expect(profileWrites).toBe(0);
 });
 
+for (const profileExists of [true, false]) {
+  test(`guided setup carries live-test values ${profileExists ? "into Live-test setup" : "into new repository setup"}`, async ({ page }) => {
+    let saves = 0;
+    await mockChatWorkspace(page);
+    await page.route("**/api/setup/readiness", (route) => route.fulfill({ status: 404, json: { error: "n/a" } }));
+    await page.route("**/api/models", (route) => route.fulfill({ json: { models: [] } }));
+    await page.route("**/api/setup/workspace", (route) => route.fulfill({ json: { workspaceType: "local-repository" } }));
+    await page.route("**/api/setup/discovery", (route) => route.fulfill({ json: {
+      proposed: { components: [] }, existing: {}, liveTestSuggestions: { applications: [], runners: [] }
+    } }));
+    await page.route("**/api/live-test-configuration", (route) => {
+      if (route.request().method() === "POST") { saves++; }
+      return profileExists
+        ? route.fulfill({ json: { revision: "one", configuration: { mode: "browser", appCommand: "npm run old" } } })
+        : route.fulfill({ status: 400, json: { error: "repository profile does not exist" } });
+    });
+    await page.route("**/api/repository/configuration", (route) => route.fulfill({ json: {
+      repository: "C:\\code\\alpha", revision: "one", exists: false,
+      fields: [{ key: "frontendCommand", label: "Which command starts the frontend?", type: "text" }],
+      values: { frontendCommand: "npm start" }
+    } }));
+    await page.goto(baseUrl);
+    await page.locator("#setup-wizard-open").click();
+    for (let step = 0; step < 3; step++) { await page.locator("#setup-continue").click(); }
+    await expect(page.locator("#setup-step-title")).toHaveText("Discovery");
+    await page.locator("#setup-live-kind").selectOption("browser");
+    for (const [id, value] of [["app-dir", "web"], ["app-command", "npm run guided"], ["port", "3000"],
+      ["health", "http://127.0.0.1:3000"], ["test-dir", "web"], ["test-command", "npm test"]]) {
+      await page.locator(`#setup-live-${id}`).fill(value);
+    }
+    await page.locator("#setup-live-auth").selectOption("none");
+    await page.locator("#setup-continue").click();
+    await page.locator("#setup-continue").click();
+    await page.locator("#setup-approve-profile").click();
+    if (profileExists) {
+      await expect(page.locator("#live-config-app-command")).toHaveValue("npm run guided");
+      await expect(page.locator("#live-config-auth-required")).toHaveValue("no");
+      await expect(page.locator("#live-config-message")).toContainText("Nothing is saved yet");
+    } else {
+      await page.locator("#repository-onboarding-answer").press("Enter");
+      await expect(page.locator("#repository-onboarding-answer")).toHaveAttribute("placeholder", "npm run guided");
+    }
+    expect(saves).toBe(0);
+  });
+}
+
 test("guided setup fails closed when workspace services are unavailable", async ({ page }) => {
   let profileWrites = 0;
   await mockChatWorkspace(page);

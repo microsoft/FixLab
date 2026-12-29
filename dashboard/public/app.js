@@ -466,8 +466,15 @@ async function refreshLiveConfig() {
     renderLiveConfigFields(result.configuration);
     renderLiveSuggestions();
     liveConfigSave.disabled = false;
-    liveConfigMessage.textContent = "Settings loaded. Changes are saved only when you choose Save.";
-  } catch (error) { liveConfigMessage.textContent = error.message; }
+    const hidden = result.configuration.hidden;
+    liveConfigMessage.textContent = hidden?.length
+      ? `Saved value not shown for safety: ${hidden.join(", ")}. It is still in the repository profile; enter a replacement without secrets to save.`
+      : "Settings loaded. Changes are saved only when you choose Save.";
+    return true;
+  } catch (error) {
+    liveConfigMessage.textContent = error.message;
+    return false;
+  }
 }
 
 document.querySelector("#live-config-reload").addEventListener("click", refreshLiveConfig);
@@ -5352,11 +5359,46 @@ setupSelectWorkspace.addEventListener("click", async () => {
 
 setupRefreshModels.addEventListener("click", refreshSetupModels);
 
-function openReviewedRepositorySetup() {
+function guidedLiveValues() {
+  if (!setupLiveKind.value) { return null; }
+  const value = (id) => document.querySelector(`#setup-live-${id}`).value.trim();
+  return {
+    mode: setupLiveKind.value,
+    appDirectory: value("app-dir"), appCommand: value("app-command"), port: value("port"),
+    healthUrl: value("health"), testDirectory: value("test-dir"), testCommand: value("test-command"),
+    authRequired: { required: "yes", none: "no" }[setupLiveAuth.value] ?? "",
+    authCommand: value("auth-command"), authPaths: value("auth-paths"),
+    proofCommand: value("api-proof"), apiOrigins: value("api-origins")
+  };
+}
+
+async function openReviewedRepositorySetup() {
+  const live = guidedLiveValues();
+  // An existing profile loads here, so its live-test form can take the values directly.
+  if (live && await refreshLiveConfig()) {
+    liveConfigMode.value = live.mode;
+    liveConfigPreviousMode = live.mode;
+    for (const [name, selector] of Object.entries(liveConfigFields)) {
+      if (live[name]) { document.querySelector(selector).value = live[name]; }
+    }
+    document.querySelector("#live-config-auth-fields").hidden =
+      document.querySelector("#live-config-auth-required").value !== "yes";
+    document.querySelector("#live-config-api-fields").hidden = live.mode !== "api";
+    renderLiveSuggestions();
+    openWorkspaceSection("live-test-setup");
+    liveConfigMessage.textContent =
+      "Filled from Guided setup. Review the values, then choose Save live-test setup. Nothing is saved yet.";
+    return;
+  }
   setDashboardMode("workspace");
   document.querySelector("#add-local-repository").click();
   document.querySelector("#repository-onboarding-answer").value = setupWorkspacePath.value;
   document.querySelector("#repository-onboarding-message").textContent = "Review and approve the repository plan here. Model and connected-provider preferences shown in the previous wizard have not been saved.";
+  if (live) {
+    document.dispatchEvent(new CustomEvent("fixlab:guided-live-values", {
+      detail: { repository: setupWorkspacePath.value.trim(), live }
+    }));
+  }
 }
 setupApproveProfile.addEventListener("click", openReviewedRepositorySetup);
 document.querySelector("#setup-open-reviewed").addEventListener("click", openReviewedRepositorySetup);
