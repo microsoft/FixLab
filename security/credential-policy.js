@@ -1,9 +1,9 @@
 import { isAbsolute, relative, resolve } from "node:path";
 
 const credentialPatterns = [
-  /\b(?:password|passwd|secret|token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b\s*(?:=|:)\s*(?:["'][^"']*["']|[^\s]+)/gi,
+  /\b(?:password|passwd|secret|token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b["']?\s*(?:=|:)\s*(?:["'][^"']*["']|[^\s]+)/gi,
   /(--(?:password|passwd|secret|token|authorization|bearer|cookie|client-secret|api-key)\s+)(?:'[^']*'|"[^"]*"|\S+)/gi,
-  /(https?:\/\/[^:\s/]+:)[^@\s]+@/gi
+  /https?:\/\/[^\s/@]+@/gi
 ];
 
 export function redactCredentials(value) {
@@ -37,7 +37,7 @@ export function assertSafeUrl(value) {
     throw new Error("URL is required");
   }
   const url = new URL(value);
-  if (containsCredential(value)) {
+  if (url.username || url.password || containsCredential(value)) {
     throw new Error("credential-bearing URLs are not allowed");
   }
   if (!["http:", "https:"].includes(url.protocol)) {

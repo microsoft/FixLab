@@ -1,8 +1,10 @@
 import { statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { containsCredential } from "../security/credential-policy.js";
 
 function safeCommand(value, label) {
   if (typeof value !== "string" || !value.trim() || value.length > 1000 ||
+      containsCredential(value) ||
       /[\r\n\u0000]|https?:\/\/|-----BEGIN |Bearer\s+|\b[A-Za-z_][A-Za-z0-9_]*\s*=/iu.test(value)) {
     throw new Error(`${label} must be a nonempty command without credentials, URLs, or environment assignments`);
   }

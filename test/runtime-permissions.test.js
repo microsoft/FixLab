@@ -11,6 +11,52 @@ import {
   runtimePermissionDenialLine,
   verifyPermissionDirectory
 } from "../dashboard/runtime-permissions.js";
+import { authorize, createAuthorizationGrant, revokeAttemptGrants } from "../security/authorization-policy.js";
+import { assertSafeUrl, containsCredential, redactCredentials } from "../security/credential-policy.js";
+import { readApprovedGuidanceFile } from "../integrations/guidance-resolver.js";
+import { liveConfigurationView, updateLiveConfiguration } from "../dashboard/live-configuration.js";
+
+test("attempt grants cannot be forged, mutated, or reused after revocation", () => {
+  const identity = { capability: "read", ownerId: "owner", attemptId: "test-revocation" };
+  const grant = createAuthorizationGrant(identity);
+  assert.equal(authorize({ ...identity, grant }), true);
+  assert.equal(authorize({ ...identity, grant: { ...grant } }), false);
+  assert.throws(() => { grant.expiresAt = "2999-01-01T00:00:00Z"; }, TypeError);
+  revokeAttemptGrants(identity.attemptId);
+  assert.equal(authorize({ ...identity, grant }), false);
+});
+
+test("credential policy redacts JSON and rejects URL userinfo and sensitive command flags", () => {
+  const json = JSON.stringify({ token: "synthetic-value" });
+  assert.equal(containsCredential(json), true);
+  assert.doesNotMatch(redactCredentials({ token: "synthetic-value" }), /synthetic-value/);
+  assert.throws(() => assertSafeUrl("https://synthetic-value@example.test/"), /credential-bearing/);
+  assert.equal(assertSafeUrl("https://example.test/").hostname, "example.test");
+  const profile = { applications: { frontend: { command: "node login.js --token synthetic-value" } } };
+  assert.equal(liveConfigurationView(profile).appCommand, "");
+  const input = {
+    mode: "browser", appDirectory: ".", testDirectory: ".", appCommand: "node login.js --password synthetic-value",
+    testCommand: "npm test", port: 3000, healthUrl: "http://127.0.0.1:3000", authRequired: false
+  };
+  assert.throws(() => updateLiveConfiguration({}, input, tmpdir(), (root) => root), /without credentials/);
+});
+
+test("approved guidance cannot follow a directory junction outside the workspace", () => {
+  const base = mkdtempSync(join(tmpdir(), "fixlab-guidance-"));
+  try {
+    const root = join(base, "repository");
+    const outside = join(base, "outside");
+    mkdirSync(root);
+    mkdirSync(outside);
+    writeFileSync(join(root, "AGENTS.md"), "approved");
+    writeFileSync(join(outside, "instructions.md"), "outside");
+    symlinkSync(outside, join(root, "linked"), process.platform === "win32" ? "junction" : "dir");
+    assert.equal(readApprovedGuidanceFile(root, "AGENTS.md"), "approved");
+    assert.throws(() => readApprovedGuidanceFile(root, join("linked", "instructions.md")), /escapes/);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
 
 test("runtime denials are recognized without treating quoted code or workflow approval as permission requests", () => {
   for (const line of [

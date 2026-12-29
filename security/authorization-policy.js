@@ -12,7 +12,7 @@ export function createAuthorizationGrant({
     throw new Error("authorization grants require capability, ownerId and attemptId");
   }
   const grantId = `${ownerId}:${attemptId}:${capability}`;
-  const grant = {
+  const grant = Object.freeze({
     grantId,
     capability,
     ownerId,
@@ -21,13 +21,13 @@ export function createAuthorizationGrant({
     scope,
     expiresAt:
       expiresAt ?? new Date(Date.now() + 30 * 60 * 1000).toISOString()
-  };
+  });
   grants.set(grantId, grant);
   return grant;
 }
 
 export function authorize({ grant, capability, ownerId, attemptId, targetId = null }) {
-  if (!grant) {
+  if (!grant || grants.get(grant.grantId) !== grant) {
     return false;
   }
   if (

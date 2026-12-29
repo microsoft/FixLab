@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { assertContainedWorkspace } from "../security/credential-policy.js";
 
 export function resolveGuidance(repository, profile = {}) {
@@ -58,5 +58,12 @@ export function readApprovedGuidanceFile(repository, relativePath) {
   if (typeof path !== "string" || path.trim() === "") {
     throw new Error("guidance file path is required");
   }
-  return readFileSync(path, "utf8");
+  const root = realpathSync(repository);
+  const file = realpathSync(path);
+  const relativePathToFile = relative(root, file);
+  if (relativePathToFile === ".." || relativePathToFile.startsWith(`..${sep}`) ||
+      isAbsolute(relativePathToFile)) {
+    throw new Error("guidance path escapes the approved workspace");
+  }
+  return readFileSync(file, "utf8");
 }
