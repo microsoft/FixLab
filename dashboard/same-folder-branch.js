@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, renameSync } from "node:fs";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fetchBaseBranch, validateBaseBranch } from "./branch-sync.js";
 
 function failure(code, message, workspace) {
@@ -48,6 +48,51 @@ function requireClean(git, workspace) {
     throw failure("FIXLAB_BRANCH_UNCOMMITTED",
       "FIXLAB_BRANCH|uncommitted\nWorking folder has changes. Review an exact stash plan or handle them manually; no stash was made. Do not stash credentials or local FixLab configuration.", workspace);
   }
+}
+
+// Local copies of FixLab files that the base branch now tracks make Git refuse the switch.
+function localConfigCopies(git, root, tip, workspaceExists) {
+  const list = (args) => requireSuccess(git(args), "FixLab configuration check").split("\0").filter(Boolean);
+  const incoming = list(["ls-tree", "-r", "-z", tip, "--", ".github/fixlab"]).map((entry) => {
+    const [details, path] = entry.split("\t");
+    return { path, hash: details.split(" ")[2] };
+  });
+  if (!incoming.length) { return []; }
+  const indexed = new Set(list(["ls-files", "-z", "--", ".github/fixlab"]));
+  const copies = incoming.filter(({ path }) => !indexed.has(path) && workspaceExists(resolve(root, path)));
+  const differing = copies.filter(({ path, hash }) =>
+    requireSuccess(git(["hash-object", `--path=${path}`, "--", path]), "FixLab configuration comparison") !== hash);
+  if (differing.length) {
+    throw failure("FIXLAB_BRANCH_LOCAL_CONFIG",
+      `Your local FixLab files differ from the versions on the base branch: ${differing.map(({ path }) => path).join(", ")}. ` +
+      "Nothing was changed. Commit them, or move your copies elsewhere and update the checkout to the base branch, then start the job again.");
+  }
+  return copies.map(({ path }) => path);
+}
+
+// Identical copies are moved into Git metadata so the switch can restore them as tracked files.
+function setAside(git, root, jobId, paths) {
+  const backup = resolve(root, requireSuccess(
+    git(["rev-parse", "--git-path", `fixlab/config-backup-${jobId}`]), "FixLab backup location"));
+  const moved = [];
+  const restore = () => {
+    for (const [from, to] of moved) {
+      if (!pathExists(from)) { renameSync(to, from); }
+    }
+  };
+  try {
+    for (const path of paths) {
+      const from = resolve(root, path);
+      const to = resolve(backup, path);
+      mkdirSync(dirname(to), { recursive: true });
+      renameSync(from, to);
+      moved.push([from, to]);
+    }
+  } catch (error) {
+    restore();
+    throw error;
+  }
+  return restore;
 }
 
 function branchForJob(profile, jobId) {
@@ -155,10 +200,13 @@ export function prepareSameFolderBranch({
   }
   if (!verifyOnly) { requireClean(git); }
   const workspace = { branch, base, tip };
+  const copies = localConfigCopies(git, root, tip, exists);
   if (verifyOnly) { return workspace; }
+  const restore = copies.length ? setAside(git, root, jobId, copies) : null;
   try {
     const switched = git(["switch", "--no-overwrite-ignore", "-c", branch, tip]);
     if (switched.status !== 0) {
+      restore?.();
       throw failure("FIXLAB_BRANCH_SWITCH_FAILED",
         "Branch switch did not complete successfully. Review the current checkout; no reset or stash was attempted.");
     }

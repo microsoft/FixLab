@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { prepareSameFolderBranch } from "../dashboard/same-folder-branch.js";
 
@@ -36,6 +40,7 @@ function fixture(options = {}) {
     if (command === "merge-base") { return { status: options.ancestor ?? 0, stdout: "" }; }
     if (command === "show-ref") { return { status: options.localBranch ? 0 : 1, stdout: "" }; }
     if (command === "remote") { return { status: 0, stdout: "origin\n" }; }
+    if (command === "ls-tree") { return { status: 0, stdout: "" }; }
     if (command === "ls-remote") {
       return { status: options.remoteFailure ? 1 : 0, stdout: options.published ? `${tip}\trefs/heads/job\n` : "" };
     }
@@ -141,6 +146,40 @@ test("same-folder preparation reports the created branch if changes appear durin
     return true;
   });
   assert.equal(f.calls.filter((args) => args[0] === "switch").length, 1);
+});
+
+test("same-folder preparation handles local FixLab files that the base branch now tracks", (t) => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-config-"));
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", ["-c", "core.autocrlf=false", ...args],
+    { cwd: repository, encoding: "utf8" }).trim();
+  const config = join(repository, ".github", "fixlab", "policy.json");
+  git("init", "-b", "main");
+  git("config", "core.autocrlf", "false");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("commit", "--allow-empty", "-m", "start");
+  const start = git("rev-parse", "HEAD");
+  mkdirSync(join(repository, ".github", "fixlab"), { recursive: true });
+  writeFileSync(config, "team\n");
+  git("add", ".");
+  git("commit", "-m", "track config");
+  const baseTip = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", repository);
+  git("switch", "--detach", start);
+  mkdirSync(join(repository, ".github", "fixlab"), { recursive: true });
+  const run = () => prepareSameFolderBranch({ repository, jobId, baseBranch: "main", resourcesRunning: false,
+    unambiguousNewWork: true, fetchBase: () => ({ base: "main", tip: baseTip }) });
+
+  writeFileSync(config, "mine\n");
+  assert.throws(run, (error) => error.code === "FIXLAB_BRANCH_LOCAL_CONFIG" &&
+    error.message.includes(".github/fixlab/policy.json"));
+  assert.equal(readFileSync(config, "utf8"), "mine\n");
+
+  writeFileSync(config, "team\n");
+  assert.equal(run().tip, baseTip);
+  assert.equal(git("rev-parse", "HEAD"), baseTip);
+  assert.equal(readFileSync(config, "utf8"), "team\n");
 });
 
 test("same-folder preparation retains an uncertain switch receipt after a Git failure", () => {
