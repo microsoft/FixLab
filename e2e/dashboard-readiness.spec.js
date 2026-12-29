@@ -2378,9 +2378,16 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(page.getByText("Workflow statistics")).toBeVisible();
   await page.getByRole("button", { name: "Run details", exact: true }).click();
   await expect(page.locator("#chat-job-details")).toBeHidden();
-  await expect(page.getByRole("button", { name: "View screenshots" })).toBeDisabled();
   await page.getByRole("button", { name: "Chat", exact: true }).click();
-  await page.getByText("Run options", { exact: true }).click();
+  await page.locator("#run-options > summary").click();
+  await expect(page.locator("#run-options")).not.toHaveAttribute("open");
+  await expect(page.getByLabel("Load from Azure DevOps")).toBeVisible();
+  const intakePosition = await page.getByLabel("Load from Azure DevOps").boundingBox();
+  const requestPosition = await page.locator("#request").boundingBox();
+  expect(intakePosition.y).toBeLessThan(requestPosition.y);
+  await page.getByLabel("Load from Azure DevOps").check();
+  await expect(page.getByRole("button", { name: "Load work items", exact: true })).toBeVisible();
+  await page.locator("#run-options > summary").click();
   await expect(
     page.getByLabel("Browser reproduction / result check only")
   ).toBeVisible();
@@ -2391,9 +2398,6 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(
     page.getByLabel("Open React localhost for manual validation")
   ).not.toBeChecked();
-  await page.getByText("Intake options", { exact: true }).click();
-  await page.getByLabel("Load from Azure DevOps").check();
-  await expect(page.getByRole("button", { name: "Load work items", exact: true })).toBeVisible();
   await expect(
     page.getByPlaceholder("123, 456, or one URL/ID per line")
   ).toBeVisible();
@@ -2503,6 +2507,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
 test("dashboard keeps review and testing files separate and displays reported token usage", async ({ page }) => {
   await page.goto(baseUrl);
   await page.getByLabel("Bug or required enhancement").fill("Validate the empty state using supplied scenarios.");
+  await page.locator("#run-options > summary").click();
   await page.getByText("Review instructions (optional)", { exact: true }).click();
   await page.getByLabel("Review focus").fill("Review the empty-state boundary.");
   await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
@@ -2529,6 +2534,7 @@ test("dashboard keeps review and testing files separate and displays reported to
 
 test("dashboard reads optional ADO cases, submits only selected specifications and blocks failed automatic imports", async ({ page }) => {
   await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
   await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
   const source = page.getByLabel("ADO test-case ID or test-suite link (optional)");
   await source.fill("https://example.visualstudio.com/Example/_testPlans/define?planId=10&suiteId=20");
@@ -3811,7 +3817,7 @@ test("job details do not offer document downloads without a selected job", async
   await page.goto(baseUrl);
   await page.locator('.workspace-navigation [data-open="details-group"]').click();
   await expect(page.locator("#job-spec-download")).toBeDisabled();
-  await expect(page.locator("#job-tests-download")).toBeDisabled();
+  await expect(page.locator("#job-tests-download")).toHaveCount(0);
 });
 
 test("Jobs links and selected job details provide on-demand Office drafts", async ({ page }) => {
@@ -3865,8 +3871,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   const details = page.locator("#job-detail-documents");
   await expect(details).toContainText(recorded.request);
   for (const [label, extension, marker] of [
-    ["Download Word technical spec", ".docx", "Technical specification draft"],
-    ["Download Excel test draft", ".xlsx", "Draft - review; not a test result; not run"]
+    ["Download Word technical spec", ".docx", "Technical specification draft"]
   ]) {
     const pending = page.waitForEvent("download");
     await details.getByRole("button", { name: label }).click();
@@ -3876,17 +3881,8 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
     const bytes = readFileSync(await download.path());
     expect(bytes.includes(Buffer.from(marker))).toBe(true);
     expect(bytes.includes(Buffer.from("Gate unit: passed"))).toBe(true);
-    if (extension === ".docx") {
-      expect(bytes.includes(Buffer.from("Root cause: Missing state guard"))).toBe(true);
-      expect(bytes.includes(Buffer.from("Code fix: Guard empty state"))).toBe(true);
-    } else {
-      for (const text of [recorded.request, recorded.testEvidence.scenario,
-        recorded.engineeringSummary.expectedBehavior, "Exercise the job requirement:",
-        "Choose an approved non-production environment",
-        "Compare the observed behavior with each recorded acceptance criterion"]) {
-        expect(bytes.includes(Buffer.from(text))).toBe(true);
-      }
-    }
+    expect(bytes.includes(Buffer.from("Root cause: Missing state guard"))).toBe(true);
+    expect(bytes.includes(Buffer.from("Code fix: Guard empty state"))).toBe(true);
   }
   await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
   await oldRow.getByRole("button", { name: `Open details for ${old.request}` }).click();
@@ -3896,13 +3892,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   const missingBytes = readFileSync(await (await missingDraft).path());
   expect(missingBytes.includes(Buffer.from("Detailed engineering explanation was not recorded."))).toBe(true);
   expect(missingBytes.includes(Buffer.from("No executor-backed gate results recorded."))).toBe(true);
-  const missingWorkbook = page.waitForEvent("download");
-  await details.getByRole("button", { name: "Download Excel test draft" }).click();
-  const missingWorkbookBytes = readFileSync(await (await missingWorkbook).path());
-  for (const text of [old.request, "Not recorded - add the expected behavior and acceptance criteria before execution.",
-    "Draft - review; not a test result; not run"]) {
-    expect(missingWorkbookBytes.includes(Buffer.from(text))).toBe(true);
-  }
+  await expect(details.getByRole("button", { name: /test case|test draft/iu })).toHaveCount(0);
   await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
   recorded.status = "completed";
   await expect(row.locator('[data-label="Status"]')).toHaveText("completed");

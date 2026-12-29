@@ -316,6 +316,24 @@
         <form id="job-form">
           <p id="composer-question" class="guidance" hidden></p>
           <p id="watcher-handoff-notice" class="guidance" role="status" hidden></p>
+          <fieldset>
+            <legend>Intake</legend>
+            <label><input type="radio" name="intakeSource" value="manual" checked> Enter manually</label>
+            <label><input type="radio" name="intakeSource" value="azure-devops"> Load from Azure DevOps</label>
+          </fieldset>
+          <div id="azure-devops-intake" class="intake-box" hidden>
+            <label for="work-item">Azure DevOps work item URLs or IDs</label>
+            <div class="inline-input">
+              <textarea id="work-item" rows="3" autocomplete="off"
+                placeholder="123, 456, or one URL/ID per line"></textarea>
+              <button id="load-work-item" type="button">Load work items</button>
+            </div>
+            <p class="guidance">Load up to 20 Bugs, User Stories, Tasks, or Features in one authenticated batch. Descriptions, acceptance criteria, comments, and bounded images are included. ID-only lookup uses this repository's Azure DevOps settings. Select Small enhancement for scoped story, task, or feature implementation; child work items are not loaded automatically.</p>
+            <div id="work-item-summary" class="loaded-summary" hidden>
+              <strong id="work-item-count"></strong>
+              <ul id="work-item-list" class="work-item-list"></ul>
+            </div>
+          </div>
           <label for="request" class="visually-hidden">Bug or required enhancement</label>
           <textarea id="request" name="request" rows="3" maxlength="10000" required
             aria-describedby="composer-question composer-reply-result"
@@ -392,24 +410,6 @@
             <input name="prestartFrontend" type="checkbox" checked>
             Warm React in parallel when a local job starts
           </label>
-          <fieldset>
-            <legend>Intake</legend>
-            <label><input type="radio" name="intakeSource" value="manual" checked> Enter manually</label>
-            <label><input type="radio" name="intakeSource" value="azure-devops"> Load from Azure DevOps</label>
-          </fieldset>
-          <div id="azure-devops-intake" class="intake-box" hidden>
-            <label for="work-item">Azure DevOps work item URLs or IDs</label>
-            <div class="inline-input">
-              <textarea id="work-item" rows="3" autocomplete="off"
-                placeholder="123, 456, or one URL/ID per line"></textarea>
-              <button id="load-work-item" type="button">Load work items</button>
-            </div>
-            <p class="guidance">Load up to 20 Bugs, User Stories, Tasks, or Features in one authenticated batch. Descriptions, acceptance criteria, comments, and bounded images are included. ID-only lookup uses this repository's Azure DevOps settings. Select Small enhancement for scoped story, task, or feature implementation; child work items are not loaded automatically.</p>
-            <div id="work-item-summary" class="loaded-summary" hidden>
-              <strong id="work-item-count"></strong>
-              <ul id="work-item-list" class="work-item-list"></ul>
-            </div>
-          </div>
           <fieldset>
             <legend>Request type</legend>
             <label><input type="radio" name="requestType" value="bug-fix" checked> Bug fix</label>
@@ -511,12 +511,11 @@
           <h2>Job</h2>
         </div>
         <div id="job-detail-documents">
-          <p id="job-detail-document-context" class="guidance">Select a job to download drafts.</p>
+          <p id="job-detail-document-context" class="guidance">Select a job to download a technical specification.</p>
           <div class="button-row">
             <button id="job-spec-download" type="button" disabled>Download Word technical spec</button>
-            <button id="job-tests-download" type="button" disabled>Download Excel test draft</button>
           </div>
-          <p class="guidance">Drafts use recorded requirements and evidence. They do not run tests; missing details require review.</p>
+          <p class="guidance">The draft uses recorded requirements and evidence. Missing details require review.</p>
         </div>
         <div id="test-evidence" class="test-evidence" hidden>
           <div>

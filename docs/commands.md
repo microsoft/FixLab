@@ -222,9 +222,7 @@ handoff with richer context, use the optional prompt in its original conversatio
 
 In **Jobs**, **View report** opens the summary and its Word report download.
 Select **Open details** for a job to download its Word technical-specification
-draft or Excel test-case draft. The Excel draft uses the recorded requirement,
-scenario and expected behavior to suggest reviewable non-production live-test
-steps. Missing information is marked for review and the draft is not run.
+draft. Missing information is marked for review.
 These local downloads do not run tests or publish ADO records. Historical
 logs may be unavailable.
 

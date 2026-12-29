@@ -65,7 +65,7 @@ import {
 import { removeArtifactDirectory, resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
 import { configuredBrowserTargets, configuredBrowserWriteScopes, selectedBrowserTarget, updateBrowserSettings } from "../dashboard/browser-targets.js";
 import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
-import { createJobWordDocument, createTestCaseWorkbook, relatedJobLinks, safeJobLink } from "../dashboard/public/office-documents.js";
+import { createJobWordDocument, relatedJobLinks, safeJobLink } from "../dashboard/public/office-documents.js";
 import { createExecutorLease } from "../dashboard/executor-lease.js";
 import { createSessionRegistry } from "../dashboard/sessions.js";
 import { createWorkspaceRegistry, workspaceRegistryStore } from "../dashboard/workspace-registry.js";
@@ -684,13 +684,6 @@ async function officeDocumentContents(blob) {
   return files;
 }
 
-function workbookRows(sheet) {
-  return [...sheet.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gu)].map((row) =>
-    Object.fromEntries([...row[1].matchAll(/<c\b[^>]*\br="([A-Z]+)\d+"[^>]*>([\s\S]*?)<\/c>/gu)]
-      .map((cell) => [cell[1], [...cell[2].matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gu)]
-        .map((text) => text[1]).join("")])));
-}
-
 test("job documents include only recorded evidence and validated work-item links", async () => {
   const job = {
     id: "job-1", status: "blocked", request: "Investigate the empty panel.",
@@ -707,104 +700,6 @@ test("job documents include only recorded evidence and validated work-item links
   assert.match(word["word/document.xml"], /not stored/);
   assert.doesNotMatch(word["word/document.xml"], /Unverified scenario|evil\.example/);
   assert.match(word["word/_rels/document.xml.rels"], /github\.com\/example\/project\/pull\/12/);
-  const excel = await officeDocumentContents(createTestCaseWorkbook(job));
-  const sheet = excel["xl/worksheets/sheet1.xml"];
-  const [header, ...rows] = workbookRows(sheet);
-  const scenarioColumn = Object.keys(header).find((key) => /^scenario$/iu.test(header[key]));
-  assert.ok(scenarioColumn);
-  assert.ok(rows.every((row) => /not recorded|missing/iu.test(row[scenarioColumn])));
-  assert.match(sheet, /not a test result/);
-  assert.doesNotMatch(sheet, /Unverified scenario|<f>/);
-});
-
-test("office workbook drafts actionable live validation from recorded requirements and behavior", async () => {
-  const job = {
-    id: "workbook-requirement", request: "Filtering invoices must show only matching invoices.",
-    targetEnvironment: "local", browserTarget: "billing",
-    engineeringSummary: { expectedBehavior: "Only invoices with the selected status remain visible." },
-    testEvidence: { reported: true, scenario: "Filter the invoice list by status." },
-    stages: { "live-test": { status: "blocked", message: "The sign-in prerequisite is missing." } }
-  };
-  const files = await officeDocumentContents(createTestCaseWorkbook(job));
-  const sheet = files["xl/worksheets/sheet1.xml"];
-  assert.match(sheet, /Filtering invoices must show only matching invoices\./);
-  assert.match(sheet, /Filter the invoice list by status\./);
-  assert.match(sheet, /Only invoices with the selected status remain visible\./);
-  const [header, ...rows] = workbookRows(sheet);
-  const statusColumn = Object.keys(header).find((key) => /^status$/iu.test(header[key]));
-  const expectedColumn = Object.keys(header).find((key) => /expected (?:behavior|result)/iu.test(header[key]));
-  assert.ok(statusColumn);
-  assert.ok(expectedColumn);
-  assert.ok(rows.every((row) => /draft/iu.test(row[statusColumn]) &&
-    /not[- ]run|not (?:yet )?(?:run|executed)/iu.test(row[statusColumn])));
-  assert.ok(rows.some((row) => row[expectedColumn]?.includes(job.engineeringSummary.expectedBehavior)));
-  const stepsColumn = Object.keys(header).find((key) => /^actions?$/iu.test(header[key])) ??
-    Object.keys(header).find((key) => /(?:^|\b)steps?(?:\b|$)/iu.test(header[key]));
-  assert.ok(stepsColumn, "The workbook must identify its live-validation steps.");
-  const steps = rows.flatMap((row) => (row[stepsColumn] ?? "")
-    .split(/\r?\n|;|(?=\b\d+[.)]\s+)/u).map((text) => text.trim()).filter(Boolean));
-  assert.ok(steps.length >= 2, "Include multiple actionable steps, not an empty template.");
-  assert.ok(steps.some((step) => /\b(?:open|navigate|select|enter|apply|run|perform|exercise|filter)\b/iu.test(step)),
-    "Include an action to exercise the recorded requirement.");
-  assert.ok(steps.some((step) => /\b(?:verify|check|confirm|compare|observe|inspect)\b/iu.test(step)),
-    "Include an action to check the observed behavior.");
-  assert.ok(steps.some((step) => step.includes(job.request)), "A step must exercise the recorded requirement.");
-  assert.ok(steps.some((step) => step.includes(job.testEvidence.scenario)), "A step must use the recorded scenario.");
-  assert.doesNotMatch(sheet, /<f>/);
-});
-
-test("office workbook extracts recorded numbered request steps and acceptance criteria", async () => {
-  const job = {
-    id: "numbered-request",
-    request: "Steps to reproduce:\n1. Open Orders\n2. Save an item\nAcceptance criteria:\nThe item is saved",
-    testEvidence: { reported: false }
-  };
-  const files = await officeDocumentContents(createTestCaseWorkbook(job));
-  const [header, ...rows] = workbookRows(files["xl/worksheets/sheet1.xml"]);
-  const actions = Object.keys(header).find((key) => /^actions?$/iu.test(header[key]));
-  const expected = Object.keys(header).find((key) => /expected (?:behavior|result)/iu.test(header[key]));
-  const status = Object.keys(header).find((key) => /^status$/iu.test(header[key]));
-  assert.ok(actions);
-  assert.ok(expected);
-  assert.ok(status);
-  const open = rows.findIndex((row) => row[actions]?.includes("Open Orders") &&
-    !row[actions].includes("Save an item"));
-  const save = rows.findIndex((row) => row[actions]?.includes("Save an item") &&
-    !row[actions].includes("Open Orders"));
-  assert.ok(open >= 0, "The recorded first action must be a draft step.");
-  assert.ok(save >= 0, "The recorded second action must be a draft step.");
-  assert.notEqual(open, save, "Recorded actions must be separate steps.");
-  assert.ok(open < save, "Recorded step order must be preserved.");
-  assert.ok(rows.some((row) => row[expected]?.includes("The item is saved")));
-  for (const index of [open, save]) {
-    assert.match(rows[index][status], /draft/iu);
-    assert.match(rows[index][status], /not[- ]run|not (?:yet )?(?:run|executed)/iu);
-  }
-});
-
-test("office workbook redacts sensitive recorded content and reports missing requirements and expected behavior", async () => {
-  const sensitive = {
-    id: "workbook-sensitive", request: "Authorization: Bearer synthetic-office-request-credential",
-    engineeringSummary: { expectedBehavior: "api_key=synthetic-office-expected-credential" },
-    testEvidence: { reported: true, scenario: "password: synthetic-office-scenario-credential" },
-    stages: { "live-test": { status: "blocked", message: "cookie: synthetic-office-evidence-credential" } }
-  };
-  const redacted = await officeDocumentContents(createTestCaseWorkbook(sensitive));
-  assert.doesNotMatch(Object.values(redacted).join("\n"), /synthetic-office-(?:request|expected|scenario|evidence)-credential/u);
-  assert.match(redacted["xl/worksheets/sheet1.xml"], /sensitive detail omitted|redacted/i);
-  const missing = await officeDocumentContents(createTestCaseWorkbook({
-    id: "workbook-missing", testEvidence: { reported: false, scenario: "Unverified scenario sentinel" }
-  }));
-  const sheet = missing["xl/worksheets/sheet1.xml"];
-  assert.doesNotMatch(sheet, /Unverified scenario sentinel/);
-  const [header, ...rows] = workbookRows(sheet);
-  const requirement = Object.keys(header).find((key) => /requirement|request/iu.test(header[key]));
-  const expected = Object.keys(header).find((key) => /expected (?:behavior|result)|acceptance criteria/iu.test(header[key]));
-  assert.ok(requirement);
-  assert.ok(expected);
-  assert.ok(rows.some((row) => /not recorded|missing|not (?:provided|specified)/iu.test(row[requirement])));
-  assert.ok(rows.some((row) => /not recorded|missing|not (?:provided|specified)/iu.test(row[expected])));
-  assert.match(sheet, /draft/i);
 });
 
 test("default detached editing prepares the existing folder and resumes its owned branch", async () => {

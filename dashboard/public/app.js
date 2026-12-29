@@ -1,7 +1,7 @@
 import { workItemsRequest } from "./work-item-intake.js";
 import { buildAdoTestFile } from "./test-specifications.js";
 import { summaryText as recordedSummaryText } from "./job-summary.js";
-import { createJobWordDocument, createTestCaseWorkbook, relatedJobLinks } from "./office-documents.js";
+import { createJobWordDocument, relatedJobLinks } from "./office-documents.js";
 
 const stageNames = [
   "intake",
@@ -1656,11 +1656,11 @@ function downloadJobDocument(jobId, kind) {
   const job = observedJobs.get(jobId);
   if (!job) {return;}
   const evidence = documentEvidenceJob(job);
-  const file = kind === "tests" ? createTestCaseWorkbook(evidence) : createJobWordDocument(evidence, stageNames, kind);
+  const file = createJobWordDocument(evidence, stageNames, kind);
   const url = URL.createObjectURL(file);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.${kind === "tests" ? "xlsx" : "docx"}`;
+  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.docx`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -1669,14 +1669,12 @@ document.querySelector("#job-report-download").addEventListener("click", () => {
     downloadJobDocument(summarySelection.jobId, "report");
   }
 });
-for (const kind of ["spec", "tests"]) {
-  document.querySelector(`#job-${kind}-download`).addEventListener("click", () => {
-    if (detailsDocumentSelection?.instanceId === dashboardInstanceId &&
-        detailsDocumentSelection.repository === dashboardRepository) {
-      downloadJobDocument(detailsDocumentSelection.jobId, kind);
-    }
-  });
-}
+document.querySelector("#job-spec-download").addEventListener("click", () => {
+  if (detailsDocumentSelection?.instanceId === dashboardInstanceId &&
+      detailsDocumentSelection.repository === dashboardRepository) {
+    downloadJobDocument(detailsDocumentSelection.jobId, "spec");
+  }
+});
 document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
 summaryDialog.addEventListener("close", () => {
   summarySelection = null;
@@ -2338,10 +2336,8 @@ function renderJob(job, currentActiveJob = job) {
   detailsDocumentSelection = job?.id
     ? { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId: job.id } : null;
   document.querySelector("#job-detail-document-context").textContent = job
-    ? `Drafts for: ${job.request || "Selected job"}` : "Select a job to download drafts.";
-  for (const kind of ["spec", "tests"]) {
-    document.querySelector(`#job-${kind}-download`).disabled = !job?.id;
-  }
+    ? `Technical specification for: ${job.request || "Selected job"}` : "Select a job to download a technical specification.";
+  document.querySelector("#job-spec-download").disabled = !job?.id;
   auditButton.disabled = !job;
   auditButton.hidden = !job;
   diagnosticsDownload.hidden = !job?.diagnosticsCaptured;

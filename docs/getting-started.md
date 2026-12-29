@@ -119,9 +119,7 @@ Synthetic checks do not prove the real backend works.
 Open **Jobs** and select a current or saved job to review its recorded history.
 Use **View report** to open its summary and download the Word job report.
 Choose **Open details** for that job to download a Word technical-specification
-draft or Excel test-case draft. The Excel draft combines the recorded
-requirement, scenario and expected behavior with reviewable non-production
-live-test steps; gaps and not-run status are explicit. Review missing details
+draft. Review missing details
 and do not treat agent-reported findings as independent runner proof. Older
 logs may be absent.
 
