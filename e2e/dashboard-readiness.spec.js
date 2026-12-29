@@ -41,6 +41,7 @@ function prepareWatcherFixtureSnapshot({ repository, snapshot, onBaseline }) {
 
 async function openWorkflowControls(page, url) {
   await page.goto(url);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
   await page.locator('.workspace-navigation [data-open="details-group"]').click();
   for (const id of ["run-options", "details-group", "connections-group", "settings-group"]) {
     if (await page.locator(`#${id}`).getAttribute("open") === null) {
@@ -3386,6 +3387,30 @@ async function mockChatWorkspace(page, { job = null, queue = [], history = [], e
   }));
 }
 
+test("workspace keeps job details above conversation and jobs alongside", async ({ page }) => {
+  const job = {
+    id: "layout-job", request: "Review the selected job", status: "blocked",
+    mode: "validate-only", requestType: "bug-fix", stages: {}, bugs: [], logs: [], activity: []
+  };
+  await mockChatWorkspace(page, { job });
+  await page.setViewportSize({ width: 1500, height: 1000 });
+  await page.goto(baseUrl);
+  const details = page.locator("#details-group");
+  const conversation = page.locator("#chat-view");
+  const jobs = page.locator("#job-sidebar");
+  await expect(details).toBeVisible();
+  await expect(jobs).toBeVisible();
+  const desktop = await Promise.all([details.boundingBox(), conversation.boundingBox(), jobs.boundingBox()]);
+  expect(desktop[0].y + desktop[0].height).toBeLessThanOrEqual(desktop[1].y);
+  expect(desktop[2].x).toBeGreaterThan(desktop[0].x + desktop[0].width - 1);
+  await page.screenshot({ path: test.info().outputPath("restored-workspace.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobile = await Promise.all([details.boundingBox(), conversation.boundingBox(), jobs.boundingBox()]);
+  expect(mobile[0].y + mobile[0].height).toBeLessThanOrEqual(mobile[1].y);
+  expect(mobile[1].y + mobile[1].height).toBeLessThanOrEqual(mobile[2].y);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("conversation can collapse and expand to full screen without losing a draft", async ({ page }) => {
   const posts = [];
   page.on("request", (request) => { if (request.method() === "POST") { posts.push(request.url()); } });
@@ -3462,6 +3487,8 @@ test("setup-only host gates repository controls and rejects invalid selection", 
   await page.goto(baseUrl);
   const dialog = page.locator("#setup-only-dialog");
   await expect(dialog).toBeVisible();
+  await expect(page.locator("#setup-only-landing > #setup-only-dialog")).toBeVisible();
+  expect(await dialog.evaluate((element) => element.tagName)).toBe("SECTION");
   await expect(page.locator(".app-shell")).toBeHidden();
   await expect(page.locator(".app-shell")).toHaveAttribute("inert", "");
   await expect(page.locator("#setup-only-readiness")).toContainText("Node.js, npm and Git");
@@ -3991,10 +4018,16 @@ test("guided setup reviews discovery before handing off to the protected reposit
   } }));
   await page.route("**/api/setup/profile", (route) => { profileWrites++; return route.abort(); });
   await page.goto(baseUrl);
+  await page.locator("#request").fill("Keep this draft during setup");
   await page.locator("#setup-wizard-open").click();
-  const wizard = page.getByRole("dialog", { name: "Readiness" });
+  const wizard = page.locator(".workspace > #setup-dialog");
   await expect(wizard).toBeVisible();
+  expect(await wizard.evaluate((element) => element.tagName)).toBe("SECTION");
+  await expect(page.locator("#chat-view")).toBeHidden();
   await expect(page.locator("#setup-readiness-message")).toContainText("Core prerequisites detected");
+  await page.locator("#setup-dialog-close").click();
+  await expect(page.locator("#request")).toHaveValue("Keep this draft during setup");
+  await page.locator("#setup-wizard-open").click();
   await page.locator("#setup-continue").click();
   await page.locator("#setup-continue").click();
   await expect(page.locator("#setup-step-title")).toHaveText("Workspace");
@@ -4270,7 +4303,7 @@ test("Jobs navigation opens full-screen history without changing jobs", async ({
   await expect(page.locator("#queue-list")).toContainText("Waiting #1");
   await expect(page.locator("#queue-list")).toContainText("Synthetic next bug");
   await page.locator("#jobs-close").click();
-  await expect(page.locator("#details-view > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#job-sidebar > :first-child")).toHaveAttribute("id", "queue-panel");
   expect(posts).toBe(0);
 });
 

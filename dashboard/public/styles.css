@@ -561,18 +561,8 @@ button.secondary {
 }
 
 #setup-dialog {
-  width: min(900px, calc(100vw - 2rem));
-  max-width: none;
-  max-height: calc(100vh - 2rem);
-  overflow: auto;
-  border: 1px solid #dcd5ec;
-  border-radius: 12px;
-  background: #fff;
+  min-width: 0;
   color: #242438;
-}
-
-#setup-dialog::backdrop {
-  background: rgba(25, 20, 45, .6);
 }
 
 #setup-dialog .setup-step-list,
@@ -808,10 +798,6 @@ pre {
   max-width: 42rem;
   margin: 4rem auto;
   padding: 1.5rem;
-}
-
-#setup-only-dialog::backdrop {
-  background: rgb(0 0 0 / 55%);
 }
 
 body {
@@ -1138,7 +1124,7 @@ pre {
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 310px;
   align-content: start;
   gap: 1.8rem;
   width: 100%;
@@ -1161,8 +1147,100 @@ pre {
 .workspace > header,
 .conversation-column,
 .inspector {
-  width: min(100%, 960px);
+  width: 100%;
   justify-self: center;
+}
+
+.workspace > header {
+  grid-row: 1;
+}
+
+.job-details-panel {
+  grid-column: 1;
+  grid-row: 2;
+  min-width: 0;
+}
+
+.workspace > .conversation-column {
+  grid-column: 1;
+  grid-row: 3;
+}
+
+#job-sidebar {
+  grid-column: 2;
+  grid-row: 2 / span 2;
+  align-self: start;
+  min-width: 0;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+#job-sidebar .job-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+}
+
+#job-sidebar .job-selector {
+  grid-column: 1 / -1;
+  width: 100%;
+}
+
+#job-sidebar .history-actions button,
+#job-sidebar .job-expand {
+  padding: .4rem .65rem;
+  font-size: .75rem;
+}
+
+.workspace > .inspector {
+  grid-column: 1;
+  grid-row: 4;
+}
+
+.workspace.setup-active {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.workspace.setup-active > :not(#setup-dialog) {
+  display: none !important;
+}
+
+#setup-dialog {
+  grid-column: 1;
+  min-width: 0;
+  width: 100%;
+}
+
+#setup-dialog > button {
+  margin: 0 0 1rem;
+}
+
+#setup-only-dialog {
+  margin: 1rem 0;
+}
+
+.job-details-panel > summary {
+  padding: 1rem;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.job-details-panel > summary .detail-hint {
+  display: block;
+  margin: .35rem 0 0 1rem;
+}
+
+.job-details-panel .panel {
+  margin: .75rem;
+  padding: .9rem;
+}
+
+.job-details-panel h2 {
+  font-size: .95rem;
+}
+
+.job-details-panel .section-heading,
+.job-details-panel fieldset {
+  flex-wrap: wrap;
 }
 
 .workspace h1 {
@@ -1480,6 +1558,15 @@ pre {
     padding-inline: 1.5rem;
   }
 
+  #job-sidebar {
+    grid-column: 1;
+    grid-row: 4;
+    max-height: none;
+  }
+
+  .workspace > .inspector {
+    grid-row: 5;
+  }
 }
 
 @media (max-width: 760px) {
@@ -1530,12 +1617,43 @@ pre {
   }
 
   .workspace {
-    gap: 1rem;
+    gap: .5rem;
     padding: 1rem;
   }
 
   .workspace > header {
     flex-wrap: wrap;
+    flex-direction: row;
+    align-items: center;
+    gap: .4rem;
+  }
+
+  .workspace > header > div:first-child {
+    flex-basis: 100%;
+  }
+
+  .conversation-actions {
+    flex: 1;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
+
+  .conversation-actions button {
+    flex: 1;
+    min-width: 0;
+    padding: .4rem;
+    font-size: .75rem;
+  }
+
+  .conversation-heading {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: nowrap;
+    margin-bottom: .5rem;
+  }
+
+  .conversation-heading h2 {
+    font-size: 1rem;
   }
 
   .inspector:not([hidden]) {
@@ -1543,7 +1661,11 @@ pre {
   }
 
   .chat-welcome {
-    padding-top: .5rem;
+    padding-top: 0;
+  }
+
+  .chat-welcome p {
+    margin-bottom: .25rem;
   }
 
   .suggestion-grid {
@@ -1551,7 +1673,11 @@ pre {
   }
 
   .composer-panel {
-    padding: 1rem;
+    padding: .75rem;
+  }
+
+  .run-options {
+    margin: .5rem 0;
   }
 }
 

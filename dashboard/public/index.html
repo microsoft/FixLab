@@ -16,7 +16,7 @@
     <div class="app-shell" hidden inert>
       <aside class="repository-sidebar" aria-label="Repository navigation">
         <div class="sidebar-top">
-          <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span><span>FixLab</span></a>
+          <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span><span>FixLab<small>Your engineering workspace</small></span></a>
           <button id="navigation-toggle" type="button" class="secondary" aria-controls="repository-navigation" aria-expanded="false">Menu</button>
         </div>
         <div id="repository-navigation">
@@ -58,6 +58,10 @@
         <a id="job-diagnostics-download" hidden>Download diagnostics ZIP</a>
       </header>
 
+      <details id="details-group" class="inspector-group job-details-panel" hidden>
+        <summary>Job details <span class="detail-hint">Stages, evidence and logs</span></summary>
+        <div id="details-view"></div>
+      </details>
       <div class="conversation-column" id="chat-view" tabindex="-1">
         <div class="section-heading conversation-heading">
           <h2 id="conversation-title">Conversation</h2>
@@ -87,6 +91,7 @@
         <div id="chat-panels"></div>
         </div>
       </div>
+      <aside id="job-sidebar" aria-label="Jobs"></aside>
       <aside id="workspace-tools" class="inspector" aria-label="Repository context and workflow details" hidden>
         <div class="section-heading tools-heading">
           <h2>Workspace tools</h2>
@@ -99,10 +104,6 @@
             <ol id="repository-memory-list"></ol>
             <p id="repository-memory-empty" class="guidance">No saved runs yet.</p>
           </section>
-        </details>
-        <details id="details-group" class="inspector-group">
-          <summary>Run details <span class="detail-hint">Stages &amp; evidence</span></summary>
-          <div id="details-view"></div>
         </details>
         <details id="connections-group" class="inspector-group">
           <summary>Connections <span class="detail-hint">Browser &amp; sessions</span></summary>
@@ -759,7 +760,7 @@
       </section>
     </main>
     </div>
-    <dialog id="setup-only-dialog" aria-labelledby="setup-only-title">
+    <section id="setup-only-dialog" class="panel" aria-labelledby="setup-only-title" hidden>
       <h2 id="setup-only-title">Choose a configured repository</h2>
       <p class="guidance">Enter the path to an existing, configured Git repository. This opens its dashboard; it does not create or change a repository profile.</p>
       <p class="guidance">Repository configuration is unavailable in this setup host. Use a repository-attached dashboard or CLI to complete reviewed repository setup, then return here.</p>
@@ -777,8 +778,8 @@
         </div>
       </form>
       <p id="setup-only-message" class="guidance" role="status" aria-live="polite"></p>
-    </dialog>
-    <dialog id="setup-dialog" aria-labelledby="setup-step-title">
+    </section>
+    <section id="setup-dialog" aria-labelledby="setup-step-title" hidden>
       <button id="setup-dialog-close" type="button" class="secondary">Back to workspace</button>
       <section id="setup-wizard" class="panel setup-wizard">
         <div class="section-heading">
@@ -968,7 +969,7 @@
           <button id="setup-continue" type="button">Continue</button>
         </div>
       </section>
-    </dialog>
+    </section>
     <dialog id="job-summary-dialog" aria-labelledby="job-summary-title">
       <div class="section-heading">
         <h2 id="job-summary-title">Job summary</h2>

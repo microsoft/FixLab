@@ -1774,6 +1774,7 @@ let repositoryCatalog = [];
 let workspaceSignature = "";
 let memorySignature = "";
 let draftingConversation = false;
+let showEmptyDetails = false;
 const chatThread = document.querySelector("#chat-thread");
 const conversationPanel = document.querySelector("#chat-view");
 const conversationContent = document.querySelector("#conversation-content");
@@ -1781,6 +1782,7 @@ const conversationCollapse = document.querySelector("#conversation-collapse");
 const conversationFullscreen = document.querySelector("#conversation-fullscreen");
 const conversationDialog = document.querySelector("#conversation-dialog");
 const conversationHome = conversationPanel.parentElement;
+const conversationNextSibling = conversationPanel.nextElementSibling;
 let conversationReturnFocus = conversationFullscreen;
 
 function setConversationExpanded(expanded) {
@@ -1808,7 +1810,7 @@ conversationFullscreen.addEventListener("click", () => {
   conversationDialog.showModal();
 });
 conversationDialog.addEventListener("close", () => {
-  conversationHome.insertBefore(conversationPanel, document.querySelector("#workspace-tools"));
+  conversationHome.insertBefore(conversationPanel, conversationNextSibling);
   conversationFullscreen.textContent = "Expand conversation to full screen";
   if (conversationReturnFocus.getClientRects().length) {
     conversationReturnFocus.focus();
@@ -1834,10 +1836,12 @@ for (const panel of document.querySelectorAll("[data-area]")) {
   document.getElementById(panel.dataset.area).append(panel);
 }
 document.querySelector("#chat-panels").append(document.querySelector("#new-job-panel"));
-document.querySelector("#details-view").prepend(queuePanel);
+const jobSidebar = document.querySelector("#job-sidebar");
+jobSidebar.append(queuePanel);
 chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel);
 
 export function openWorkspaceSection(id) {
+  if (!document.querySelector("#setup-dialog").hidden) { setDashboardMode("workspace"); }
   if (id === "queue-panel") {
     const dialog = document.querySelector("#jobs-dialog");
     document.querySelector("#jobs-dialog-content").append(queuePanel);
@@ -1848,6 +1852,10 @@ export function openWorkspaceSection(id) {
   const section = document.getElementById(id);
   if (!section) {
     throw new Error(`Unknown workspace section: ${id}`);
+  }
+  if (id === "details-group") {
+    showEmptyDetails = true;
+    section.hidden = false;
   }
   if (conversationPanel.contains(section)) {
     setConversationExpanded(true);
@@ -1860,7 +1868,7 @@ export function openWorkspaceSection(id) {
       ancestor.open = true;
     }
   }
-  const navigationId = workspaceTools.contains(section)
+  const navigationId = id === "details-group" ? id : workspaceTools.contains(section)
     ? id === "queue-panel" ? id : section.closest(".inspector-group")?.id
     : "chat-view";
   for (const button of document.querySelectorAll(".workspace-navigation [data-open]")) {
@@ -1884,7 +1892,7 @@ export function openWorkspaceSection(id) {
 
 document.querySelector("#jobs-close").addEventListener("click", () => document.querySelector("#jobs-dialog").close());
 document.querySelector("#jobs-dialog").addEventListener("close", () => {
-  currentJobDetails.prepend(queuePanel);
+  jobSidebar.append(queuePanel);
   document.querySelector('[data-open="queue-panel"]').focus();
 });
 document.querySelector("#close-workspace-tools").addEventListener("click", () => {
@@ -1909,6 +1917,7 @@ document.querySelector("#new-conversation").addEventListener("click", () => {
   pendingWatcherHandoff = null;
   document.querySelector("#watcher-handoff-notice").hidden = true;
   draftingConversation = true;
+  showEmptyDetails = false;
   renderJob(null, activeJob);
   openWorkspaceSection("new-job-panel");
   requestInput.focus();
@@ -1985,6 +1994,7 @@ async function refreshRepositories() {
 document.querySelector("#repositories-refresh").addEventListener("click", refreshRepositories);
 
 function renderConversation(job, isActive) {
+  document.querySelector("#details-group").hidden = !job && !showEmptyDetails;
   document.querySelector("#chat-welcome").hidden = Boolean(job);
   document.querySelector("#conversation-state").hidden = !job;
   const pending = isActive ? job?.runtimeRequests?.[0] : null;
@@ -4712,10 +4722,11 @@ function escapeSetupHtml(value) {
   return String(value ?? "").replace(/[&<>"']/gu, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 }
 function setDashboardMode(mode) {
-  const dialog = document.querySelector("#setup-dialog");
-  if (mode === "setup" && !dialog.open) { dialog.showModal(); }
-  else if (mode !== "setup" && dialog.open) { dialog.close(); }
+  const setup = document.querySelector("#setup-dialog");
+  setup.hidden = mode !== "setup";
+  document.querySelector(".workspace").classList.toggle("setup-active", mode === "setup");
 }
+document.querySelector(".workspace").prepend(document.querySelector("#setup-dialog"));
 async function refreshWorkspaceList() {
   try {
     const result = await fetchJson("/api/workspaces");
@@ -5536,6 +5547,7 @@ const setupOnlySubmit = document.querySelector("#setup-only-submit");
 const setupOnlyMessage = document.querySelector("#setup-only-message");
 const setupOnlyReadiness = document.querySelector("#setup-only-readiness");
 const appShell = document.querySelector(".app-shell");
+setupOnlyLanding.append(setupOnlyDialog);
 let setupOnlyCanSelect = false;
 let setupOnlyBusy = false;
 
@@ -5546,7 +5558,7 @@ function setDashboardAvailability(mode, status) {
   appShell.inert = mode !== "attached";
   setupOnlyLanding.hidden = mode === "attached";
   if (mode === "attached") {
-    if (setupOnlyDialog.open) { setupOnlyDialog.close(); }
+    setupOnlyDialog.hidden = true;
     return changed;
   }
   setupOnlyCanSelect = status.capabilities?.repositorySelection === true;
@@ -5563,7 +5575,7 @@ function setDashboardAvailability(mode, status) {
     for (const dialog of document.querySelectorAll("dialog[open]")) {
       if (dialog !== setupOnlyDialog) { dialog.close(); }
     }
-    if (setupOnlyCanSelect && !setupOnlyDialog.open) { setupOnlyDialog.showModal(); }
+    setupOnlyDialog.hidden = !setupOnlyCanSelect;
     void refreshSetupOnlyReadiness();
     if (setupOnlyCanSelect) { void refreshSetupOnlyWorkspaces(); }
   }
@@ -5625,11 +5637,11 @@ setupOnlySaved.addEventListener("change", () => {
 setupOnlyRefreshWorkspaces.addEventListener("click", () => { void refreshSetupOnlyWorkspaces(); });
 
 setupOnlyOpen.addEventListener("click", () => {
-  if (dashboardAvailability === "setup-only" && setupOnlyCanSelect && !setupOnlyDialog.open) {
-    setupOnlyDialog.showModal();
+  if (dashboardAvailability === "setup-only" && setupOnlyCanSelect) {
+    setupOnlyDialog.hidden = false;
   }
 });
-document.querySelector("#setup-only-close").addEventListener("click", () => setupOnlyDialog.close());
+document.querySelector("#setup-only-close").addEventListener("click", () => { setupOnlyDialog.hidden = true; });
 setupOnlyRetry.addEventListener("click", () => { void refresh(); });
 setupOnlyForm.addEventListener("submit", async (event) => {
   event.preventDefault();
