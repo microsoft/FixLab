@@ -702,10 +702,9 @@
       <p id="workspace-stash-result" class="guidance" data-area="chat-panels" role="status" hidden></p>
       <section id="dirty-work-panel" class="panel intervention" data-area="chat-panels" aria-labelledby="dirty-work-title" hidden>
         <h2 id="dirty-work-title">Uncommitted work needs attention</h2>
-        <p class="guidance">Your changes have not been modified. You can handle them manually and resume after the checkout is safe, or review the exact files proposed for preservation. Reviewing does not stash anything.</p>
-        <button id="dirty-work-review" type="button">Review preservation plan</button>
+        <p class="guidance">FixLab can delete the listed staged, unstaged and untracked changes after your confirmation, then retry preparing the job branch. Protected local files and existing stashes are not deleted.</p>
+        <button id="dirty-work-review" type="button">Delete changes and retry</button>
         <pre id="dirty-work-plan" hidden></pre>
-        <button id="dirty-work-apply" type="button" hidden>Preserve reviewed files</button>
         <button id="dirty-work-cancel" type="button" class="secondary">Handle manually</button>
         <p id="dirty-work-message" class="guidance" role="status" aria-live="polite"></p>
       </section>

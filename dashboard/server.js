@@ -48,6 +48,7 @@ import {
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
 import { prepareSameFolderBranch } from "./same-folder-branch.js";
+import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
 import { discoverLiveTests } from "./live-discovery.js";
 import { liveConfigurationView, updateLiveConfiguration } from "./live-configuration.js";
 import { safeJobLink } from "./public/office-documents.js";
@@ -132,17 +133,6 @@ function setupNodeStatus() {
     compatible: (major === 20 && minor >= 19) || major >= 22 };
 }
 
-export function defaultDirtyReviewProfile(profile, baseBranch) {
-  const naming = profile.pullRequests?.branchNaming ?? {
-    userId: "review", prefixTemplate: "fixlab/{userId}"
-  };
-  return {
-    ...profile,
-    pullRequests: { ...profile.pullRequests, branchNaming: naming },
-    worktreeSetup: { mode: "shared", remote: "origin", baseBranch }
-  };
-}
-
 function branchReviewFingerprint(body) {
   const reviewed = { ...body };
   delete reviewed.branchPlanId;
@@ -168,31 +158,6 @@ function remoteDefaultBranch(repository) {
   const match = result.status === 0 && /^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/mu.exec(result.stdout);
   if (!match) { throw new Error("Could not identify origin's default branch. Select a base branch explicitly."); }
   return validateBaseBranch(match[1]);
-}
-
-function dirtyIndexDigest(repository) {
-  const result = spawnSync("git", ["ls-files", "--stage", "-z"], {
-    cwd: repository, windowsHide: true, timeout: 30000, maxBuffer: 16 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" }
-  });
-  if (result.status !== 0 || result.error || !Buffer.isBuffer(result.stdout)) {
-    throw new Error("Could not fingerprint the Git index; preserve changes manually.");
-  }
-  return createHash("sha256").update(result.stdout).digest("hex");
-}
-
-function dirtyPreservationSnapshot(repository) {
-  const stash = spawnSync("git", ["rev-parse", "--verify", "--quiet", "refs/stash"], {
-    cwd: repository, encoding: "utf8", windowsHide: true, timeout: 10000,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" }
-  });
-  if (stash.error || (stash.status !== 0 && stash.status !== 1)) {
-    throw new Error("Could not inspect the current stash; preserve changes manually.");
-  }
-  return hash(JSON.stringify({
-    state: repositoryState(repository), index: dirtyIndexDigest(repository),
-    stash: stash.status === 0 ? stash.stdout.trim() : ""
-  }));
 }
 
 function verifySameFolderReceipt(repository, receipt) {
@@ -4732,7 +4697,7 @@ export function createDashboardServer({
   onShutdown,
   assignedWorkspace = null,
   workspaceSetup = restoreJobWorktree,
-  stashWorkspace = stashReviewedSharedWorktree
+  discardWorkspace = discardReviewedWorkspace
 }) {
   const resolvedRepository = resolve(repository);
   if (typeof diagnostics !== "boolean" || (diagnostics && runtime !== "copilot")) {
@@ -5034,9 +4999,13 @@ export function createDashboardServer({
   let metricsRecords = loadedMetrics.records;
   let metricsWarning = loadedMetrics.warning;
   const loadedDashboardHistory = readDashboardHistory(dashboardHistoryPath, metricsRecords);
-  let persistedJobs = loadedDashboardHistory.jobs.map((job) =>
-    recoverInterruptedDashboardJob(job)
-  );
+  let persistedJobs = loadedDashboardHistory.jobs.map((job) => {
+    const recovered = recoverInterruptedDashboardJob(job);
+    return recovered.placement === "queued" && recovered.watcherHandoff
+      ? { ...recovered, placement: "history", status: "blocked",
+        error: "The queued watcher handoff was not restarted. Review the retained job before continuing." }
+      : recovered;
+  });
   let dashboardHistoryWarning = loadedDashboardHistory.warning;
   for (const snapshot of persistedJobs.filter((job) =>
     job.placement === "held" || job.status === "held"
@@ -6389,16 +6358,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         const lease = executorLease.acquire(job.id);
         try {
           const baseBranch = job.baseBranch || remoteDefaultBranch(resolvedRepository);
-          const indexDigest = dirtyIndexDigest(resolvedRepository);
-          const review = reviewSharedWorktree(resolvedRepository, defaultDirtyReviewProfile(profile, baseBranch), { autoStash: true });
-          if (dirtyIndexDigest(resolvedRepository) !== indexDigest) {
-            throw new Error("The Git index changed during review; review the workspace again.");
-          }
-          if (!review?.dirty) { throw new Error("The checkout is no longer dirty; retry the same job after reviewing its current state."); }
-          if (!review.freshBranch.files.length) {
-            review.freshBranch.available = false;
-            review.freshBranch.reason = "No safely reviewable changed files were identified; preserve the changes manually.";
-          }
+          const review = reviewDiscardWorkspace(resolvedRepository, profile);
           const root = realpathSync.native(resolvedRepository);
           const info = lstatSync(root);
           for (const [id, plan] of dirtyPlans) {
@@ -6407,12 +6367,12 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           if (dirtyPlans.size >= 20) { throw new Error("Too many workspace reviews are pending; retry after they expire."); }
           const plan = { id: randomUUID(), jobId: job.id, createdAt: Date.now(), root,
             dev: info.dev, ino: info.ino, profileRevision: hash(JSON.stringify(profile)),
-            baseBranch, remoteDefault: !job.baseBranch, indexDigest, review };
+            baseBranch, remoteDefault: !job.baseBranch, review };
           dirtyPlans.set(plan.id, plan);
           sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: job.id,
             repository: root, branch: review.branch, head: review.head, baseBranch,
-            files: review.freshBranch.files, available: review.freshBranch.available,
-            reason: review.freshBranch.reason, expiresAt: new Date(plan.createdAt + 10 * 60 * 1000).toISOString() });
+            files: review.files, available: true, reason: "",
+            expiresAt: new Date(plan.createdAt + 10 * 60 * 1000).toISOString() });
         } finally { lease.release(); }
       } catch (error) {
         sendJson(response, 409, { error: safeRuntimeText(error.message, 1000)
@@ -6424,8 +6384,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     if (request.method === "POST" && requestUrl.pathname === "/api/job/dirty-apply") {
       let lease;
       let reserved = false;
-      let preserved = null;
-      let beforePreservation = null;
+      let discardStarted = false;
       let job;
       try {
         if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
@@ -6440,7 +6399,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (!plan || body.confirmed !== true || plan.jobId !== job.id ||
             Date.now() - plan.createdAt > 10 * 60 * 1000 || plan.root !== root ||
             plan.dev !== info.dev || plan.ino !== info.ino ||
-            plan.profileRevision !== hash(JSON.stringify(context.profile)) || !plan.review.freshBranch.available) {
+            plan.profileRevision !== hash(JSON.stringify(context.profile))) {
           throw new Error("The reviewed plan is missing, expired, changed, or not approved. Review the current workspace again.");
         }
         lease = executorLease.acquire(job.id);
@@ -6448,51 +6407,45 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         reserved = true;
         const checked = await dirtyPlanJob(body, { allowTestingReservation: true });
         if (checked.job !== job || hash(JSON.stringify(checked.profile)) !== plan.profileRevision ||
-            (plan.remoteDefault && remoteDefaultBranch(resolvedRepository) !== plan.baseBranch) ||
-            dirtyIndexDigest(resolvedRepository) !== plan.indexDigest) {
-          throw new Error("The profile, Git index, or remote default branch changed; review a new plan.");
+            (plan.remoteDefault && remoteDefaultBranch(resolvedRepository) !== plan.baseBranch)) {
+          throw new Error("The profile or remote default branch changed; review a new plan.");
         }
-        const currentReview = reviewSharedWorktree(resolvedRepository,
-          defaultDirtyReviewProfile(checked.profile, plan.baseBranch), { autoStash: true });
-        if (!currentReview || currentReview.branch !== plan.review.branch ||
-            currentReview.fingerprint !== plan.review.fingerprint || !currentReview.freshBranch.available) {
+        const currentReview = reviewDiscardWorkspace(resolvedRepository, checked.profile);
+        if (currentReview.fingerprint !== plan.review.fingerprint) {
           throw new Error("The workspace changed since review. Review the branch and files again.");
         }
+        prepareSameFolderBranch({ repository: resolvedRepository, jobId: job.id, baseBranch: plan.baseBranch,
+          profile: checked.profile, resourcesRunning: false, reviewedNewBranch: job.branchAction === "reviewed-new",
+          unambiguousNewWork: job.branchAction === "automatic-new", verifyOnly: true });
+        if (reviewDiscardWorkspace(resolvedRepository, checked.profile).fingerprint !== plan.review.fingerprint) {
+          throw new Error("The workspace changed during branch verification. Review it again.");
+        }
         dirtyPlans.delete(plan.id);
-        beforePreservation = dirtyPreservationSnapshot(resolvedRepository);
-        const result = stashWorkspace({
-          repository: resolvedRepository,
-          profile: defaultDirtyReviewProfile(context.profile, plan.baseBranch),
-          reviewedWorkspace: plan.review,
-          autoStash: true,
-          onStash(receipt) {
-            preserved = receipt;
-            job.workspaceStash = receipt;
-            persistDashboardState();
-          }
-        });
-        if (!result.stashRef) { throw new Error("No stash was created; preserve the changes manually."); }
-        job.workspaceStash = result;
+        discardStarted = true;
+        job.recoveryError = "Discard may have partly changed the checkout. Inspect it manually before starting another job.";
+        persistDashboardState();
+        if (!dashboardHistoryPath || dashboardHistoryWarning) {
+          discardStarted = false;
+          job.recoveryError = null;
+          throw new Error("Cannot persist the recovery marker; no files were deleted.");
+        }
+        const result = discardWorkspace({ repository: resolvedRepository, review: plan.review, profile: checked.profile });
         job.baseBranch = plan.baseBranch;
         job.reviewedRemoteDefault = plan.remoteDefault;
+        job.recoveryError = null;
         persistDashboardState();
-        sendJson(response, 200, { status: "preserved", stashRef: result.stashRef,
+        if (dashboardHistoryWarning) {
+          throw new Error("Cannot persist the completed deletion.");
+        }
+        sendJson(response, 200, { status: "discarded",
           files: result.files, job: publicJob(job) });
       } catch (error) {
-        let uncertain = false;
-        if (!preserved && beforePreservation) {
-          try { uncertain = dirtyPreservationSnapshot(resolvedRepository) !== beforePreservation; }
-          catch { uncertain = true; }
+        if (discardStarted && job) {
+          job.recoveryError = "Discard may have partly changed the checkout. Inspect it manually before starting another job.";
+          try { persistDashboardState(); } catch { /* The response still reports uncertain recovery. */ }
         }
-        if ((preserved || uncertain) && job) {
-          job.recoveryError = preserved
-            ? `A stash was created (${preserved.stashRef}) but its preservation could not be fully verified. Inspect it manually before starting another job.`
-            : "Workspace preservation may have changed the checkout or stash. Inspect both manually before starting another job.";
-          try { persistDashboardState(); } catch { /* The response still identifies the preserved stash. */ }
-        }
-        sendJson(response, 409, { error: preserved
-          ? `A stash was created (${preserved.stashRef}) but verification did not finish. Inspect it manually; no branch switch or automatic restore was attempted.`
-          : uncertain ? "Workspace preservation may have changed the checkout or stash. Inspect both manually; no branch switch or automatic restore was attempted."
+        sendJson(response, 409, { error: discardStarted
+          ? "Discard may have partly changed the checkout. Inspect it manually; no automatic retry was started."
           : safeRuntimeText(error.message, 1000) ? error.message : "The plan could not be applied safely; review the workspace again." });
       } finally {
         if (reserved) { releaseLocalTesting(); }
@@ -8280,6 +8233,11 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         sendJson(response, 409, { error: "The current job changed while reading the reply. Read status again." });
         return;
       }
+      if (!connectedReply && (body.expectedInstanceId !== undefined || body.expectedJobId !== undefined) &&
+          (body.expectedInstanceId !== sessions.id || body.expectedJobId !== currentJob.id)) {
+        sendJson(response, 409, { error: "The dashboard instance or job changed. Read status again." });
+        return;
+      }
       if (connectedReply && (body.confirmed !== true ||
           body.instanceId !== sessions.id || body.jobId !== currentJob.id ||
           typeof body.repository !== "string" ||
@@ -9182,6 +9140,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
         return;
       }
+      const submittedBranchFingerprint = branchReviewFingerprint(body);
       let watcherHandoff = null;
       if (body.watcherHandoff !== undefined) {
         const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
@@ -9426,7 +9385,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (!plan || body.branchPlanConfirmed !== true || body.branchPlanInstanceId !== sessions.id ||
             Date.now() - plan.createdAt > 10 * 60 * 1000 || plan.root !== root ||
             plan.dev !== info.dev || plan.ino !== info.ino ||
-            plan.fingerprint !== branchReviewFingerprint(body) ||
+            plan.fingerprint !== submittedBranchFingerprint ||
             plan.profileRevision !== hash(JSON.stringify(repositoryProfile))) {
           sendJson(response, 409, { error: "Review and explicitly confirm a current branch plan for this exact job and repository." });
           return;

@@ -68,6 +68,7 @@ function branchForJob(profile, jobId) {
  */
 export function prepareSameFolderBranch({
   repository, jobId, baseBranch = "", profile, resourcesRunning, unambiguousNewWork, reviewedNewBranch,
+  verifyOnly = false,
   git = gitFor(repository), fetchBase = fetchBaseBranch, exists = pathExists
 }) {
   if (typeof repository !== "string" || !isAbsolute(repository) ||
@@ -99,7 +100,7 @@ export function prepareSameFolderBranch({
         "A Git operation is in progress; complete or resolve it before preparing this job.");
     }
   }
-  requireClean(git);
+  if (!verifyOnly) { requireClean(git); }
   const current = git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (current.status !== 0 && current.status !== 1) {
     throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not identify the current branch; workspace preparation stopped.");
@@ -152,8 +153,9 @@ export function prepareSameFolderBranch({
       throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED", "The job branch is already published; review it instead of replacing it.");
     }
   }
-  requireClean(git);
+  if (!verifyOnly) { requireClean(git); }
   const workspace = { branch, base, tip };
+  if (verifyOnly) { return workspace; }
   try {
     const switched = git(["switch", "--no-overwrite-ignore", "-c", branch, tip]);
     if (switched.status !== 0) {

@@ -1360,11 +1360,13 @@ new work, default admission fetches the selected or remote-default base and
 creates a job branch in that folder under the execution and local-testing
 reservations. Dirty, non-base, ahead/diverged, in-progress Git and published
 job-branch states block admission. Default mode does not automatically stash
-changes. **Review changes** shows the repository, branch, HEAD, base and files;
-explicit approval stashes eligible reviewed changes. The user must retry the
-same job separately, and the stash is not automatically restored. Sensitive,
-unsupported, non-source, symlink, oversized and detached changes require manual
-handling; the saved stash remains user-owned. A
+changes. **Delete changes and retry** shows the repository, branch, HEAD, base
+and exact files and requires confirmation. FixLab verifies the branch and
+checkout again, discards the reviewed staged, unstaged and untracked changes,
+and retries the same job. Existing stashes, ignored files and protected local
+configuration and authentication files are untouched; protected, linked,
+unsupported or excessive changes require manual handling. A partial or
+uncertain deletion blocks retry until manually reviewed. A
 `worktreeSetup.mode: "shared"` profile configures sequential shared-checkout
 preparation. Admission holds that same executor lease while checking
 cleanliness, refreshing the configured remote base and acquiring a

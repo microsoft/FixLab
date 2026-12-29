@@ -955,13 +955,15 @@ function createDirtyPlanFixture() {
   return { source, repository };
 }
 
-test("dirty-plan review is inert, rejects stale plans, and preserves changes only after confirmation", async () => {
+test("dirty-plan review is inert, rejects stale plans, and discards changes only after confirmation", async () => {
   const { source, repository } = createDirtyPlanFixture();
   const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
   const profile = readFileSync(profilePath);
   const appPath = join(repository, "app.js");
   writeFileSync(appPath, "export const value = 2;\n");
   writeFileSync(join(repository, "new.js"), "export const added = true;\n");
+  writeFileSync(join(repository, "staged.json"), '{"added":true}\n');
+  git(repository, ["add", "staged.json"]);
   const calls = [];
   const { dashboard, url } = await startDashboard(repository, (input) => {
     calls.push(input);
@@ -988,7 +990,7 @@ test("dirty-plan review is inert, rejects stale plans, and preserves changes onl
       const result = await post("/api/job/dirty-plan", identity);
       assert.equal(result.response.status, 200, JSON.stringify(result.body));
       assert.equal(result.body.available, true, result.body.reason);
-      assert.deepEqual([...result.body.files].sort(), ["app.js", "new.js"]);
+      assert.deepEqual([...result.body.files].sort(), ["app.js", "new.js", "staged.json"]);
       return result.body;
     };
     const apply = (review, overrides = {}) => post("/api/job/dirty-apply", {
@@ -1033,6 +1035,11 @@ test("dirty-plan review is inert, rejects stale plans, and preserves changes onl
     assert.equal(readFileSync(appPath, "utf8"), "export const value = 4;\n");
     assert.equal((await apply(review)).response.status, 409,
       "A changed staged blob invalidates review even when the worktree and status are unchanged.");
+    git(repository, ["add", "app.js"]);
+    writeFileSync(appPath, "export const value = 1;\n");
+    review = await plan();
+    assert.ok(review.files.includes("app.js"), "A staged change is included even when the worktree matches HEAD.");
+    writeFileSync(appPath, "export const value = 4;\n");
     review = await plan();
     writeFileSync(profilePath, JSON.stringify({ ...JSON.parse(profile), name: "Changed after review" }));
     assert.equal((await apply(review)).response.status, 409, "Changed profile invalidates review.");
@@ -1040,24 +1047,32 @@ test("dirty-plan review is inert, rejects stale plans, and preserves changes onl
     review = await plan();
     git(repository, ["switch", "--quiet", "-c", "moved-after-review"]);
     assert.equal((await apply(review)).response.status, 409, "Changed branch invalidates review.");
+    review = await plan();
+    assert.equal((await apply(review)).response.status, 409, "An unsafe branch must block before deletion.");
+    assert.equal(readFileSync(appPath, "utf8"), "export const value = 4;\n");
+    assert.equal(existsSync(join(repository, "new.js")), true);
     assert.equal(git(repository, ["stash", "list"]), "");
     git(repository, ["switch", "--quiet", "develop"]);
 
     review = await plan();
-    const preserved = await apply(review);
-    assert.equal(preserved.response.status, 200, JSON.stringify(preserved.body));
-    assert.equal(preserved.body.status, "preserved");
-    assert.match(preserved.body.stashRef, /^[a-f0-9]{40,64}$/u);
-    assert.deepEqual([...preserved.body.files].sort(), ["app.js", "new.js"]);
-    assert.equal(git(repository, ["show", `${preserved.body.stashRef}:app.js`]), "export const value = 4;");
-    assert.equal(git(repository, ["show", `${preserved.body.stashRef}^2:app.js`]), "export const value = 5;");
-    assert.equal(git(repository, ["show", `${preserved.body.stashRef}^3:new.js`]), "export const added = true;");
-    assert.equal(preserved.body.job.id, jobId);
-    assert.equal(preserved.body.job.status, "blocked");
-    assert.equal(calls.length, 0, "Preservation alone must not retry the job.");
+    const discarded = await apply(review);
+    assert.equal(discarded.response.status, 200, JSON.stringify(discarded.body));
+    assert.equal(discarded.body.status, "discarded");
+    assert.deepEqual([...discarded.body.files].sort(), ["app.js", "new.js", "staged.json"]);
+    assert.equal(readFileSync(appPath, "utf8").replaceAll("\r\n", "\n"), "export const value = 1;\n");
+    assert.equal(existsSync(join(repository, "new.js")), false);
+    assert.equal(existsSync(join(repository, "staged.json")), false);
+    assert.equal(git(repository, ["stash", "list"]), "");
+    assert.equal(discarded.body.job.id, jobId);
+    assert.equal(discarded.body.job.status, "blocked");
+    assert.equal(calls.length, 0, "Discard alone must not start a different job.");
     assert.equal((await apply(review)).response.status, 409, "An approved plan is single-use.");
+    assert.equal((await post("/api/job/input", {
+      action: "retry", details: "Retry.", expectedInstanceId: instanceId, expectedJobId: randomUUID()
+    })).response.status, 409, "A stale retry cannot target a different job.");
     const retry = await post("/api/job/input", {
-      action: "retry", details: "Retry the same job after preserving the reviewed files."
+      action: "retry", details: "Retry the same job after deleting the reviewed files.",
+      expectedInstanceId: instanceId, expectedJobId: jobId
     });
     assert.equal(retry.response.status, 202, JSON.stringify(retry.body));
     assert.equal(retry.body.job.id, jobId);
@@ -1066,7 +1081,7 @@ test("dirty-plan review is inert, rejects stale plans, and preserves changes onl
     assert.equal(calls[0].resume, false, "No executor ran before the blocked admission.");
     assert.match(calls[0].prompt, /Start this job again from intake/);
     assert.doesNotMatch(calls[0].prompt, /Reuse the completed diagnosis, current worktree/);
-    assert.match(git(repository, ["stash", "list"]), /stash@\{0\}/);
+    assert.equal(git(repository, ["stash", "list"]), "");
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
@@ -1074,23 +1089,22 @@ test("dirty-plan review is inert, rejects stale plans, and preserves changes onl
   }
 });
 
-test("dirty-plan uncertain preservation blocks retry even after dashboard restart", async () => {
+test("dirty-plan uncertain deletion blocks retry even after dashboard restart", async () => {
   const { source, repository } = createDirtyPlanFixture();
   const appPath = join(repository, "app.js");
   writeFileSync(appPath, "export const value = 2;\n");
-  let stashCalls = 0;
+  let discardCalls = 0;
   const executions = [];
   const execute = (input) => {
     executions.push(input);
     return { completion: new Promise(() => {}), terminate() {} };
   };
   let running = await startDashboard(repository, execute, undefined, {
-    stashWorkspace: ({ repository: root, autoStash }) => {
-      stashCalls += 1;
+    discardWorkspace: ({ repository: root }) => {
+      discardCalls += 1;
       assert.equal(realpathSync(root), realpathSync(repository));
-      assert.equal(autoStash, true);
       writeFileSync(appPath, "export const value = 4;\n");
-      throw new Error("Synthetic failure before stash receipt");
+      throw new Error("Synthetic failure during discard");
     }
   });
   const post = (path, body) => jsonRequest(running.url, path, {
@@ -1119,19 +1133,19 @@ test("dirty-plan uncertain preservation blocks retry even after dashboard restar
     const stale = await plan();
     writeFileSync(appPath, "export const value = 3;\n");
     assert.equal((await apply(stale)).response.status, 409);
-    assert.equal(stashCalls, 0, "Changed worktree content must fail before preservation.");
+    assert.equal(discardCalls, 0, "Changed worktree content must fail before deletion.");
     const reviewed = await plan();
     const failed = await apply(reviewed);
     assert.equal(failed.response.status, 409);
-    assert.match(failed.body.error, /preservation may have changed/i);
-    assert.equal(stashCalls, 1);
+    assert.match(failed.body.error, /discard may have partly changed/i);
+    assert.equal(discardCalls, 1);
     assert.equal(readFileSync(appPath, "utf8"), "export const value = 4;\n");
     assert.equal(git(repository, ["stash", "list"]), "", "No stash receipt was invented.");
     assert.equal(executions.length, 0);
     const retry = () => post("/api/job/input", { action: "retry", details: "Retry the same job." });
     const blocked = await retry();
     assert.equal(blocked.response.status, 409);
-    assert.match(blocked.body.error, /workspace preservation may have changed/i);
+    assert.match(blocked.body.error, /discard may have partly changed/i);
     assert.equal((await jsonRequest(running.url, "/api/status")).body.job.canResume, false);
     await running.dashboard.close();
     running = await startDashboard(repository, execute);
@@ -1140,7 +1154,7 @@ test("dirty-plan uncertain preservation blocks retry even after dashboard restar
     assert.equal(restored.body.job.canResume, false);
     const retryAfterRestart = await retry();
     assert.equal(retryAfterRestart.response.status, 409);
-    assert.match(retryAfterRestart.body.error, /workspace preservation may have changed/i);
+    assert.match(retryAfterRestart.body.error, /discard may have partly changed/i);
     assert.equal(executions.length, 0);
   } finally {
     await running.dashboard.close();
@@ -1149,11 +1163,43 @@ test("dirty-plan uncertain preservation blocks retry even after dashboard restar
   }
 });
 
-for (const kind of ["sensitive", "sensitive-content", "non-source", "symlink", "detached"]) {
-  test(`dirty-plan leaves ${kind} changes for manual handling`, async (t) => {
+for (const kind of ["sensitive", "configured-auth", "ignored-tracked", "nested-repository",
+  "sensitive-content", "non-source", "symlink", "detached"]) {
+  test(`dirty-plan safely handles ${kind} changes`, async (t) => {
     const { source, repository } = createDirtyPlanFixture();
     let dashboard;
     try {
+      if (kind === "configured-auth") {
+        const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+        const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+        profile.browserAutomation.authentication = {
+          ...profile.browserAutomation.authentication, statusPaths: ["browser-cache"]
+        };
+        writeFileSync(profilePath, JSON.stringify(profile));
+        git(repository, ["config", "user.email", "fixlab@example.invalid"]);
+        git(repository, ["config", "user.name", "FixLab Test"]);
+        git(repository, ["add", ".github/fixlab/repository-profile.json"]);
+        git(repository, ["commit", "--quiet", "-m", "Configure synthetic authentication path"]);
+        mkdirSync(join(repository, "browser-cache"));
+        writeFileSync(join(repository, "browser-cache", "state.json"), "preserve authentication");
+      } else if (kind === "ignored-tracked") {
+        git(repository, ["rm", "--cached", "--quiet", "app.js"]);
+        writeFileSync(join(repository, ".git", "info", "exclude"), "app.js\n");
+        writeFileSync(join(repository, "app.js"), "ignored work must survive\n");
+      } else if (kind === "nested-repository") {
+        git(repository, ["config", "user.email", "fixlab@example.invalid"]);
+        git(repository, ["config", "user.name", "FixLab Test"]);
+        mkdirSync(join(repository, "vendor"));
+        writeFileSync(join(repository, "vendor", "file.js"), "original\n");
+        git(repository, ["add", "vendor/file.js"]);
+        git(repository, ["commit", "--quiet", "-m", "Add vendor fixture"]);
+        git(join(repository, "vendor"), ["init", "--quiet"]);
+        writeFileSync(join(repository, "vendor", "file.js"), "nested work must survive\n");
+      } else if (kind === "non-source") {
+        writeFileSync(join(repository, "app.js"), "export const stashed = true;\n");
+        git(repository, ["stash", "push", "--quiet", "-m", "existing fixture"]);
+      }
+      const stashes = git(repository, ["stash", "list"]);
       if (kind === "detached") {
         git(repository, ["switch", "--detach", "HEAD"]);
         writeFileSync(join(repository, "app.js"), "export const value = 2;\n");
@@ -1170,7 +1216,7 @@ for (const kind of ["sensitive", "sensitive-content", "non-source", "symlink", "
           }
           throw error;
         }
-      } else {
+      } else if (!["configured-auth", "ignored-tracked", "nested-repository"].includes(kind)) {
         writeFileSync(join(repository, kind === "sensitive" ? ".env" : "data.bin"), "synthetic fixture\n");
       }
       let launches = 0;
@@ -1190,27 +1236,37 @@ for (const kind of ["sensitive", "sensitive-content", "non-source", "symlink", "
       const instanceId = (await jsonRequest(url, "/api/status")).body.instanceId;
       const identity = { instanceId, jobId: started.body.job.id };
       const review = await post("/api/job/dirty-plan", identity);
-      if (kind === "detached") {
+      if (["sensitive", "configured-auth", "ignored-tracked", "nested-repository", "symlink"].includes(kind)) {
         assert.equal(review.response.status, 409);
-      } else if (kind === "sensitive-content") {
-        assert.equal(review.response.status, 200, JSON.stringify(review.body));
-        assert.doesNotMatch(JSON.stringify(review.body), /synthetic-test-value/);
-        const rejected = await post("/api/job/dirty-apply", {
-          ...identity, planId: review.body.planId, confirmed: true
-        });
-        assert.equal(rejected.response.status, 409);
-        assert.doesNotMatch(JSON.stringify(rejected.body), /synthetic-test-value/);
+        if (kind === "configured-auth") {
+          assert.match(review.body.error, /authentication/i);
+          assert.equal(readFileSync(join(repository, "browser-cache", "state.json"), "utf8"), "preserve authentication");
+        }
+        if (kind === "ignored-tracked") {
+          assert.match(review.body.error, /ignored/i);
+          assert.equal(readFileSync(join(repository, "app.js"), "utf8"), "ignored work must survive\n");
+        }
+        if (kind === "nested-repository") {
+          assert.match(review.body.error, /nested Git repository/i);
+          assert.equal(readFileSync(join(repository, "vendor", "file.js"), "utf8"), "nested work must survive\n");
+        }
       } else {
         assert.equal(review.response.status, 200, JSON.stringify(review.body));
-        assert.equal(review.body.available, false);
-        assert.match(review.body.reason, /sensitive|linked|non-source/i);
-        assert.equal((await post("/api/job/dirty-apply", {
+        assert.doesNotMatch(JSON.stringify(review.body), /synthetic-test-value/);
+        const applied = await post("/api/job/dirty-apply", {
           ...identity, planId: review.body.planId, confirmed: true
-        })).response.status, 409);
+        });
+        assert.equal(applied.response.status, 200, JSON.stringify(applied.body));
+        assert.doesNotMatch(JSON.stringify(applied.body), /synthetic-test-value/);
+        assert.equal(applied.body.status, "discarded");
       }
       assert.equal(launches, 0);
-      assert.equal(git(repository, ["stash", "list"]), "");
-      assert.notEqual(git(repository, ["status", "--porcelain"]), "");
+      assert.equal(git(repository, ["stash", "list"]), stashes);
+      if (["sensitive", "configured-auth", "ignored-tracked", "nested-repository", "symlink"].includes(kind)) {
+        assert.notEqual(git(repository, ["status", "--porcelain"]), "");
+      } else {
+        assert.equal(git(repository, ["status", "--porcelain"]), "");
+      }
     } finally {
       if (dashboard) { await dashboard.close(); }
       rmSync(repository, { recursive: true, force: true });
@@ -1652,6 +1708,17 @@ test("reviewed watcher handoff preserves the active job, canonical intake, permi
     assert.equal((await post("/api/jobs", input)).response.status, 409);
     input.watcherHandoff.reviewToken =
       (await post("/api/ticket-automation/handoff-review", { attemptId })).body.reviewToken;
+    const ambiguous = await post("/api/jobs", input);
+    assert.equal(ambiguous.response.status, 409, JSON.stringify(ambiguous.body));
+    assert.equal(ambiguous.body.code, "FIXLAB_BRANCH_REVIEW_REQUIRED");
+    input.branchAction = "new";
+    input.baseBranch = git(repository, ["branch", "--show-current"]);
+    const branchReview = await post("/api/jobs/branch-review", input);
+    assert.equal(branchReview.response.status, 200, JSON.stringify(branchReview.body));
+    input.branchPlanId = branchReview.body.planId;
+    input.branchPlanConfirmed = true;
+    input.branchPlanInstanceId = branchReview.body.instanceId;
+    assert.equal((await post("/api/jobs", { ...input, request: `${input.request} changed` })).response.status, 409);
     const started = await post("/api/jobs", input);
     assert.equal(started.response.status, 202, JSON.stringify(started.body));
     assert.equal(started.body.queued, true);
@@ -1665,8 +1732,10 @@ test("reviewed watcher handoff preserves the active job, canonical intake, permi
     restored = await startDashboard(repository, () => { assert.fail("Recovery must not auto-execute."); },
       undefined, { ticketClient });
     const recovered = (await jsonRequest(restored.url, "/api/status")).body;
-    assert.equal(recovered.history.find(job => job.id === started.body.queuedJob.id)
-      .watcherHandoff.attemptId, attemptId);
+    const recoveredHandoff = recovered.history.find(job => job.id === started.body.queuedJob.id);
+    assert.equal(recoveredHandoff.watcherHandoff.attemptId, attemptId);
+    assert.equal(recoveredHandoff.status, "blocked");
+    assert.match(recoveredHandoff.error, /not restarted/i);
     const duplicate = await jsonRequest(restored.url, "/api/jobs", {
       method: "POST", headers: { "Content-Type": "application/json", Origin: restored.url },
       body: JSON.stringify({ ...input, watcherHandoff: {
@@ -1816,7 +1885,7 @@ test("engineering summaries survive history and restart, and reviewed notes cann
   }
 });
 
-test("engineering notes report when the target falls outside the persisted history window", async () => {
+test("engineering notes remain persistable while held jobs fill capacity", async () => {
   const repository = createGitRepository();
   let executions = 0;
   const executor = (input) => {
@@ -1848,11 +1917,11 @@ test("engineering notes report when the target falls outside the persisted histo
       instanceId: state.instanceId, repository, jobId: first.body.job.id, confirmed: true,
       summary: { problem: "Older bug", rootCause: "Original cause", codeFix: "Reviewed correction" }
     });
-    assert.equal(result.response.status, 503, result.body.error);
-    assert.match(result.body.error, /could not be persisted/);
+    assert.equal(result.response.status, 200, JSON.stringify(result.body));
     const saved = JSON.parse(readFileSync(join(dirname(createCacheContext(repository).cachePath),
       "dashboard-jobs.json"), "utf8"));
-    assert.ok(!saved.jobs.some((job) => job.id === first.body.job.id));
+    assert.equal(saved.jobs.find((job) => job.id === first.body.job.id).engineeringSummary.codeFix,
+      "Reviewed correction");
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
@@ -1860,7 +1929,7 @@ test("engineering notes report when the target falls outside the persisted histo
 });
 
 test("editing resumes retain the original detailed bug-to-code-fix explanation", async () => {
-  const repository = createRepository();
+  const { source, repository } = createDirtyPlanFixture();
   const detail = { problem: "Removal fails", rootCause: "Missing contract operation",
     codeFix: "Add the existing operation to the gateway contract" };
   const calls = [];
@@ -1892,6 +1961,7 @@ test("editing resumes retain the original detailed bug-to-code-fix explanation",
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
+    rmSync(source, { recursive: true, force: true });
   }
 });
 

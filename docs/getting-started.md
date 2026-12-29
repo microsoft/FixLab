@@ -35,11 +35,12 @@ can open an accepted configured Git repository. Without a registry, the list
 contains active sessions only and is not saved.
 For clean, unambiguous new work, default admission fetches the selected or
 remote-default base and creates a job branch in the existing working folder.
-Dirty or ambiguous states block. For eligible dirty changes, **Review changes**
-shows the plan; explicit approval preserves them in a user-owned Git stash.
-Retry the same job separately. The stash is not automatically restored, and
-sensitive, unsupported, non-source, symlink, oversized or detached changes
-require manual handling.
+Dirty or ambiguous states block. **Delete changes and retry** shows the exact
+staged, unstaged and untracked files for confirmation. Once approved, FixLab
+checks the branch, deletes those changes and retries the same job. Existing
+stashes, ignored files and protected local configuration or authentication
+files are not deleted. Protected, linked or unsupported changes require manual
+handling; no deletion occurs when review or branch verification fails.
 
 ## 2. Submit a request
 

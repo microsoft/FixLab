@@ -67,6 +67,8 @@ without bundling their code, endpoints or credentials in FixLab.
 Open **Jobs** to review a selected job's history and available work-item and
 PR links. **View report** opens the summary and its Word report download.
 Collapse the conversation or expand it to full screen without losing your draft.
+When uncommitted changes block a new job branch, **Delete changes and retry**
+offers an exact file list and requires confirmation before deleting or retrying.
 Choose **Open details** on a job for its Word technical-specification and Excel
 test-case drafts. The Excel draft uses recorded requirements and evidence to
 suggest non-production live-test steps; gaps and not-run status remain explicit.

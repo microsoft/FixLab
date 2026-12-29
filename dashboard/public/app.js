@@ -666,18 +666,16 @@ workspaceRecoveryStart.addEventListener("click", async () => {
 const dirtyWorkPanel = document.querySelector("#dirty-work-panel");
 const dirtyWorkReview = document.querySelector("#dirty-work-review");
 const dirtyWorkPlan = document.querySelector("#dirty-work-plan");
-const dirtyWorkApply = document.querySelector("#dirty-work-apply");
 const dirtyWorkCancel = document.querySelector("#dirty-work-cancel");
 const dirtyWorkMessage = document.querySelector("#dirty-work-message");
 const dirtyWorkResult = document.querySelector("#dirty-work-result");
 let dirtyWorkSelection = null;
 let dirtyWorkBusy = false;
-let dirtyWorkPreserved = null;
+let dirtyWorkDiscarded = null;
 
 function clearDirtyWorkPlan() {
   dirtyWorkSelection = null;
   dirtyWorkPlan.hidden = true;
-  dirtyWorkApply.hidden = true;
 }
 
 function renderDirtyWork(job, isActive) {
@@ -689,12 +687,11 @@ function renderDirtyWork(job, isActive) {
     clearDirtyWorkPlan();
   }
   dirtyWorkReview.disabled = dirtyWorkBusy;
-  dirtyWorkApply.disabled = dirtyWorkBusy || !dirtyWorkSelection?.available;
   dirtyWorkCancel.disabled = dirtyWorkBusy;
-  dirtyWorkResult.hidden = !isActive || dirtyWorkPreserved?.jobId !== job?.id ||
-    dirtyWorkPreserved?.instanceId !== dashboardInstanceId;
+  dirtyWorkResult.hidden = !isActive || dirtyWorkDiscarded?.jobId !== job?.id ||
+    dirtyWorkDiscarded?.instanceId !== dashboardInstanceId;
   dirtyWorkResult.textContent = dirtyWorkResult.hidden ? "" :
-    `Preserved stash: ${dirtyWorkPreserved.stashRef}. The job was not resumed and the stash was not restored.`;
+    "Reviewed changes were deleted; existing stashes were not changed.";
 }
 
 dirtyWorkReview.addEventListener("click", async () => {
@@ -718,17 +715,44 @@ dirtyWorkReview.addEventListener("click", async () => {
         typeof plan.repository !== "string" || typeof plan.branch !== "string" ||
         typeof plan.head !== "string" || typeof plan.baseBranch !== "string" ||
         !Array.isArray(plan.files) || !plan.files.every((file) => typeof file === "string")) {
-      throw new Error("The job changed or the preservation plan was incomplete. Review again.");
+      throw new Error("The job changed or the deletion plan was incomplete. Review again.");
     }
     dirtyWorkSelection = plan;
-    dirtyWorkPlan.textContent = `Repository: ${plan.repository}\nBranch: ${plan.branch}\nHEAD: ${plan.head}\nBase: ${plan.baseBranch}\nJob: ${plan.jobId}\nFiles to preserve:\n${plan.files.length ? plan.files.join("\n") : "None"}`;
+    dirtyWorkPlan.textContent = `Repository: ${plan.repository}\nBranch: ${plan.branch}\nHEAD: ${plan.head}\nBase: ${plan.baseBranch}\nJob: ${plan.jobId}\nFiles to delete:\n${plan.files.length ? plan.files.join("\n") : "None"}`;
     dirtyWorkPlan.hidden = false;
-    dirtyWorkApply.hidden = !plan.available;
-    dirtyWorkApply.disabled = !plan.available;
-    dirtyWorkCancel.hidden = false;
-    dirtyWorkMessage.textContent = plan.reason ||
-      (plan.available ? "Review the complete plan before choosing whether to preserve these files." :
-        "This plan cannot be applied. Handle the changes manually.");
+    if (!plan.available) {
+      dirtyWorkMessage.textContent = plan.reason || "This plan cannot be applied. Handle the changes manually.";
+      return;
+    }
+    if (!window.confirm(
+      `Permanently delete these uncommitted changes?\n\n${dirtyWorkPlan.textContent}\n\nNo stash will be created. FixLab will retry preparing a new job branch from the selected base. Existing stashes and protected local files will not be deleted.`
+    )) {
+      clearDirtyWorkPlan();
+      dirtyWorkMessage.textContent = "No files changed.";
+      return;
+    }
+    const result = await fetchJson("/api/job/dirty-apply", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, jobId, planId: plan.planId, confirmed: true })
+    });
+    if (result.status !== "discarded") {
+      throw new Error("Deletion result was unclear. Inspect the repository before retrying.");
+    }
+    dirtyWorkDiscarded = { instanceId, jobId };
+    dirtyWorkResult.textContent = "Reviewed changes were deleted; existing stashes were not changed.";
+    dirtyWorkResult.hidden = false;
+    clearDirtyWorkPlan();
+    try {
+      await fetchJson("/api/job/input", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedInstanceId: instanceId, expectedJobId: jobId, action: "retry",
+          details: "The reviewed uncommitted changes were deleted. Retry preparing this job's branch." })
+      });
+      dirtyWorkMessage.textContent = "Changes deleted; the same job is retrying.";
+    } catch (error) {
+      dirtyWorkMessage.textContent = `Changes were deleted, but the job did not resume: ${error.message}`;
+    }
+    await refresh();
   } catch (error) {
     clearDirtyWorkPlan();
     dirtyWorkMessage.textContent = `${error.message} You can handle the changes manually before resuming.`;
@@ -742,45 +766,6 @@ dirtyWorkCancel.addEventListener("click", () => {
   if (dirtyWorkBusy) { return; }
   clearDirtyWorkPlan();
   dirtyWorkMessage.textContent = "No files changed. Handle the changes manually before resuming.";
-});
-
-dirtyWorkApply.addEventListener("click", async () => {
-  const plan = dirtyWorkSelection;
-  if (!plan?.available || !plan.planId || plan.jobId !== activeJob?.id ||
-      plan.instanceId !== dashboardInstanceId || dirtyWorkBusy) {
-    dirtyWorkMessage.textContent = "Review the current job and files again.";
-    return;
-  }
-  if (!window.confirm(
-    `Preserve exactly these files in a stash?\n\n${dirtyWorkPlan.textContent}\n\nThe job will remain stopped. No automatic resume or restore.`
-  )) { return; }
-  dirtyWorkBusy = true;
-  dirtyWorkReview.disabled = true;
-  dirtyWorkApply.disabled = true;
-  dirtyWorkCancel.disabled = true;
-  try {
-    const result = await fetchJson("/api/job/dirty-apply", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ instanceId: plan.instanceId, jobId: plan.jobId,
-        planId: plan.planId, confirmed: true })
-    });
-    if (result.status !== "preserved" || typeof result.stashRef !== "string" || !result.stashRef) {
-      throw new Error("Preservation result was unclear. Inspect the repository before retrying.");
-    }
-    dirtyWorkPreserved = { instanceId: plan.instanceId, jobId: plan.jobId, stashRef: result.stashRef };
-    dirtyWorkResult.textContent = `Preserved stash: ${result.stashRef}. The job was not resumed and the stash was not restored.`;
-    dirtyWorkResult.hidden = false;
-    clearDirtyWorkPlan();
-    dirtyWorkMessage.textContent = "Files preserved. Review the checkout before resuming this job.";
-    await refresh();
-  } catch (error) {
-    clearDirtyWorkPlan();
-    dirtyWorkMessage.textContent = `${error.message} Inspect the checkout and handle changes manually, or review again.`;
-  } finally {
-    dirtyWorkBusy = false;
-    dirtyWorkReview.disabled = false;
-    dirtyWorkCancel.disabled = false;
-  }
 });
 
 let runtimeHelperDirectory = "";

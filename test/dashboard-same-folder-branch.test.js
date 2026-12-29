@@ -96,6 +96,15 @@ test("same-folder preparation blocks dirty work and active resources before fetc
   assertBlockedWithoutSwitch(fixture(), "FIXLAB_BRANCH_RESOURCES_RUNNING", { resourcesRunning: undefined });
 });
 
+test("branch verification checks the base without switching or discarding dirty work", () => {
+  const f = fixture({ statuses: [" M source.js\0"] });
+  assert.deepEqual(f.run({ verifyOnly: true }), { branch: `fixlab/job-${jobId}`, base: "main", tip });
+  assert.equal(f.calls.some((args) => args[0] === "switch"), false);
+  assert.equal(f.fetchCalls.length, 1);
+  assertBlockedWithoutSwitch(fixture({ currentBranch: "existing-feature" }), "FIXLAB_BRANCH_REVIEW_REQUIRED",
+    { verifyOnly: true });
+});
+
 test("same-folder preparation blocks Git operations and ambiguous existing branches", () => {
   const unreviewed = fixture();
   assertBlockedWithoutSwitch(unreviewed, "FIXLAB_BRANCH_REVIEW_REQUIRED", { unambiguousNewWork: false });

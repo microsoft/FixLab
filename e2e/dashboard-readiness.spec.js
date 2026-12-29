@@ -3704,8 +3704,8 @@ for (const scenario of ["clean", "declined", "approved"]) {
   });
 }
 
-for (const scenario of ["decline", "stale", "approve", "same-job retry"]) {
-  test(`dirty workspace preservation: ${scenario}`, async ({ page }) => {
+for (const scenario of ["decline", "stale", "approve"]) {
+  test(`dirty workspace deletion: ${scenario}`, async ({ page }) => {
     const job = { id: "dirty-job", request: "Fix this issue", mode: "fix-and-validate",
       status: "blocked", branchSyncIssue: "uncommitted", canResume: true, canComment: false,
       inputCount: 0, pendingInputCount: 0, stages: {}, bugs: [], logs: [], activity: [] };
@@ -3729,7 +3729,7 @@ for (const scenario of ["decline", "stale", "approve", "same-job retry"]) {
           body: JSON.stringify({ error: "The reviewed plan changed; review again." }) });
       }
       return route.fulfill({ contentType: "application/json", body: JSON.stringify({
-        status: "preserved", stashRef: "stash@{0}", files: ["src\\changed.js", "notes.txt"], job
+        status: "discarded", files: ["src\\changed.js", "notes.txt"], job
       }) });
     });
     await page.route("**/api/job/input", (route) => {
@@ -3751,14 +3751,12 @@ for (const scenario of ["decline", "stale", "approve", "same-job retry"]) {
       expect(applies).toHaveLength(0);
     }
     await page.locator("#dirty-work-review").click();
-    await expect(page.locator("#dirty-work-plan")).toContainText("src\\changed.js");
-    await expect(page.locator("#dirty-work-plan")).toContainText("HEAD: abc123");
     expect(reviews).toEqual([{ instanceId: "workspace-owner", jobId: "dirty-job" }]);
-    expect(applies).toHaveLength(0);
-    await page.locator("#dirty-work-apply").click();
     await expect.poll(() => prompts.length).toBe(1);
     expect(prompts[0]).toContain("src\\changed.js");
-    expect(prompts[0]).toContain("No automatic resume or restore");
+    expect(prompts[0]).toContain("HEAD: abc123");
+    expect(prompts[0]).toContain("Permanently delete");
+    expect(prompts[0]).toContain("No stash will be created");
     if (scenario === "decline") {
       expect(applies).toHaveLength(0);
       await page.locator("#dirty-work-cancel").click();
@@ -3769,18 +3767,13 @@ for (const scenario of ["decline", "stale", "approve", "same-job retry"]) {
         planId: "dirty-plan-1", confirmed: true });
       if (scenario === "stale") {
         await expect(page.locator("#dirty-work-message")).toContainText("review again");
-        await expect(page.locator("#dirty-work-apply")).toBeHidden();
         expect(resumes).toHaveLength(0);
       } else {
-        await expect(page.locator("#dirty-work-result")).toContainText("stash@{0}");
-        expect(resumes).toHaveLength(0);
-        if (scenario === "same-job retry") {
-          await page.locator("#job-input-action").selectOption("continue");
-          await page.locator("#job-input-submit").click();
-          await expect.poll(() => resumes.length).toBe(1);
-          expect(resumes[0].action).toBe("continue");
-          await expect(page.locator("#job-input-message")).toContainText("same session");
-        }
+        await expect(page.locator("#dirty-work-result")).toContainText("changes were deleted");
+        await expect.poll(() => resumes.length).toBe(1);
+        expect(resumes[0]).toMatchObject({
+          expectedInstanceId: "workspace-owner", expectedJobId: "dirty-job", action: "retry"
+        });
       }
     }
   });
