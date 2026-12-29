@@ -2335,8 +2335,6 @@ function renderJob(job, currentActiveJob = job) {
   summaryButton.disabled = !job;
   detailsDocumentSelection = job?.id
     ? { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId: job.id } : null;
-  document.querySelector("#job-detail-document-context").textContent = job
-    ? `Technical specification for: ${job.request || "Selected job"}` : "Select a job to download a technical specification.";
   document.querySelector("#job-spec-download").disabled = !job?.id;
   auditButton.disabled = !job;
   auditButton.hidden = !job;

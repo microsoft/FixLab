@@ -3887,7 +3887,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   await row.getByRole("button", { name: `Open details for ${recorded.request}` }).click();
   await expect(jobs).toBeVisible();
   const details = page.locator("#job-detail-documents");
-  await expect(details).toContainText(recorded.request);
+  await expect(details).not.toContainText(recorded.request);
   for (const [label, extension, marker] of [
     ["Download Word technical spec", ".docx", "Technical specification draft"]
   ]) {
@@ -3898,16 +3898,19 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
     expect(download.suggestedFilename()).toContain("history-report");
     const bytes = readFileSync(await download.path());
     expect(bytes.includes(Buffer.from(marker))).toBe(true);
+    expect(bytes.includes(Buffer.from(recorded.request))).toBe(true);
     expect(bytes.includes(Buffer.from("Gate unit: passed"))).toBe(true);
     expect(bytes.includes(Buffer.from("Root cause: Missing state guard"))).toBe(true);
     expect(bytes.includes(Buffer.from("Code fix: Guard empty state"))).toBe(true);
   }
   await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
   await oldRow.getByRole("button", { name: `Open details for ${old.request}` }).click();
-  await expect(details).toContainText(old.request);
+  await expect(details).not.toContainText(old.request);
   const missingDraft = page.waitForEvent("download");
   await details.getByRole("button", { name: "Download Word technical spec" }).click();
-  const missingBytes = readFileSync(await (await missingDraft).path());
+  const missingDownload = await missingDraft;
+  expect(missingDownload.suggestedFilename()).toContain("old-history");
+  const missingBytes = readFileSync(await missingDownload.path());
   expect(missingBytes.includes(Buffer.from("Detailed engineering explanation was not recorded."))).toBe(true);
   expect(missingBytes.includes(Buffer.from("No executor-backed gate results recorded."))).toBe(true);
   await expect(details.getByRole("button", { name: /test case|test draft/iu })).toHaveCount(0);
