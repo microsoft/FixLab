@@ -99,7 +99,12 @@ export function createSessionRegistry(repositoryIdentity) {
     } else {
       candidates = readdirSync(root, { withFileTypes: true })
         .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && /^[0-9a-f]{64}$/u.test(entry.name))
-        .map(entry => entry.name);
+        .map(entry => entry.name)
+        // Empty folders left by stopped dashboards hold no owner and must not exhaust the bound.
+        .filter(name => {
+          try { return readdirSync(join(root, name)).length > 0; }
+          catch (error) { if (error.code === "ENOENT") { return false; } return true; }
+        });
     }
     if (candidates.length > 10000) {
       throw new Error("too many retained repository session directories");

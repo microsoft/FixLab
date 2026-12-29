@@ -26,13 +26,6 @@
         <button id="add-local-repository" type="button" class="secondary">+ Add repository</button>
         <p id="repositories-message" class="sidebar-note" role="status"></p>
         <button id="setup-wizard-open" type="button" class="secondary">Guided setup</button>
-        <div id="workspace-switcher" hidden>
-          <label for="workspace-select">Switch workspace</label>
-          <select id="workspace-select"><option value="">Select a repository</option></select>
-          <button id="workspace-add" type="button" class="secondary">Add workspace</button>
-          <div id="workspace-add-form" hidden><input id="workspace-add-path" type="text" maxlength="1000" aria-label="Workspace path"><button id="workspace-open" type="button">Open workspace</button></div>
-          <p id="workspace-switcher-message" class="guidance" role="status"></p>
-        </div>
         <nav class="workspace-navigation" aria-label="Workspace sections">
           <button type="button" data-open="chat-view" aria-current="page">Chat</button>
           <button type="button" data-open="queue-panel">Jobs <span id="queue-nav-count">0</span></button>
@@ -42,7 +35,6 @@
           <button type="button" data-open="connections-group">Connections</button>
           <button type="button" data-open="settings-group">Settings</button>
         </nav>
-        <div id="sidebar-conversations"></div>
         </div>
       </aside>
     <main class="workspace">

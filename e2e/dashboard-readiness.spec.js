@@ -3574,14 +3574,15 @@ test("setup-only saved repository selection only fills the path", async ({ page 
   await expect(page.locator("#setup-only-message")).toContainText("cannot be opened");
 });
 
-test("attached workspace switcher labels saved and active repositories", async ({ page }) => {
+test("repository list includes saved repositories without workspace warnings", async ({ page }) => {
   let opened;
   await mockChatWorkspace(page);
   await page.route("**/api/workspaces", (route) => route.fulfill({ json: {
-    available: true, warning: null,
+    available: true, warning: "Some saved workspaces are unavailable.",
     workspaces: [
       { name: "Alpha", path: "C:\\code\\alpha", current: true, url: baseUrl },
-      { name: "Beta", path: "C:\\code\\beta", current: false, url: null }
+      { name: "Beta", path: "C:\\code\\beta", current: false, url: null },
+      { name: "Gamma", path: "C:\\code\\gamma", current: false, url: null }
     ]
   } }));
   await page.route("**/api/workspaces/open", (route) => {
@@ -3589,11 +3590,11 @@ test("attached workspace switcher labels saved and active repositories", async (
     return route.fulfill({ json: { url: "https://example.test/" } });
   });
   await page.goto(baseUrl);
-  await expect(page.locator("#workspace-select option").filter({ hasText: "Alpha" })).toContainText("[active]");
-  await expect(page.locator("#workspace-select option").filter({ hasText: "Beta" })).toContainText("[saved, inactive]");
-  await page.locator("#workspace-select").selectOption("C:\\code\\beta");
-  await expect.poll(() => opened).toEqual({ path: "C:\\code\\beta" });
-  await expect(page.locator("#workspace-switcher-message")).toContainText("not local");
+  await expect(page.getByText("Some saved workspaces are unavailable.")).toHaveCount(0);
+  await expect(page.locator("#repository-list .repository-link", { hasText: "Beta" })).toHaveCount(1);
+  await page.locator("#repository-list button", { hasText: "Gamma" }).click();
+  await expect.poll(() => opened).toEqual({ path: "C:\\code\\gamma" });
+  await expect(page.locator("#repositories-message")).toContainText("not local");
 });
 
 test("setup-only host opens only a validated local configured repository", async ({ page }) => {

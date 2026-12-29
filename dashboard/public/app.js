@@ -1786,6 +1786,7 @@ const expandedJobIds = new Set();
 let renderedEvidenceJobId = null;
 let playwrightEvidenceRequestId = 0;
 let repositoryCatalog = [];
+let savedWorkspaces = [];
 let workspaceSignature = "";
 let memorySignature = "";
 let draftingConversation = false;
@@ -2001,6 +2002,21 @@ function renderRepositoryCatalog() {
     link.append(name, status);
     list.append(link);
   }
+  const listed = new Set([...repositories.keys()].map((path) => path.toLowerCase()));
+  for (const saved of savedWorkspaces) {
+    if (saved.current || listed.has(saved.path.toLowerCase())) { continue; }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "repository-link";
+    button.title = saved.path;
+    const name = document.createElement("strong");
+    name.textContent = saved.name;
+    const status = document.createElement("small");
+    status.textContent = "Saved, open on demand";
+    button.append(name, status);
+    button.addEventListener("click", () => openWorkspace(saved.path, button));
+    list.append(button);
+  }
 }
 
 async function refreshRepositories() {
@@ -2008,6 +2024,9 @@ async function refreshRepositories() {
   const message = document.querySelector("#repositories-message");
   button.disabled = true;
   try {
+    const saved = await fetchJson("/api/workspaces").catch(() => null);
+    savedWorkspaces = saved?.available ? saved.workspaces : [];
+    renderRepositoryCatalog();
     const body = await fetchJson("/api/repositories");
     repositoryCatalog = body.repositories;
     renderRepositoryCatalog();
@@ -2097,9 +2116,7 @@ function renderRepositoryMemory() {
   }
   memorySignature = signature;
   const list = document.querySelector("#repository-memory-list");
-  const conversations = document.querySelector("#sidebar-conversations");
   list.replaceChildren();
-  conversations.replaceChildren();
   document.querySelector("#repository-memory-empty").hidden = jobs.length > 0;
   for (const job of jobs) {
     const item = document.createElement("li");
@@ -2118,18 +2135,6 @@ function renderRepositoryMemory() {
     });
     item.append(button);
     list.append(item);
-    if (conversations.childElementCount < 6) {
-      const recent = document.createElement("button");
-      recent.type = "button";
-      recent.className = "recent-conversation";
-      recent.textContent = job.request;
-      recent.title = `${job.status}: ${job.request}`;
-      recent.addEventListener("click", () => {
-        selectJob(job.id);
-        openWorkspaceSection("chat-view");
-      });
-      conversations.append(recent);
-    }
   }
 }
 
@@ -4730,13 +4735,6 @@ const setupProfileReview = document.querySelector("#setup-profile-review");
 const setupReviewMessage = document.querySelector("#setup-review-message");
 const setupApproveProfile = document.querySelector("#setup-approve-profile");
 
-const workspaceSwitcher = document.querySelector("#workspace-switcher");
-const workspaceSelect = document.querySelector("#workspace-select");
-const workspaceAdd = document.querySelector("#workspace-add");
-const workspaceAddForm = document.querySelector("#workspace-add-form");
-const workspaceAddPath = document.querySelector("#workspace-add-path");
-const workspaceOpen = document.querySelector("#workspace-open");
-const workspaceSwitcherMessage = document.querySelector("#workspace-switcher-message");
 const setupStepNames = ["Readiness", "AI connection", "Workspace", "Discovery", "Models", "Review"];
 let setupStep = 0;
 let setupWorkspaceTypeValue = "local-repository";
@@ -4750,27 +4748,6 @@ function setDashboardMode(mode) {
   document.querySelector(".workspace").classList.toggle("setup-active", mode === "setup");
 }
 document.querySelector(".workspace").prepend(document.querySelector("#setup-dialog"));
-async function refreshWorkspaceList() {
-  try {
-    const result = await fetchJson("/api/workspaces");
-    workspaceSwitcher.hidden = !result.available;
-    if (!result.available) {
-      return;
-    }
-    const current = result.workspaces.find((workspace) => workspace.current);
-    workspaceSelect.replaceChildren(
-      new Option("Select a repository", ""),
-      ...result.workspaces.map((workspace) =>
-        new Option(`${workspace.name} — ${workspace.path} [${workspace.url ? "active" : "saved, inactive"}]`, workspace.path)
-      )
-    );
-    workspaceSelect.value = current?.path ?? "";
-    workspaceSwitcherMessage.textContent = result.warning ?? "";
-  } catch {
-    workspaceSwitcher.hidden = true;
-  }
-}
-
 function localWorkspaceUrl(value) {
   const url = new URL(value);
   if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
@@ -4780,10 +4757,10 @@ function localWorkspaceUrl(value) {
   return url;
 }
 
-async function openWorkspace(path) {
-  workspaceOpen.disabled = true;
-  workspaceSelect.disabled = true;
-  workspaceSwitcherMessage.textContent = "Opening repository…";
+async function openWorkspace(path, button) {
+  const message = document.querySelector("#repositories-message");
+  button.disabled = true;
+  message.textContent = "Opening repository…";
   try {
     const workspace = await fetchJson("/api/workspaces/open", {
       method: "POST",
@@ -4793,24 +4770,10 @@ async function openWorkspace(path) {
     const url = localWorkspaceUrl(workspace.url);
     window.location.assign(url.href);
   } catch (error) {
-    workspaceSwitcherMessage.textContent = error.message;
-    workspaceOpen.disabled = false;
-    workspaceSelect.disabled = false;
+    message.textContent = error.message;
+    button.disabled = false;
   }
 }
-
-workspaceAdd.addEventListener("click", () => {
-  workspaceAddForm.hidden = !workspaceAddForm.hidden;
-  if (!workspaceAddForm.hidden) {
-    workspaceAddPath.focus();
-  }
-});
-workspaceOpen.addEventListener("click", () => openWorkspace(workspaceAddPath.value.trim()));
-workspaceSelect.addEventListener("change", () => {
-  if (workspaceSelect.value) {
-    openWorkspace(workspaceSelect.value);
-  }
-});
 
 
 function renderSetupStep() {
@@ -5351,7 +5314,7 @@ setupSelectWorkspace.addEventListener("click", async () => {
     }
     setupWorkspaceMessage.textContent =
       `Workspace selected: ${body.workspaceType}.`;
-    await refreshWorkspaceList();
+    await refreshRepositories();
   } catch (error) {
     setupWorkspaceMessage.textContent = error.message;
   }
@@ -5745,7 +5708,6 @@ function startRepositoryServices() {
   void refreshSessions();
   void refreshLiveConfig();
   void refreshBrowserSettings();
-  void refreshWorkspaceList();
   void restoreSetupWorkspace();
   void refreshProviderCapabilities();
 }
