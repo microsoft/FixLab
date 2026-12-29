@@ -20,6 +20,16 @@ Before editing:
 2. Read `.github/fixlab/repository-profile.json`.
 3. Inspect the current Git status and preserve unrelated changes.
 
+For a new repository fix branch, use `fixlab sync-base --fetch-only` with the
+selected base branch, or omit it for the remote default. Create a branch in the
+same folder directly from the returned commit. For an existing job or PR
+branch, run `fixlab sync-base` in that folder to rebase onto the base before
+new implementation or PR updates. Do not sync read-only work. For uncommitted
+changes, offer a stash plan for explicit approval or let the user handle them,
+then resume the same job. Never stash credentials or local FixLab configuration,
+reset, force-push, or overwrite work. Explain conflicts and fetch failures;
+revalidate affected evidence if the rebase changes source.
+
 Use the profile as the authority for component paths, test patterns,
 validation commands, applications, browser automation, safe environments, and
 pull-request policy. If the profile is absent or does not describe the affected

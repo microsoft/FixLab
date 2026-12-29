@@ -45,6 +45,7 @@ import {
   testingStageGuidance
 } from "./testing.js";
 import { buildAdoTestFile } from "./public/test-specifications.js";
+import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
 import {
   browserTargetWriteMode,
   configuredBrowserTargets,
@@ -394,6 +395,8 @@ function dashboardSnapshot(job, placement = "history") {
     promptBytes: job.promptBytes ?? null,
     usage: job.usage,
     branchNaming: job.branchNaming ?? null,
+    baseBranch: job.baseBranch ?? "",
+    branchSyncIssue: job.branchSyncIssue ?? null,
     intakeSource: job.intakeSource,
     workItem: persistedWorkItem(job.workItem),
     workItems: job.workItems.map(persistedWorkItem),
@@ -480,6 +483,7 @@ function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
       profile.applications?.frontend?.healthUrl ?? "",
     testEvidence: restored.testEvidence,
     branchNaming: restored.branchNaming,
+    baseBranch: restored.baseBranch ?? "",
     intakeSource: restored.intakeSource,
     workItem: restored.workItem,
     workItems: restored.workItems,
@@ -726,6 +730,7 @@ export function buildJobPrompt({
     requireScenarioEvidence: true
   },
   branchNaming = null,
+  baseBranch = "",
   cacheSummary = null,
   intakeSource = "manual",
   workItem = null,
@@ -875,6 +880,7 @@ ${playwrightOnly ? "Skip diagnosis, reproduce, fix, review and pr; perform only 
 ${environmentGuidance}
 ${browserEnabled ? "" : disabledBrowserGuidance}
 ${branchNamingGuidance}
+${!readOnly ? branchSyncInstructions(baseBranch) : ""}
 ${readOnly ? "Report validation without creating or updating a pull request; mark fix and pr skipped." : "After focused regression checks and diff review, publish an authorized draft PR before remaining independent validation; consult PR-stage policy at that checkpoint, not only after every test completes."}
 ${testingStageGuidance(stageInputs)}
 Read review inputs before effective-diff review, testing inputs before selecting/generating/running tests, and PR inputs before publication. Skip inputs for stages that do not apply. Required safety and approval policy always takes precedence over user-supplied files.
@@ -931,6 +937,7 @@ ${browserRecoveryGuidance}
 ${videoGuidance}
 ${manualLiveTestGuidance}
 ${branchNamingGuidance}
+${!readOnly ? `- ${branchSyncInstructions(baseBranch)}` : ""}
 - ${readOnly ? "Do not edit files, create commits, push branches, create pull requests, or update pull requests." : "Make the smallest complete change that resolves the request. Make no code change when the evidence shows none is required."}
 - Autonomously complete the lifecycle without asking the user to direct routine engineering steps.
 - ${playwrightOnly ? "Skip source diagnosis, separate reproduction, implementation, diff review, and non-browser validation. Mark diagnosis, reproduce, fix, and review skipped with the reason Playwright-only mode was selected." : "Inspect the affected surface, implement the smallest required code when edits are allowed, and self-review the effective diff for correctness, scope, and unrelated changes."}
@@ -1661,6 +1668,8 @@ function publicJob(job) {
     skipLiveTest: job.skipLiveTest ?? false,
     browserAttempt: job.browserAttempt ?? 0,
     targetEnvironment: job.targetEnvironment,
+    baseBranch: job.baseBranch ?? "",
+    branchSyncIssue: job.branchSyncIssue ?? null,
     browserTarget: job.browserTarget ?? "local",
     recordPlaywrightVideo: job.recordPlaywrightVideo,
     holdForManualLiveTest: job.holdForManualLiveTest,
@@ -1908,6 +1917,9 @@ function appendLine(job, stream, line) {
   if (usage) {
     job.usage = { ...usage, reported: true };
   }
+  if (line.trim() === "FIXLAB_BRANCH|uncommitted") {
+    job.branchSyncIssue = "uncommitted";
+  }
   const activityMarker = line.match(/^FIXLAB_ACTIVITY\|([^|]+)\|(.*)$/);
   if (activityMarker) {
     const [, stage, message] = activityMarker;
@@ -2110,6 +2122,7 @@ ${job.stageInputsRefreshed ? `Previous stage input paths expired. Use these rege
 
 Resume requirements:
 - Reuse the completed diagnosis, current worktree, validation evidence, branch, and pull request from this session.
+${job.mode === "fix-and-validate" ? `- ${branchSyncInstructions(job.baseBranch ?? "", true)}` : ""}
 - Re-read repository instructions and the effective diff only when the new input changes them.
 - Continue from the blocked or failed stage, or treat this as a focused addition to the completed job.
 - Do not repeat completed investigation, dependency installation, broad tests, or builds without new risk evidence.
@@ -3443,6 +3456,7 @@ export function createDashboardServer({
         details,
         createdAt: new Date().toISOString()
       };
+      currentJob.branchSyncIssue = null;
       currentJob.inputs.push(input);
       if (running) {
         currentJob.pendingInputs.push(input);
@@ -3586,6 +3600,15 @@ export function createDashboardServer({
         return;
       }
       const repositoryProfile = loadRepositoryProfile(resolvedRepository);
+      let baseBranch = "";
+      try {
+        if (body.baseBranch !== undefined && body.baseBranch !== "") {
+          baseBranch = validateBaseBranch(body.baseBranch);
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
       let testingInput;
       try {
         testingInput = normalizeTestingInput(body.testing, resolvedRepository, repositoryProfile);
@@ -3770,6 +3793,7 @@ export function createDashboardServer({
         manualLiveTestUrl,
         testEvidence,
         branchNaming,
+        baseBranch,
         intakeSource,
         workItem,
         workItems,
@@ -3820,6 +3844,7 @@ export function createDashboardServer({
         manualLiveTestUrl,
         testEvidence,
         branchNaming,
+        baseBranch,
         intakeSource,
         workItem,
         workItems,
@@ -3844,7 +3869,7 @@ export function createDashboardServer({
       job.stageInputs = stageInputs;
       job.restartInput = {
         request: requestText, mode: body.mode, requestType, pullRequestStrategy,
-        runAllUiScenarios, targetEnvironment, browserTarget: hostedTarget?.id ?? "local",
+        runAllUiScenarios, targetEnvironment, baseBranch, browserTarget: hostedTarget?.id ?? "local",
         recordPlaywrightVideo, holdForManualLiveTest, intakeSource, workItem, workItems,
         screenshots: structuredClone(body.screenshots ?? []),
         testing: {

@@ -13,8 +13,67 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { fetchBaseBranch, syncExistingBranch, validateBaseBranch } from "../dashboard/branch-sync.js";
 
 const cli = fileURLToPath(new URL("../bin/fixlab.js", import.meta.url));
+
+test("sync-base rebases from the selected or default base and preserves local configuration", () => {
+  const root = mkdtempSync(join(tmpdir(), "fixlab-branch-sync-"));
+  const remote = join(root, "origin.git");
+  const repo = join(root, "repo");
+  const git = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  try {
+    git(root, "init", "--bare", remote);
+    git(root, "clone", remote, repo);
+    git(repo, "config", "user.email", "test@example.invalid");
+    git(repo, "config", "user.name", "FixLab Test");
+    git(repo, "checkout", "-b", "main");
+    writeFileSync(join(repo, "base.txt"), "base\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "base");
+    git(repo, "push", "-u", "origin", "main");
+    git(root, `--git-dir=${remote}`, "symbolic-ref", "HEAD", "refs/heads/main");
+    git(repo, "checkout", "-b", "job");
+    writeFileSync(join(repo, "job.txt"), "job\n");
+    git(repo, "add", "job.txt");
+    git(repo, "commit", "-m", "job");
+    git(repo, "checkout", "main");
+    writeFileSync(join(repo, "new.txt"), "new\n");
+    git(repo, "add", "new.txt");
+    git(repo, "commit", "-m", "new base");
+    git(repo, "push");
+    git(repo, "checkout", "job");
+    mkdirSync(join(repo, ".github", "fixlab"), { recursive: true });
+    writeFileSync(join(repo, ".github", "fixlab", "profile.json"), "{}");
+    assert.equal(fetchBaseBranch(repo).base, "main");
+    assert.equal(syncExistingBranch(repo, "main").base, "main");
+    assert.equal(git(repo, "merge-base", "--is-ancestor", "origin/main", "HEAD"), "");
+    assert.equal(readFileSync(join(repo, ".github", "fixlab", "profile.json"), "utf8"), "{}");
+    writeFileSync(join(repo, "dirty.txt"), "untouched");
+    assert.throws(() => syncExistingBranch(repo), /not clean/);
+    assert.equal(readFileSync(join(repo, "dirty.txt"), "utf8"), "untouched");
+    assert.throws(() => validateBaseBranch("--upload-pack=bad"), /valid branch/);
+    rmSync(join(repo, "dirty.txt"));
+    writeFileSync(join(repo, "base.txt"), "job change\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "job change");
+    git(repo, "checkout", "main");
+    writeFileSync(join(repo, "base.txt"), "base change\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "base change");
+    git(repo, "push");
+    git(repo, "checkout", "job");
+    assert.throws(() => syncExistingBranch(repo), /resolve conflicts/);
+    assert.match(readFileSync(join(repo, "base.txt"), "utf8"), /<<<<<<< /);
+    assert.equal(readFileSync(join(repo, ".github", "fixlab", "profile.json"), "utf8"), "{}");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 function run(args, cwd, environment = {}, input = undefined) {
   return spawnSync(process.execPath, [cli, ...args], {

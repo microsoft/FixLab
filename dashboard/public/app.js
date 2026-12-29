@@ -861,6 +861,8 @@ function renderJob(job, currentActiveJob = job) {
   const canDismissFailedJob =
     canResume && job?.status === "failed";
   jobInputPanel.hidden = composingNewConversation || !(canResume || canComment);
+  document.querySelector("#branch-recovery-plan").hidden =
+    !(canResume && job?.branchSyncIssue === "uncommitted");
   jobInputSubmit.disabled = !(canResume || canComment);
   retryLiveTestButton.hidden = !canRetryLiveTest;
   retryLiveTestButton.disabled = !canRetryLiveTest;
@@ -1716,6 +1718,7 @@ form.addEventListener("submit", async (event) => {
           : "common",
         runAllUiScenarios: data.get("runAllUiScenarios") === "on",
         targetEnvironment: data.get("targetEnvironment"),
+        baseBranch: data.get("baseBranch") || "",
         browserTarget: data.get("browserTarget"),
         recordPlaywrightVideo:
           data.get("recordPlaywrightVideo") === "on",
@@ -1798,6 +1801,22 @@ jobInputSubmit.addEventListener("click", async () => {
     formError.textContent = error.message;
     jobInputSubmit.disabled = false;
   }
+});
+
+document.querySelector("#branch-recovery-use").addEventListener("click", () => {
+  const choice = document.querySelector("#branch-recovery-choice").value;
+  const plans = {
+    "stash-plan": "Show me the uncommitted files and a precise stash, rebase, and restore plan for approval. Do not stash or change anything until I explicitly approve the plan.",
+    manual: "I will commit or stash the uncommitted changes myself. Do not modify or stash them; wait for me to confirm before retrying.",
+    retry: "I have handled the uncommitted changes. Verify the working folder and retry rebasing onto the selected base."
+  };
+  if (!plans[choice]) {
+    jobInputMessage.textContent = "Select a plan first.";
+    return;
+  }
+  jobInputDetails.value = plans[choice];
+  jobInputAction.value = "continue";
+  jobInputMessage.textContent = "Review the plan below, then select Resume FixLab.";
 });
 
 dismissFailedJobButton.addEventListener("click", async () => {

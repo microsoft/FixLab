@@ -23,7 +23,7 @@ Durable job queue and evidence store
         |
         v
 Registered runner
-  - isolated worktree
+  - repository checkout
   - repository profile
   - tests and builds
   - local applications

@@ -220,6 +220,9 @@
             <label><input type="radio" name="mode" value="validate-only"> Validate only</label>
             <label><input type="radio" name="mode" value="playwright-only"> Playwright validation only</label>
           </fieldset>
+          <label for="base-branch">Base branch (optional)</label>
+          <input id="base-branch" name="baseBranch" type="text" maxlength="200" placeholder="Repository default, for example main or develop">
+          <p class="guidance">New fix branches start from the latest base in this folder. Existing job branches rebase onto it. FixLab will help you resolve local changes or conflicts and resume.</p>
           <label for="target-environment">Validation environment</label>
           <select id="target-environment" name="targetEnvironment">
             <option value="">Profile default</option>
@@ -327,6 +330,17 @@
           <span id="job-input-count"></span>
         </div>
         <p id="job-input-guidance" class="guidance"></p>
+        <div id="branch-recovery-plan" hidden>
+          <label for="branch-recovery-choice">Uncommitted changes: choose a plan</label>
+          <select id="branch-recovery-choice">
+            <option value="">Select a plan</option>
+            <option value="stash-plan">Review a stash plan before approving it</option>
+            <option value="manual">I will commit or stash changes myself</option>
+            <option value="retry">I have handled the changes; retry the rebase</option>
+          </select>
+          <button id="branch-recovery-use" type="button" class="secondary">Use selected plan</button>
+          <p class="guidance">Selecting a plan does not stash, commit, or discard anything. You can end the job instead.</p>
+        </div>
         <label for="job-input-action">Action</label>
         <select id="job-input-action">
           <option value="comment">Add comment to the current job</option>

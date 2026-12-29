@@ -1567,6 +1567,55 @@ test("dashboard accepts rendered text stage markers", async () => {
   }
 });
 
+test("branch sync blockers preserve the selected base and resume the same job", async () => {
+  const repository = createRepository();
+  const calls = [];
+  const executor = ({ prompt, sessionId, resume, onOutput }) => {
+    calls.push({ prompt, sessionId, resume });
+    if (!resume) {
+      onOutput("stdout", "FIXLAB_BRANCH|uncommitted\nFIXLAB_STAGE|fix|blocked|Uncommitted changes\n");
+    } else {
+      onOutput("stdout", "FIXLAB_BRANCH|uncommitted\nFIXLAB_STAGE|fix|blocked|Awaiting approval\n");
+    }
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  };
+  const { dashboard, url } = await startDashboard(repository, executor);
+  try {
+    const invalid = await jsonRequest(url, "/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Fix issue", mode: "fix-and-validate", baseBranch: "--bad" })
+    });
+    assert.equal(invalid.response.status, 400);
+    const started = await jsonRequest(url, "/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Fix issue", mode: "fix-and-validate", baseBranch: "develop" })
+    });
+    assert.equal(started.response.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const blocked = await jsonRequest(url, "/api/job");
+    assert.equal(blocked.body.job.baseBranch, "develop");
+    assert.equal(blocked.body.job.branchSyncIssue, "uncommitted");
+    assert.match(calls[0].prompt, /--base-branch develop/);
+    const resumed = await jsonRequest(url, "/api/job/input", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "continue", details: "Show me the stash plan; do not execute it." })
+    });
+    assert.equal(resumed.response.status, 202);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const stillBlocked = await jsonRequest(url, "/api/job");
+    assert.equal(stillBlocked.body.job.branchSyncIssue, "uncommitted");
+    assert.equal(calls[1].sessionId, calls[0].sessionId);
+    assert.match(calls[1].prompt, /--base-branch develop/);
+    assert.match(calls[1].prompt, /wait for approval/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
 test("blocked job accepts user input and resumes the same Agency session", async () => {
   const repository = createRepository();
   const calls = [];

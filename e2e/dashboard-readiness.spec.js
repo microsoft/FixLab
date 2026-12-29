@@ -160,6 +160,29 @@ function summaryJob(id, request) {
   };
 }
 
+test("branch recovery plan is reviewed before any input is sent", async ({ page, request }) => {
+  const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
+  const job = {
+    ...summaryJob("branch-recovery", "Fix the issue."),
+    mode: "fix-and-validate",
+    branchSyncIssue: "uncommitted"
+  };
+  let submissions = 0;
+  await page.route("**/api/job/input", async (route) => {
+    submissions += 1;
+    await route.fulfill({ json: { job } });
+  });
+  await page.route("**/api/status", (route) => route.fulfill({ json: {
+    ...baseline, job, queue: [], held: [], history: []
+  } }));
+  await page.goto(baseUrl);
+  await expect(page.locator("#branch-recovery-plan")).toBeVisible();
+  await page.locator("#branch-recovery-choice").selectOption("stash-plan");
+  await page.locator("#branch-recovery-use").click();
+  await expect(page.locator("#job-input-details")).toHaveValue(/Do not stash or change anything until I explicitly approve/);
+  expect(submissions).toBe(0);
+});
+
 test("live-validation opt-out is visible and excludes browser runner choices", async ({ page, request }) => {
   const baseline = await (await request.get(`${baseUrl}/api/status`)).json();
   await page.route("**/api/status", (route) => route.fulfill({ json: {

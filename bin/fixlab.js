@@ -26,6 +26,12 @@ import {
 } from "../dashboard/server.js";
 import { removeArtifactDirectory, storeScreenshots } from "../dashboard/intake.js";
 import {
+  branchSyncInstructions,
+  fetchBaseBranch,
+  syncExistingBranch,
+  validateBaseBranch
+} from "../dashboard/branch-sync.js";
+import {
   configuredTestRunners,
   normalizeTestingInput,
   readTestingText,
@@ -80,6 +86,7 @@ Usage:
   fixlab setup-playwright [repository] [--yes]
   fixlab authenticate [repository] [--yes]
   fixlab run [repository] [--runtime <agency|copilot>] [--environment <name>] [--] [request...]
+  fixlab sync-base [repository] [--base-branch <name>] [--fetch-only]
   fixlab test [repository] --runner <id> [--test-file <relative-path>] [--yes]
   fixlab validate [repository] --pr <number> [--runtime <agency|copilot>]
   fixlab dashboard [repository] [--port <number>] [--no-open] [--runtime <agency|copilot>] [--state-namespace <id>] [--skip-live-test]
@@ -94,6 +101,7 @@ Commands:
   authenticate
             Plan or run the repository-owned browser authentication command.
   run       Launch the FixLab agent for a request.
+  sync-base Fetch the base branch and rebase the current working branch onto it.
   test      Plan or execute a repository testing runner without an AI session.
   validate  Launch validation-only mode for a pull request.
   dashboard Start the local FixLab dashboard (127.0.0.1:${DEFAULT_DASHBOARD_PORT}).
@@ -894,7 +902,7 @@ function authenticate(repository, approved) {
   return 0;
 }
 
-function launch(repository, request, runtime, targetEnvironment = "", testing = {}, mode = "fix-and-validate") {
+function launch(repository, request, runtime, targetEnvironment = "", testing = {}, mode = "fix-and-validate", baseBranch = "") {
   const { profile, error } = loadProfile(repository);
   if (error) {
     console.error(
@@ -932,7 +940,7 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
   try {
     return launchPrepared({
       repository, request, runtime, selectedEnvironment, testing, testingInput,
-      profile, mode, directory: stored.directory
+      profile, mode, baseBranch, directory: stored.directory
     });
   } finally {
     removeArtifactDirectory(stored.directory);
@@ -941,7 +949,7 @@ function launch(repository, request, runtime, targetEnvironment = "", testing = 
 
 function launchPrepared({
   repository, request, runtime, selectedEnvironment, testing, testingInput,
-  profile, mode, directory
+  profile, mode, baseBranch, directory
 }) {
   const options = {
     request: request || "Work interactively with the user to establish a measurable task.",
@@ -960,6 +968,11 @@ function launchPrepared({
     mode === "validate-only"
       ? "Read-only validation: do not modify source, create commits, push, create or update pull requests."
       : "",
+    mode === "fix-and-validate" && request
+      ? branchSyncInstructions(baseBranch)
+      : mode === "fix-and-validate" && baseBranch
+        ? `Use ${baseBranch} as the base branch and follow the agent sync-base workflow.`
+        : "",
     testingStageGuidance(stageInputs).replace(/\r?\n/gu, " "),
     profile.browserAutomation?.enabled === false
       ? "Browser automation is explicitly disabled. Use configured test runners; do not install Playwright. Mark browser gates skipped, never passed."
@@ -982,7 +995,7 @@ function launchPrepared({
       : [])
   ].join(" ");
   const prompt =
-    request || selectedEnvironment || testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
+    request || selectedEnvironment || baseBranch || testing.reviewFile || testing.instructionsFile || testing.runnerId || testing.files?.length
       ? `${guidance}${request ? ` Request: ${request}` : ""}`
       : "";
   const invocation = request
@@ -1021,6 +1034,7 @@ function launchPrepared({
 function parseRunArguments(args) {
   let repositoryArgument;
   let targetEnvironment = "";
+  let baseBranch = "";
   const request = [];
   const testing = { reviewFile: "", instructionsFile: "", runnerId: "", files: [] };
   let afterSeparator = false;
@@ -1028,6 +1042,15 @@ function parseRunArguments(args) {
     const argument = args[index];
     if (argument === "--") {
       afterSeparator = true;
+      continue;
+    }
+    if (!afterSeparator && (argument === "--base-branch" || argument.startsWith("--base-branch="))) {
+      const value = argument === "--base-branch" ? args[++index] : argument.slice("--base-branch=".length);
+      try {
+        baseBranch = validateBaseBranch(value);
+      } catch (error) {
+        return { error: error.message };
+      }
       continue;
     }
     if (!afterSeparator && ["--review-file", "--test-instructions-file", "--test-file", "--runner"].includes(argument)) {
@@ -1068,7 +1091,8 @@ function parseRunArguments(args) {
     repository: resolveRepository(repositoryArgument),
     request: request.join(" ").trim(),
     targetEnvironment,
-    testing
+    testing,
+    baseBranch
   };
 }
 
@@ -1337,8 +1361,39 @@ async function main(args) {
       runArguments.request,
       parsed.runtime,
       runArguments.targetEnvironment,
-      runArguments.testing
+      runArguments.testing,
+      "fix-and-validate",
+      runArguments.baseBranch
     );
+  }
+
+  if (command === "sync-base") {
+    let repository;
+    let base = "";
+    let fetchOnly = false;
+    for (let index = 0; index < rest.length; index += 1) {
+      const argument = rest[index];
+      if (argument === "--fetch-only") {
+        fetchOnly = true;
+      } else if (argument === "--base-branch" && rest[index + 1]) {
+        base = rest[++index];
+      } else if (!argument.startsWith("-") && !repository) {
+        repository = argument;
+      } else {
+        console.error("sync-base accepts a repository, --base-branch <name>, and --fetch-only");
+        return 1;
+      }
+    }
+    try {
+      const result = fetchOnly
+        ? fetchBaseBranch(resolveRepository(repository), base)
+        : syncExistingBranch(resolveRepository(repository), base);
+      console.log(JSON.stringify(result));
+      return 0;
+    } catch (error) {
+      console.error(error.message);
+      return 1;
+    }
   }
 
   if (command === "test") {

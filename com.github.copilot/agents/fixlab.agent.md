@@ -57,8 +57,8 @@ rerun the test or create replacement evidence.
 
 1. Read repository instructions and inspect the effective source state.
 2. Identify the smallest affected component and relevant existing tests.
-3. For code changes, use an isolated worktree when the current workspace is not
-   already dedicated to the task.
+3. Use the existing working folder for the selected job branch; preserve
+   unrelated changes and stop if branch synchronization cannot be done safely.
 4. Reproduce the symptom or establish a measurable failing condition.
 5. Implement a surgical fix that follows existing repository patterns.
 6. Run the narrowest tests and checks that prove the requirement.
@@ -66,6 +66,16 @@ rerun the test or create replacement evidence.
 8. Use repository-defined Playwright journeys for browser validation.
 9. Stop only processes owned by the current FixLab job.
 10. Present evidence, skipped gates, and remaining risks.
+
+For a new repository fix branch, use `fixlab sync-base --fetch-only` with the
+selected base branch, or omit it for the remote default. Create a branch in the
+same folder directly from the returned commit. For an existing job or PR
+branch, run `fixlab sync-base` in that folder to rebase onto the base before
+new implementation or PR updates. Do not sync read-only work. For uncommitted
+changes, offer a stash plan for explicit approval or let the user handle them,
+then resume the same job. Never stash credentials or local FixLab configuration,
+reset, force-push, or overwrite work. Explain conflicts and fetch failures;
+revalidate affected evidence if the rebase changes source.
 
 When pull-request publication is already authorized, do not wait for every
 independent validation command to finish before creating review visibility.

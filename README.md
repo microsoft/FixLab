@@ -9,7 +9,7 @@
 </p>
 
 FixLab investigates, fixes, and validates defects and small enhancements in
-**React + .NET applications**. It combines isolated worktrees, focused tests,
+**React + .NET applications**. It combines protected checkouts, focused tests,
 Playwright journeys, and review evidence in a local, chat-first dashboard.
 Repository-owned profiles keep application-specific setup outside the product.
 
