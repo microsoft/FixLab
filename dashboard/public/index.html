@@ -359,13 +359,15 @@
             <label for="testing-instructions">Testing guidance</label>
             <textarea id="testing-instructions" name="testingInstructions" rows="3" maxlength="4000"></textarea>
             <label for="ado-test-source">ADO test-case ID or test-suite link (optional)</label>
+            <details class="option-help"><summary aria-label="Help: ADO test cases">?</summary>
+              <p class="guidance">Uses your existing Azure CLI sign-in. Select up to 20 cases; reading does not run tests or publish results. Imported specifications count as one test file.</p>
+            </details>
             <input id="ado-test-source" type="text" maxlength="2000">
             <label><input id="ado-test-children" type="checkbox" checked> Include child suites</label>
             <div class="button-row">
               <button id="ado-test-load" type="button">Read ADO test cases</button>
               <button id="ado-test-clear" type="button" class="secondary">Clear ADO cases</button>
             </div>
-            <p class="guidance">Uses your existing Azure CLI sign-in. Select up to 20 cases; reading does not run tests or publish results. Imported specifications count as one test file.</p>
             <p id="ado-test-message" class="guidance" role="status" aria-live="polite"></p>
             <ul id="ado-test-cases" class="work-item-list"></ul>
             <label for="testing-runner">Repository test runner</label>
@@ -373,8 +375,10 @@
             <label for="test-paths">Existing test or fixture paths (one per line, repository-relative)</label>
             <textarea id="test-paths" name="testPaths" rows="2" maxlength="2500"></textarea>
             <label for="test-files">Test-case documents, scripts, or synthetic fixtures</label>
+            <details class="option-help"><summary aria-label="Help: test files">?</summary>
+              <p class="guidance">Up to five files and references combined, 64 KiB per file. Uploaded inputs stay local and must be resubmitted after restart.</p>
+            </details>
             <input id="test-files" type="file" multiple accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.cs,.java,.kt,.go,.rs,.feature,.md,.txt,.json,.csv,.yaml,.yml">
-            <p class="guidance">Up to five files and references combined, 64 KiB per file. Uploaded inputs stay local and must be resubmitted after restart.</p>
           </details>
           <label id="model-control" for="model" hidden>
             Copilot model
@@ -386,7 +390,9 @@
           <button id="refresh-models" type="button" class="secondary">Refresh available models</button>
           <p id="model-status" class="guidance" role="status">Use the configured default, or refresh available models.</p>
           <label><input id="use-model-preference" name="useModelPreference" type="checkbox" disabled> Use saved model preference for this job</label>
-          <p class="guidance">When available, the task preference takes precedence over the profile default. A model you explicitly select for this job takes precedence over both.</p>
+          <details class="option-help"><summary aria-label="Help: model preference">?</summary>
+            <p class="guidance">When available, the task preference takes precedence over the profile default. A model you explicitly select for this job takes precedence over both.</p>
+          </details>
           <label for="task-type">Task model preference</label>
           <select id="task-type" name="taskType" disabled>
             <option value="">Profile default</option>
@@ -421,66 +427,92 @@
             <label><input type="radio" name="mode" value="fix-and-validate" checked> Fix and validate</label>
             <label><input type="radio" name="mode" value="validate-only"> Validate only</label>
             <label><input type="radio" name="mode" value="playwright-only"> Browser reproduction / result check only</label>
+            <details class="option-help"><summary aria-label="Help: browser reproduction mode">?</summary>
+              <p class="guidance">Browser-only requests first reuse an approved existing application and validation session when supported. No fix, commit, PR or broad unit/build run is required merely to check deployed behavior. Testing a local fix or PR still requires its matching source/application.</p>
+              <p class="guidance">Playwright validation only skips source diagnosis, implementation, review, and pull-request work. It performs required profile setup, reuses browser authentication, starts required applications, and runs the focused browser journey.</p>
+            </details>
           </fieldset>
-          <p class="guidance">Browser-only requests first reuse an approved existing application and validation session when supported. No fix, commit, PR or broad unit/build run is required merely to check deployed behavior. Testing a local fix or PR still requires its matching source/application.</p>
-          <label class="checkbox-row">
+          <div class="run-option-row"><label class="checkbox-row">
             <input name="deferValidation" type="checkbox">
             Create an unverified draft PR without running checks
           </label>
-          <p class="guidance">For code-work jobs only. Review the diff and create the authorized draft without local checks, application startup or live tests. Report all checks as not run or their actual outcome; this does not authorize ready-for-review or merge.</p>
-          <label class="checkbox-row">
+          <details class="option-help"><summary aria-label="Help: unverified draft PR">?</summary>
+            <p class="guidance">For code-work jobs only. Review the diff and create the authorized draft without local checks, application startup or live tests. Report all checks as not run or their actual outcome; this does not authorize ready-for-review or merge.</p>
+          </details></div>
+          <div class="run-option-row"><label class="checkbox-row">
             <input name="skipLiveTests" type="checkbox">
             Defer live/browser/API tests for this draft
           </label>
-          <p class="guidance">Local checks remain available. Local API startup and live integration are not prerequisites for draft creation; unavailable or deferred integration stays unverified.</p>
+          <details class="option-help"><summary aria-label="Help: deferred live tests">?</summary>
+            <p class="guidance">Local checks remain available. Local API startup and live integration are not prerequisites for draft creation; unavailable or deferred integration stays unverified.</p>
+          </details></div>
           <label for="validation-intent">Validation coverage</label>
+          <details class="option-help"><summary aria-label="Help: validation coverage">?</summary>
+            <p class="guidance">Change-aware checks use reviewed API-only or component path-to-gate policies. Contracts, shared files, unknown impact, or All configured checks require every gate. Previously executed gates stay required.</p>
+          </details>
           <select id="validation-intent" name="validationIntent">
             <option value="">Profile default</option>
             <option value="affected">Change-aware checks</option>
             <option value="full">All configured checks</option>
             <option value="scoped">Focused iteration (not PR-ready)</option>
           </select>
-          <p class="guidance">Change-aware checks use reviewed API-only or component path-to-gate policies. Contracts, shared files, unknown impact, or All configured checks require every gate. Previously executed gates stay required.</p>
           <div id="input-budget-control" hidden>
             <label for="input-token-limit">Input-token ceiling (Copilot jobs)</label>
+            <details class="option-help"><summary aria-label="Help: input-token ceiling">?</summary>
+              <p class="guidance">0 means unlimited. Includes cached input and usage already consumed on retries. A positive ceiling pauses after a usage report reaches it; an in-flight model call or compaction can exceed it. This is not a hard billing cap.</p>
+            </details>
             <input id="input-token-limit" name="inputTokenLimit" type="number" min="0" max="9007199254740991" step="1" value="0">
-            <p class="guidance">0 means unlimited. Includes cached input and usage already consumed on retries. A positive ceiling pauses after a usage report reaches it; an in-flight model call or compaction can exceed it. This is not a hard billing cap.</p>
           </div>
           <label for="target-environment">Validation environment</label>
+          <details class="option-help"><summary aria-label="Help: validation environment">?</summary>
+            <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back.</p>
+          </details>
           <select id="target-environment" name="targetEnvironment">
             <option value="">Profile default</option>
           </select>
           <label for="base-branch">Base branch (optional)</label>
           <input id="base-branch" name="baseBranch" type="text" maxlength="200" placeholder="Repository default">
-          <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back.</p>
-          <label class="checkbox-row">
+          <div class="run-option-row"><label class="checkbox-row">
             <input name="useDeployedBackend" type="checkbox">
             Use the deployed non-production backend, not local .NET
           </label>
-          <p class="guidance">Select DEV, SIT, UAT or PPE. Use only reviewed API targets and genuine SSO; do not start a local backend or Key Vault merely for portal validation. Existing access and data-safety guards remain. A deployed API does not validate unpublished backend changes.</p>
+          <details class="option-help"><summary aria-label="Help: deployed backend">?</summary>
+            <p class="guidance">Select DEV, SIT, UAT or PPE. Use only reviewed API targets and genuine SSO; do not start a local backend or Key Vault merely for portal validation. Existing access and data-safety guards remain. A deployed API does not validate unpublished backend changes.</p>
+          </details></div>
           <label for="job-test-mutation-mode">Request interception for this run</label>
+          <details class="option-help"><summary aria-label="Help: request interception">?</summary>
+            <p class="guidance">This choice applies only to this job. Live read-only prohibits writes; intercepted mode can keep permitted reads real. For a hosted target, Profile default can allow updates already authorized by the saved target scope. A reviewed repository helper must enforce that scope.</p>
+          </details>
           <select id="job-test-mutation-mode" name="testMutationMode">
             <option value="">Profile default</option>
             <option value="intercepted">Intercept mutating requests</option>
             <option value="none">Live read-only (no added interception)</option>
           </select>
-          <p class="guidance">This choice applies only to this job. Live read-only prohibits writes; intercepted mode can keep permitted reads real. For a hosted target, Profile default can allow updates already authorized by the saved target scope. A reviewed repository helper must enforce that scope.</p>
           <p id="hosted-browser-guidance" class="guidance" role="status" hidden></p>
-          <label><input id="allow-post-requests" type="checkbox" name="allowPostRequests"> <span id="post-writes-label">Allow POST writes for this job in the selected environment</span></label>
-          <p id="post-requests-guidance" class="guidance">Separate local-job grant for native Copilot, DEV/SIT/UAT/PPE only; off by default. With reviewed dataSafety.post environment baseUrls, approval authorizes all POST requests, including writes to any path/record within the selected API base, without endpoint/test-record lists or repeat confirmation. It does not authorize PUT, PATCH or DELETE. Legacy endpoint/test-record configuration retains its narrower scope. Existing authentication helper required. If unchecked, writes need separate approval. Approval expires on stop, hold, completion or restart; configuration changes require a newly reviewed job. Explicit read-only/intercepted modes and production remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Browser guards are not disabled.</p>
-          <label><input id="allow-dev-writes" type="checkbox" name="allowDevWrites"> <span id="origin-writes-label">Allow all DEV API writes for this job</span></label>
-          <p id="dev-writes-guidance" class="guidance">Separate local-job grant for native Copilot and DEV/PPE only. PPE defaults on only when PPE origins are configured; uncheck to opt out. DEV remains off by default. Authorizes POST, PUT, PATCH and DELETE to any path on the selected environment's reviewed dataSafety.devWrite or dataSafety.ppeWrite HTTPS origins, affecting any record your account can access. DEV and PPE grants are separate. No endpoint/test-record list or repeat confirmation. Existing SSO helper required. Expires on stop, hold, completion or restart. Other environments, explicit read-only/intercepted modes and browser-guard bypass remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Separate from Allow all tools.</p>
+          <div class="run-option-row"><label><input id="allow-post-requests" type="checkbox" name="allowPostRequests"> <span id="post-writes-label">Allow POST writes for this job in the selected environment</span></label>
+          <details class="option-help"><summary aria-label="Help: POST write access">?</summary>
+            <p id="post-requests-guidance" class="guidance">Separate local-job grant for native Copilot, DEV/SIT/UAT/PPE only; off by default. With reviewed dataSafety.post environment baseUrls, approval authorizes all POST requests, including writes to any path/record within the selected API base, without endpoint/test-record lists or repeat confirmation. It does not authorize PUT, PATCH or DELETE. Legacy endpoint/test-record configuration retains its narrower scope. Existing authentication helper required. If unchecked, writes need separate approval. Approval expires on stop, hold, completion or restart; configuration changes require a newly reviewed job. Explicit read-only/intercepted modes and production remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Browser guards are not disabled.</p>
+          </details></div>
+          <div class="run-option-row"><label><input id="allow-dev-writes" type="checkbox" name="allowDevWrites"> <span id="origin-writes-label">Allow all DEV API writes for this job</span></label>
+          <details class="option-help"><summary aria-label="Help: API write access">?</summary>
+            <p id="dev-writes-guidance" class="guidance">Separate local-job grant for native Copilot and DEV/PPE only. PPE defaults on only when PPE origins are configured; uncheck to opt out. DEV remains off by default. Authorizes POST, PUT, PATCH and DELETE to any path on the selected environment's reviewed dataSafety.devWrite or dataSafety.ppeWrite HTTPS origins, affecting any record your account can access. DEV and PPE grants are separate. No endpoint/test-record list or repeat confirmation. Existing SSO helper required. Expires on stop, hold, completion or restart. Other environments, explicit read-only/intercepted modes and browser-guard bypass remain blocked. This grant is unavailable for hosted targets, which use their saved browser scopes instead. Separate from Allow all tools.</p>
+          </details></div>
           <fieldset>
             <legend>Batch completion</legend>
-            <label><input type="checkbox" name="separatePullRequests"> Create a separate PR per bug</label>
+            <div class="option-with-help"><label><input type="checkbox" name="separatePullRequests"> Create a separate PR per bug</label>
+              <details class="option-help"><summary aria-label="Help: separate pull requests">?</summary>
+                <p class="guidance">By default, FixLab implements all selected bug fixes first, runs shared validation once, and prepares one common PR. Select separate PRs to isolate each bug's fix and evidence.</p>
+              </details></div>
             <label><input type="checkbox" name="runAllUiScenarios"> Run UI tests for all scenarios at the end</label>
-            <label><input type="checkbox" name="recordPlaywrightVideo"> Record Playwright video evidence</label>
-            <label><input type="checkbox" name="manualLocalhostTest"> Open React localhost for manual validation</label>
+            <div class="option-with-help"><label><input type="checkbox" name="recordPlaywrightVideo"> Record Playwright video evidence</label>
+              <details class="option-help"><summary aria-label="Help: video evidence">?</summary>
+                <p class="guidance">Video evidence records only the application journey and remains local under repository-owned Playwright artifact directories. Screenshots are still required for lightweight review evidence.</p>
+              </details></div>
+            <div class="option-with-help"><label><input type="checkbox" name="manualLocalhostTest"> Open React localhost for manual validation</label>
+              <details class="option-help"><summary aria-label="Help: manual localhost validation">?</summary>
+                <p class="guidance">Manual localhost validation is separate from Playwright. FixLab opens the healthy profile-defined React frontend in your default browser, keeps it running, and pauses before completion until you confirm Passed or Failed.</p>
+              </details></div>
           </fieldset>
-          <p class="guidance">By default, FixLab implements all selected bug fixes first, runs shared validation once, and prepares one common PR. Select separate PRs to isolate each bug's fix and evidence.</p>
-          <p class="guidance">Manual localhost validation is separate from Playwright. FixLab opens the healthy profile-defined React frontend in your default browser, keeps it running, and pauses before completion until you confirm Passed or Failed.</p>
-          <p class="guidance">Video evidence records only the application journey and remains local under repository-owned Playwright artifact directories. Screenshots are still required for lightweight review evidence.</p>
-          <p class="guidance">Playwright validation only skips source diagnosis, implementation, review, and pull-request work. It performs required profile setup, reuses browser authentication, starts required applications, and runs the focused browser journey.</p>
           </details>
           <section aria-labelledby="live-validation-heading">
             <h3 id="live-validation-heading" class="visually-hidden">Live validation and execution access</h3>

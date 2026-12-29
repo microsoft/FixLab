@@ -1823,7 +1823,7 @@ test(`${componentPolicy ? "Component" : "API-only"} gates display not applicable
     await page.getByRole("radio", { name: "Validate only", exact: true }).check();
     const start = async (coverage) => {
       await page.getByLabel("Bug or required enhancement").fill("Verify internal API validation.");
-      await page.getByLabel("Validation coverage").selectOption(coverage);
+      await page.getByLabel("Validation coverage", { exact: true }).selectOption(coverage);
       const response = page.waitForResponse((result) =>
         result.url().endsWith("/api/jobs") && result.request().method() === "POST");
       await page.getByRole("button", { name: "Start job", exact: true }).click();
@@ -2351,6 +2351,24 @@ test("staged commands and native tool choice are visible before starting a job",
     await instance?.close();
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("run option help is compact and works without changing selections", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
+  const help = page.locator('summary[aria-label="Help: POST write access"]');
+  const guidance = page.locator("#post-requests-guidance");
+  const checkbox = page.locator("#allow-post-requests");
+  const checked = await checkbox.isChecked();
+  await expect(guidance).toBeHidden();
+  await help.focus();
+  await help.press("Enter");
+  await expect(guidance).toBeVisible();
+  await expect(guidance).toContainText("If unchecked");
+  expect(await checkbox.isChecked()).toBe(checked);
+  await help.press("Enter");
+  await expect(guidance).toBeHidden();
+  await expect(page.getByLabel("Validation coverage", { exact: true })).toBeVisible();
 });
 
 test("dashboard exposes multi-bug intake and resumable user input", async ({
