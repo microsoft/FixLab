@@ -4025,6 +4025,26 @@ test("guided setup reviews discovery before handing off to the protected reposit
   expect(await wizard.evaluate((element) => element.tagName)).toBe("SECTION");
   await expect(page.locator("#chat-view")).toBeHidden();
   await expect(page.locator("#setup-readiness-message")).toContainText("Core prerequisites detected");
+  await expect(page.locator("#setup-progress-bar")).toBeVisible();
+  await expect(page.locator("#setup-step-list li.active")).toHaveText("Readiness");
+  for (const width of [1500, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const steps = await page.locator("#setup-step-list li").evaluateAll((items) =>
+      items.map((item) => {
+        const box = item.getBoundingClientRect();
+        return { x: box.x, y: box.y, right: box.right, bottom: box.bottom, overflow: item.scrollWidth > item.clientWidth };
+      })
+    );
+    expect(steps.every((step) => !step.overflow)).toBe(true);
+    for (let index = 1; index < steps.length; index++) {
+      expect(steps[index].y >= steps[index - 1].bottom || steps[index].x >= steps[index - 1].right).toBe(true);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (width === 1500) {
+      await page.screenshot({ path: test.info().outputPath("inline-setup.png"), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1500, height: 900 });
   await page.locator("#setup-dialog-close").click();
   await expect(page.locator("#request")).toHaveValue("Keep this draft during setup");
   await page.locator("#setup-wizard-open").click();
