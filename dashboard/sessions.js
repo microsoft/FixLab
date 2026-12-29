@@ -100,10 +100,10 @@ export function createSessionRegistry(repositoryIdentity) {
       candidates = readdirSync(root, { withFileTypes: true })
         .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && /^[0-9a-f]{64}$/u.test(entry.name))
         .map(entry => entry.name)
-        // Empty folders left by stopped dashboards hold no owner and must not exhaust the bound.
+        // Empty folders hold no owner. rmdir refuses non-empty ones, and register() retries if one vanishes.
         .filter(name => {
-          try { return readdirSync(join(root, name)).length > 0; }
-          catch (error) { if (error.code === "ENOENT") { return false; } return true; }
+          try { rmdirSync(join(root, name)); return false; }
+          catch (error) { return error.code !== "ENOENT"; }
         });
     }
     if (candidates.length > 10000) {
