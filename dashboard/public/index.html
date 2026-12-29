@@ -465,7 +465,7 @@
           </div>
           <label for="target-environment">Validation environment</label>
           <details class="option-help"><summary aria-label="Help: validation environment">?</summary>
-            <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back.</p>
+            <p class="guidance">Choose an allowed non-production environment from the repository profile. FixLab will use the selected environment for profile-defined startup and Playwright live testing, and will block instead of silently falling back. If the profile uses browser issue plans, "Profile default" means DEV; without DEV, choose an environment before starting.</p>
           </details>
           <select id="target-environment" name="targetEnvironment">
             <option value="">Profile default</option>

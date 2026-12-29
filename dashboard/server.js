@@ -90,7 +90,7 @@ import { ValidationSession, validationGates, stagedLiveValidationGates, selected
 import { repositoryState } from "../bin/structured-command.js";
 import { readTicketAutomationHistory, readTicketAutomationTitles, reviewInterruptedTicket, reconcileInterruptedTicket, reviewTicketHandoff } from "./ticket-automation.js";
 import { sanitizeCommandOutput } from "../bin/structured-command.js";
-import { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
+import { configuredValidationEnvironments, issuePlanEnvironment, validateTargetEnvironment } from "./validation-environments.js";
 import { discoverLiveTestSuggestions, inspectSapAdtPrerequisites, scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
 import { discoverSapLogonSystems } from "../integrations/sap-logon-discovery.js";
 import { createCopilotClient } from "./copilot-session.js";
@@ -5452,6 +5452,7 @@ export function createDashboardServer({
 
   async function startJob(job, prompt, resume = false) {
     const currentProfile = reviewedJobProfile(job, resolvedRepository);
+    job.targetEnvironment = issuePlanEnvironment(currentProfile, job.targetEnvironment);
     if (job.testingInputsMissing || job.recoveryError) {
       throw new Error("Required original job inputs or recovery state are unavailable; submit a newly reviewed job.");
     }
@@ -9586,6 +9587,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             repositoryProfile.browserAutomation.mode !== "api") {
           throw new Error("Production database approval does not authorize portal UI jobs; use an API-only profile.");
         }
+        targetEnvironment = issuePlanEnvironment(repositoryProfile, targetEnvironment);
         testEvidence = hostedTarget
           ? hostedTestEvidence(repositoryProfile, hostedTarget, targetEnvironment, body.testMutationMode === "none")
           : configuredTestSynthesis(repositoryProfile, body.testMutationMode === undefined ? "" : body.testMutationMode,

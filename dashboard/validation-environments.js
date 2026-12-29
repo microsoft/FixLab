@@ -20,6 +20,19 @@ export function configuredValidationEnvironments(profile) {
   return environments;
 }
 
+// Browser issue plans cannot run without an environment, so an unselected one means DEV.
+export function issuePlanEnvironment(profile, selected) {
+  if (selected || !profile?.browserAutomation?.testSynthesis?.issuePlans) {
+    return selected ?? "";
+  }
+  const environments = configuredValidationEnvironments(profile);
+  const dev = environments.find(environment => environment.toLowerCase() === "dev");
+  if (!dev) {
+    throw new Error(`Choose a Validation environment in Run options${environments.length ? ` (${environments.join(", ")})` : ""}.`);
+  }
+  return dev;
+}
+
 export function validateTargetEnvironment(value, environments) {
   if (value === undefined || value === null || value === "") {
     return "";

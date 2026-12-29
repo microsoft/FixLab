@@ -9,6 +9,7 @@ import { compileIssuePlan, executeBrowserPlan, executeTracePlan, issuePlanConfig
 import Reporter from "../bin/issue-plan-reporter.js";
 import { createHash } from "node:crypto";
 import { claimErrorPreviewApproval, readErrorPreviewApproval, sanitizeErrorPreview } from "../dashboard/error-preview.js";
+import { issuePlanEnvironment } from "../dashboard/validation-environments.js";
 
 test("single-record error preview requires exact fresh approval and never exports raw diagnostics", async t => {
   const f = fixture(t);
@@ -90,6 +91,15 @@ test("error preview redacts before truncating and omits payloads, credentials an
   assert.equal(sanitizeErrorPreview("HTTP 400 Bad Request.").message, "HTTP 400 Bad Request.");
   assert.equal(sanitizeErrorPreview("Can't complete the request.").message, "Can't complete the request.");
   assert.equal(sanitizeErrorPreview("Error 'unclosed-private-value").message, null);
+});
+
+test("an unselected environment uses DEV for browser issue plans or asks before starting", () => {
+  const profile = { environments: ["sit", "Dev"], browserAutomation: { testSynthesis: { issuePlans: {} } } };
+  assert.equal(issuePlanEnvironment(profile, ""), "Dev");
+  assert.equal(issuePlanEnvironment(profile, "sit"), "sit");
+  assert.equal(issuePlanEnvironment({ environments: ["dev"] }, ""), "");
+  assert.throws(() => issuePlanEnvironment({ ...profile, environments: ["sit", "uat"] }, ""),
+    /Choose a Validation environment in Run options \(sit, uat\)/u);
 });
 
 function fixture(t) {
