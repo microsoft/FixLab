@@ -1932,3 +1932,13 @@ label[hidden] + .option-help {
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+.approval-badge:not([hidden]) {
+  display: inline-block;
+  padding: 0.1rem 0.4rem;
+  border-radius: 0.5rem;
+  color: #381d00;
+  background: #ffce6b;
+  font-size: 0.75rem;
+  font-weight: 700;
+}

@@ -118,8 +118,8 @@ Synthetic checks do not prove the real backend works.
 
 Open **Jobs** and select a current or saved job to review its recorded history.
 Use **View report** to open its summary and download the Word job report.
-Choose **Open details** for that job to download a Word technical-specification
-draft. Review missing details
+Choose **Open details** for that job to download its recorded Word summary.
+Review missing details
 and do not treat agent-reported findings as independent runner proof. Older
 logs may be absent.
 

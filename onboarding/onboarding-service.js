@@ -326,7 +326,7 @@ export function scanRepositoryCapabilities(repository) {
     return {
       id: `${technology}-${index + 1}`,
       technology,
-      path: discovery.path === "package.json" ? "." : discovery.path.replace(/[\\/][^\\/]+$/, "")
+      path: dirname(discovery.path)
     };
   });
 

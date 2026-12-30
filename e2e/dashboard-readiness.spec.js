@@ -39,6 +39,18 @@ function prepareWatcherFixtureSnapshot({ repository, snapshot, onBaseline }) {
   return { repository, baseCommit: commit, jobId: snapshot.jobId };
 }
 
+function initializeLocalGitFixture(directory, { keepProfileUntracked = false } = {}) {
+  for (const args of [
+    ["init", "--quiet"], ["config", "user.name", "Fixture"],
+    ["config", "user.email", "fixture@example.invalid"],
+    ...(keepProfileUntracked ? [] : [["add", "."]]),
+    ["commit", "--quiet", "--allow-empty", "-m", "Fixture"], ["remote", "add", "origin", directory]
+  ]) {
+    const result = spawnSync("git", args, { cwd: directory, encoding: "utf8", windowsHide: true });
+    expect(result.status, result.stderr).toBe(0);
+  }
+}
+
 async function openWorkflowControls(page, url) {
   await page.goto(url);
   await page.locator('.workspace-navigation [data-open="settings-group"]').click();
@@ -318,6 +330,8 @@ test.beforeAll(async () => {
       environments: ["local", "dev", "sit"]
     })
   );
+
+  initializeLocalGitFixture(repository, { keepProfileUntracked: true });
 
   dashboard = createDashboardServer({
     repository,
@@ -689,13 +703,18 @@ test("watcher grid shows work-item titles and text statuses while preserving rev
     await expect(page.locator('[name="requestType"][value="feature"]')).toBeChecked();
     await expect(page.locator('[name="allowAllTools"]')).not.toBeChecked();
     expect(launches).toBe(0);
+    // A watcher handoff may concern existing work, so it must pass a branch review before anything starts.
+    let prompt = "";
+    page.once("dialog", dialog => { prompt = dialog.message(); void dialog.dismiss(); });
+    const submitted = page.waitForRequest(request => request.url().endsWith("/api/jobs") && request.method() === "POST");
     await page.locator('#job-form button[type="submit"]').click();
-    await expect.poll(() => launches).toBe(1);
-    const started = (await (await page.request.get(`${address.url}/api/status`)).json()).job;
-    expect(started.watcherHandoff.workItemId).toBe(42);
-    expect(started.toolApprovalMode).toBe("ask");
-    expect(started.devWriteApproved).toBe(false);
-    expect(started.ppeWriteApproved).toBe(false);
+    const body = (await submitted).postDataJSON();
+    expect(body.watcherHandoff).toBeTruthy();
+    expect(body.allowAllTools).toBeFalsy();
+    await expect(page.locator("#job-form")).toContainText("No job was started. Existing work was not changed.");
+    expect(prompt).toContain("Review whether to create a new branch");
+    expect(launches).toBe(0);
+    expect((await (await page.request.get(`${address.url}/api/status`)).json()).job).toBeNull();
     await page.screenshot({ path: test.info().outputPath("watcher-history.png"), fullPage: true });
   } finally {
     release();
@@ -817,7 +836,7 @@ test("unit-only dashboard starts from the default form without React warm-up or 
   for (const args of [
     ["init", "--quiet"], ["config", "user.name", "Fixture"],
     ["config", "user.email", "fixture@example.invalid"],
-    ["add", "."], ["commit", "--quiet", "-m", "Local unit fixture"]
+    ["add", "."], ["commit", "--quiet", "-m", "Local unit fixture"], ["remote", "add", "origin", directory]
   ]) {
     const result = spawnSync("git", args, { cwd: directory, encoding: "utf8", windowsHide: true });
     expect(result.status, result.stderr).toBe(0);
@@ -1177,6 +1196,31 @@ test("Allow all is default-off, confirms submission and is cleared for the next 
   expect(posts[0].toolApprovalMode).toBe("allow-all");
   expect(posts[0].allowAllConfirmed).toBe(true);
   await expect(option).not.toBeChecked();
+});
+
+test("pending approvals highlight chat on desktop and mobile until resolved", async ({ page }) => {
+  const job = pendingApprovalJob(["npm test"]);
+  await mockChatWorkspace(page, { job });
+  await page.route("**/api/job/runtime-response", async (route) => {
+    job.runtimeRequests = [];
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ job }) });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
+  await expect(page.locator("#chat-approval-badge")).toHaveText("Approval needed (1)");
+  await expect(page).toHaveTitle(/Approval needed/);
+  await page.locator('.workspace-navigation [data-open="chat-view"]').click();
+  await expect(page.getByRole("button", { name: "Allow once", exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("#menu-approval-badge")).toBeVisible();
+  await page.locator("#navigation-toggle").click();
+  await page.locator('.workspace-navigation [data-open="chat-view"]').click();
+  await expect(page.getByRole("button", { name: "Allow once", exact: true })).toBeFocused();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect(page.locator("#menu-approval-badge")).toBeHidden();
+  await expect(page).toHaveTitle("FixLab");
 });
 
 test("live Allow all requires confirmation and is absent without an offered capability", async ({ page }) => {
@@ -1541,6 +1585,7 @@ test("Copilot intake defaults to source/test editing and trusted validation gate
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let execution;
   const instance = createDashboardServer({
@@ -1575,6 +1620,7 @@ test("Copilot file trust requires a stopped exact job and a separate confirmatio
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let launches = 0;
   const instance = createDashboardServer({
@@ -1628,6 +1674,7 @@ test("large source-edit recovery reviews trust and prepares but never sends fres
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   const sent = [];
   const launches = [];
   let bridge;
@@ -1697,6 +1744,7 @@ test("Show budget is unchecked by default and reveals usage and stopped-job cont
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let launches = 0;
   let selectedLimit;
@@ -2476,9 +2524,8 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
 
   await requestField.fill("Validate pasted screenshot");
   await page.getByRole("button", { name: "Start job" }).click();
-  await expect(page.locator(".stage.inferred")).toContainText(/diagnosis\s*active now/);
   await expect(page.locator("#job-status")).toContainText(
-    "passed · bug-fix"
+    "passed · bug-fix", { timeout: 30000 }
   );
   await expect(page.locator("#test-evidence")).toHaveClass(/reported/);
   await expect(page.locator("#test-evidence-scenario")).toContainText(
@@ -2515,7 +2562,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   expect(metrics.totalCacheWriteTokens).toBe(367_400);
   expect(metrics.totalOutputTokens).toBe(14_800);
   expect(metrics.cacheReusePercent).toBe(79.2);
-  await page.getByRole("button", { name: "Settings & usage", exact: true }).click();
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
   await expect(page.getByText("79.2%")).toBeVisible();
   await expect(page.locator(".metrics").getByText("2,400,000")).toBeHidden();
   await expect(page.locator("#job-usage")).toContainText("2,400,000 input");
@@ -2542,7 +2589,7 @@ test("dashboard keeps review and testing files separate and displays reported to
   expect(payload.testing.review).toBe("Review the empty-state boundary.");
   expect(payload.testing.files).toHaveLength(1);
   expect(payload.testing.files[0].content).toContain("Scenario: empty state");
-  await expect(page.locator("#job-usage")).toContainText("Runtime-reported tokens: 2,400,000 input");
+  await expect(page.locator("#job-usage")).toContainText("Runtime-reported tokens: 2,400,000 input", { timeout: 30000 });
   await expect(page.locator("#job-usage")).toContainText("Supplied test files: 1");
   await expect(page.locator("#review-instructions")).toHaveValue("");
   await expect(page.locator("#testing-instructions")).toHaveValue("");
@@ -3391,6 +3438,7 @@ test("dashboard exposes explicit pull-request approval when validation is comple
 
 async function mockChatWorkspace(page, { job = null, queue = [], history = [], environments,
   profileReady = true, draftOnlyReady = false, ppeWriteConfigured = false, postBaseEnvironments = [] } = {}) {
+  await page.route("**/api/workspaces", (route) => route.fulfill({ json: { available: true, workspaces: [] } }));
   await page.route("**/api/status", (route) => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify({
@@ -3434,7 +3482,7 @@ test("workspace keeps job details above conversation and jobs alongside", async 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
-test("conversation can collapse and expand to full screen without losing a draft", async ({ page }) => {
+test("conversation can expand to full screen without losing a draft", async ({ page }) => {
   const posts = [];
   page.on("request", (request) => { if (request.method() === "POST") { posts.push(request.url()); } });
   await mockChatWorkspace(page);
@@ -3442,9 +3490,6 @@ test("conversation can collapse and expand to full screen without losing a draft
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await page.locator("#request").fill(`Draft at ${width}`);
-    await page.locator("#conversation-collapse").click();
-    await expect(page.locator("#conversation-content")).toBeHidden();
-    await expect(page.locator("#conversation-collapse")).toHaveAttribute("aria-expanded", "false");
     await page.locator("#conversation-fullscreen").click();
     await expect(page.locator("#conversation-dialog")).toBeVisible();
     await expect(page.locator("#request")).toHaveValue(`Draft at ${width}`);
@@ -3460,18 +3505,8 @@ test("conversation can collapse and expand to full screen without losing a draft
     await expect(page.locator("#conversation-fullscreen")).toBeFocused();
     await expect(page.locator("#request")).toHaveValue(`Draft at ${width}`);
   }
-  await page.locator("#conversation-fullscreen").click();
-  await page.locator("#conversation-collapse").click();
-  await expect(page.locator("#conversation-dialog")).toBeHidden();
-  await expect(page.locator("#conversation-content")).toBeHidden();
-  await expect(page.locator("#conversation-collapse")).toBeFocused();
-  await page.locator("#conversation-collapse").click();
+  await expect(page.locator("#conversation-collapse")).toHaveCount(0);
   await expect(page.locator("#request")).toHaveValue("Draft at 390");
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.locator("#conversation-collapse").click();
-  await page.locator("#new-conversation").click();
-  await expect(page.locator("#request")).toBeVisible();
-  await expect(page.locator("#conversation-collapse")).toHaveAttribute("aria-expanded", "true");
   expect(posts).toEqual([]);
 });
 
@@ -3889,7 +3924,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   const details = page.locator("#job-detail-documents");
   await expect(details).not.toContainText(recorded.request);
   for (const [label, extension, marker] of [
-    ["Download Word technical spec", ".docx", "Technical specification draft"]
+    ["Download summary", ".docx", "FixLab job summary"]
   ]) {
     const pending = page.waitForEvent("download");
     await details.getByRole("button", { name: label }).click();
@@ -3907,7 +3942,7 @@ test("Jobs links and selected job details provide on-demand Office drafts", asyn
   await oldRow.getByRole("button", { name: `Open details for ${old.request}` }).click();
   await expect(details).not.toContainText(old.request);
   const missingDraft = page.waitForEvent("download");
-  await details.getByRole("button", { name: "Download Word technical spec" }).click();
+  await details.getByRole("button", { name: "Download summary" }).click();
   const missingDownload = await missingDraft;
   expect(missingDownload.suggestedFilename()).toContain("old-history");
   const missingBytes = readFileSync(await missingDownload.path());

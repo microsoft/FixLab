@@ -92,7 +92,7 @@ const relationship = (id, type, target, external = false) =>
 const officeRelationship = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
 
 export function createJobWordDocument(job, stageNames, kind = "report") {
-  const title = kind === "spec" ? "Technical specification draft" : "FixLab job report";
+  const title = kind === "spec" ? "FixLab job summary" : "FixLab job report";
   const sections = jobSummarySections(job, stageNames);
   const links = relatedJobLinks(job);
   const paragraph = (text, bold = false) =>
@@ -100,12 +100,6 @@ export function createJobWordDocument(job, stageNames, kind = "report") {
   const paragraphs = [
     paragraph(title, true),
     paragraph("Draft from recorded job evidence only. Missing analysis, requirements, file-level changes, steps, and expected results must be supplied or reviewed by a person."),
-    ...(kind === "spec" ? [
-      paragraph("Requirements and acceptance criteria", true),
-      paragraph("Review the recorded request below; detailed acceptance criteria were not independently generated."),
-      paragraph("Implementation design", true),
-      paragraph("Review the recorded diagnosis and changes below. Design details not recorded in the job require author input.")
-    ] : []),
     ...sections.flatMap((section) => [paragraph(section.heading, true), ...section.lines.map((line) => paragraph(line))]),
     paragraph("Related links", true),
     ...(links.length ? links.map((link, index) =>

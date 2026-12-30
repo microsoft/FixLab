@@ -361,7 +361,7 @@ export function createSessionRegistry(repositoryIdentity) {
       await inspectOwner(record);
       const response = await fetch(`${record.url}/api/session/control`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Origin: record.url },
         body: JSON.stringify({ ...control, ownerId }),
         signal: AbortSignal.timeout(10000),
         redirect: "error"

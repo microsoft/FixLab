@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { dashboardAudit, dashboardControl, dashboardConversation } from "../mcp/dashboard-client.js";
 import { randomUUID } from "node:crypto";
 import { auditToolEvent } from "../dashboard/execution-audit.js";
+import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
 
 const server = fileURLToPath(new URL("../mcp/server.js", import.meta.url));
 
@@ -429,6 +430,115 @@ test("MCP dashboard bridge rejects oversized, malformed and redirect responses w
   }
 });
 
+test("MCP status and evidence use the linked worktree history and saved model", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-main-"));
+  const linked = join(tmpdir(), "fixlab-mcp-linked-" + randomUUID());
+  let client;
+  try {
+    const runGit = (cwd, args) => {
+      const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    runGit(repository, ["init", "--quiet"]);
+    runGit(repository, ["config", "user.email", "fixlab-test@example.test"]);
+    runGit(repository, ["config", "user.name", "FixLab test"]);
+    runGit(repository, ["commit", "--allow-empty", "--quiet", "-m", "init"]);
+    runGit(repository, ["worktree", "add", "--quiet", "-b", "test-worktree", linked]);
+    const mainHistory = join(repository, ".git", "fixlab");
+    const worktreeGitDirectory = runGit(linked, ["rev-parse", "--absolute-git-dir"]);
+    const worktreeHistory = join(worktreeGitDirectory, "fixlab");
+    mkdirSync(mainHistory, { recursive: true });
+    mkdirSync(worktreeHistory, { recursive: true });
+    writeFileSync(join(mainHistory, "dashboard-jobs.json"), JSON.stringify({ jobs: [
+      { id: "main-job", status: "completed", model: "wrong-checkout-model" }
+    ] }));
+    writeFileSync(join(worktreeHistory, "dashboard-jobs.json"), JSON.stringify({ jobs: [
+      { id: "linked-job", status: "completed", model: "saved-model" },
+      { id: "unknown-model-job", status: "completed" }
+    ] }));
+    client = await startServer();
+    const call = (id, name, jobId) => client.request({ jsonrpc: "2.0", id, method: "tools/call",
+      params: { name, arguments: { repository: linked, jobId } } });
+    for (const [index, name] of ["fixlab_get_job_status", "fixlab_get_evidence_report"].entries()) {
+      const result = await call(index + 1, name, "linked-job");
+      const body = JSON.parse(result.result.content[0].text);
+      assert.equal(body.requestedModel, "saved-model");
+      assert.equal(body.effectiveModel, "saved-model");
+    }
+    const unknown = await call(3, "fixlab_get_job_status", "unknown-model-job");
+    const body = JSON.parse(unknown.result.content[0].text);
+    assert.equal(body.effectiveModel, null);
+    assert.equal(body.requestedModel, "default");
+    const wrongCheckout = await call(4, "fixlab_get_job_status", "main-job");
+    assert.equal(JSON.parse(wrongCheckout.result.content[0].text).status, "not-found");
+  } finally {
+    if (client) { await client.stop(); }
+    rmSync(linked, { recursive: true, force: true });
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("MCP profile capabilities expose only credential-free model and guidance metadata", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-profile-public-"));
+  const profileDirectory = join(repository, ".github", "fixlab");
+  mkdirSync(profileDirectory, { recursive: true });
+  const modelSecret = "sk-" + "a".repeat(36);
+  const urlSecret = "synthetic-url-credential";
+  writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
+    schemaVersion: 2,
+    components: [],
+    ai: { defaultModel: modelSecret, apiKey: urlSecret,
+      taskModels: { browserValidation: "safe-model", apiKey: urlSecret } },
+    guidance: { discoverLocalInstructions: false, discoverInstalledSkills: false,
+      secret: urlSecret,
+      externalSkillSources: [
+        { url: "https://user:" + urlSecret + "@guide.example.test/docs", revision: "v1", approved: false },
+        { url: "https://guide.example.test/docs?access_token=" + urlSecret, revision: "v1", approved: true },
+        { url: "https://guide.example.test/safe", revision: "v1", approved: false, apiKey: urlSecret }
+      ] }
+  }));
+  const client = await startServer();
+  try {
+    const response = await client.request({ jsonrpc: "2.0", id: 8, method: "tools/call",
+      params: { name: "fixlab_get_repository_capabilities", arguments: { repository } } });
+    const serialized = response.result.content[0].text;
+    const body = JSON.parse(serialized);
+    assert.equal(body.ai.defaultModel, null);
+    assert.deepEqual(body.ai.taskModels, { browserValidation: "safe-model" });
+    assert.deepEqual(body.guidance.externalSkillSources, [
+      { url: "https://guide.example.test/safe", revision: "v1", approved: false }
+    ]);
+    assert.doesNotMatch(serialized, new RegExp(urlSecret, "u"));
+    assert.doesNotMatch(serialized, new RegExp(modelSecret, "u"));
+  } finally {
+    await client.stop();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("onboarding maps root manifests to the repository root and root components affect descendants", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-root-components-"));
+  const profileDirectory = join(repository, ".github", "fixlab");
+  mkdirSync(profileDirectory, { recursive: true });
+  writeFileSync(join(repository, "pyproject.toml"), "[project]\nname = 'sample'\n");
+  writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
+    schemaVersion: 2,
+    components: [{ id: "root", path: "." }]
+  }));
+  const discovery = scanRepositoryCapabilities(repository);
+  assert.deepEqual(discovery.components, [{ id: "python-1", technology: "python", path: "." }]);
+  const client = await startServer();
+  try {
+    const impact = await client.request({ jsonrpc: "2.0", id: 9, method: "tools/call",
+      params: { name: "fixlab_analyze_impact", arguments: { repository, changedPaths: ["src/App.tsx"] } } });
+    assert.deepEqual(JSON.parse(impact.result.content[0].text).affectedComponents.map(({ id }) => id), ["root"]);
+  } finally {
+    await client.stop();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
 test("MCP guidance discovery uses local instructions and no external default", async () => {
   const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-guidance-"));
   const instructionDirectory = join(repository, ".github");
@@ -449,7 +559,7 @@ test("MCP guidance discovery uses local instructions and no external default", a
       }
     });
 
-    test("MCP bounded tools are read-only and never publish or execute", async () => {
+    await test("MCP bounded tools are read-only and never publish or execute", async () => {
       const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-bounded-"));
       const profileDirectory = join(repository, ".github", "fixlab");
       mkdirSync(profileDirectory, { recursive: true });

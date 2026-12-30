@@ -702,7 +702,7 @@ test("structured SDK usage is monotonic, bounded and independent of rendered tok
   };
   const next = { inputTokens: 110, cachedInputTokens: 90, cacheWriteTokens: 12, outputTokens: 7 };
   assert.deepEqual(validateRuntimeUsage({ ...next, arbitrary: "Not retained" }, previous), {
-    ...next, cacheReusePercent: 90 / 110 * 100
+    ...next, reported: true, cacheReusePercent: 90 / 110 * 100
   });
   for (const value of [
     null, {}, { ...next, inputTokens: 99 }, { ...next, cachedInputTokens: 79 },

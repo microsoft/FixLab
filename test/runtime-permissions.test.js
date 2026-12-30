@@ -13,8 +13,9 @@ import {
 } from "../dashboard/runtime-permissions.js";
 import { authorize, createAuthorizationGrant, revokeAttemptGrants } from "../security/authorization-policy.js";
 import { assertSafeUrl, containsCredential, redactCredentials } from "../security/credential-policy.js";
-import { readApprovedGuidanceFile } from "../integrations/guidance-resolver.js";
+import { readApprovedGuidanceFile, resolveGuidance } from "../integrations/guidance-resolver.js";
 import { liveConfigurationView, updateLiveConfiguration } from "../dashboard/live-configuration.js";
+import { configuredTestRunners } from "../dashboard/testing.js";
 
 test("attempt grants cannot be forged, mutated, or reused after revocation", () => {
   const identity = { capability: "read", ownerId: "owner", attemptId: "test-revocation" };
@@ -39,6 +40,59 @@ test("credential policy redacts JSON and rejects URL userinfo and sensitive comm
     testCommand: "npm test", port: 3000, healthUrl: "http://127.0.0.1:3000", authRequired: false
   };
   assert.throws(() => updateLiveConfiguration({}, input, tmpdir(), (root) => root), /without credentials/);
+});
+
+test("credential formats and authentication schemes are detected and fully redacted", () => {
+  const personalAccessToken = "ghp_" + "a".repeat(36);
+  const apiKey = "AIza" + "B".repeat(35);
+  const bearer = "synthetic-bearer-value-123456";
+  for (const credential of [personalAccessToken, apiKey]) {
+    assert.equal(containsCredential(credential), true);
+    assert.doesNotMatch(redactCredentials(credential), new RegExp(credential, "u"));
+  }
+  for (const command of [
+    "node login.js --access-token " + personalAccessToken,
+    "node login.js --api-key=" + apiKey,
+    "node login.js --api-key " + bearer
+  ]) {
+    assert.equal(containsCredential(command), true, command);
+  }
+  const redacted = redactCredentials("Authorization: Bearer " + bearer + "; Bearer " + bearer);
+  assert.doesNotMatch(redacted, new RegExp(bearer, "u"));
+  assert.equal(redacted, "[REDACTED]; [REDACTED]");
+});
+
+test("testing runners reject credential arguments and expose only executable inputs", () => {
+  const runner = { id: "unit", framework: "node", command: { executable: "node", args: ["--test"], apiKey: "synthetic-secret" } };
+  const safe = configuredTestRunners({ testing: { runners: [runner] } });
+  assert.deepEqual(safe[0].command, { executable: "node", args: ["--test"] });
+  for (const args of [
+    ["--api-key", "synthetic-secret"],
+    ["--access-token", "ghp_" + "a".repeat(36)],
+    ["--api-key=AIza" + "B".repeat(35)]
+  ]) {
+    assert.throws(() => configuredTestRunners({ testing: { runners: [
+      { ...runner, command: { executable: "node", args } }
+    ] } }), /cannot contain credentials/u);
+  }
+});
+
+test("external guidance omits credential-bearing URLs and revision metadata", () => {
+  const secret = "synthetic-guidance-secret";
+  const result = resolveGuidance(tmpdir(), { guidance: {
+    discoverLocalInstructions: false,
+    discoverInstalledSkills: false,
+    externalSkillSources: [
+      { url: "https://user:" + secret + "@guide.example.test/docs", revision: "v1", approved: false },
+      { url: "https://guide.example.test/docs?access_token=" + secret, revision: "v1", approved: true },
+      { url: "https://guide.example.test/docs?apiKey=" + secret, revision: "v1", approved: true },
+      { url: "https://guide.example.test/safe?lang=en", revision: "v1", approved: false, apiKey: secret },
+      { url: "https://guide.example.test/other", revision: "token=" + secret, approved: true }
+    ]
+  } });
+  assert.deepEqual(result.sources, [{ kind: "external-guidance",
+    source: "https://guide.example.test/safe?lang=en", revision: "v1", approved: false }]);
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(secret, "u"));
 });
 
 test("live configuration shows harmless startup switches and reports other assignments as hidden", () => {

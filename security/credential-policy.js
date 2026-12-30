@@ -1,10 +1,13 @@
 import { isAbsolute, relative, resolve } from "node:path";
 
 const credentialPatterns = [
-  /\b(?:password|passwd|secret|token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b["']?\s*(?:=|:)\s*(?:["'][^"']*["']|[^\s]+)/gi,
-  /(--(?:password|passwd|secret|token|authorization|bearer|cookie|client-secret|api-key)\s+)(?:'[^']*'|"[^"]*"|\S+)/gi,
-  /https?:\/\/[^\s/@]+@/gi
+  /(?:\bAuthorization\b\s*:\s*(?:Bearer|Basic)\s+|\bBearer\s+)[^\s,;]+/gi,
+  /\b(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b["']?\s*(?:=|:)\s*(?:["'][^"']*["']|[^\s]+)/gi,
+  /(--(?:password|passwd|secret|access[-_]?token|refresh[-_]?token|token|authorization|bearer|cookie|client[-_]?secret|api[-_]?key)(?:=|\s+))(?:'[^']*'|"[^"]*"|\S+)/gi,
+  /https?:\/\/[^\s/@]+@/gi,
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/gi
 ];
+
 
 export function redactCredentials(value) {
   let text = typeof value === "string" ? value : JSON.stringify(value);
@@ -37,7 +40,11 @@ export function assertSafeUrl(value) {
     throw new Error("URL is required");
   }
   const url = new URL(value);
-  if (url.username || url.password || containsCredential(value)) {
+  const credentialQuery = [...url.searchParams].some(([key, secret]) => {
+    const normalizedKey = key.replace(/([a-z0-9])([A-Z])/gu, "$1_$2");
+    return secret && /(?:^|[-_])(?:token|key|secret|password|credential|authorization|signature|sig|auth)(?:$|[-_])/iu.test(normalizedKey);
+  });
+  if (url.username || url.password || credentialQuery || containsCredential(value)) {
     throw new Error("credential-bearing URLs are not allowed");
   }
   if (!["http:", "https:"].includes(url.protocol)) {

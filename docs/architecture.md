@@ -44,6 +44,8 @@ execution does not interpret it. Provider code, configuration and authentication
 remain outside the public package. Readiness never loads the provider or treats
 its installation as scanner access, remediation or validation proof.
 
+The compact staged intake retains offline setup diagnostics and autonomous repair guidance for eligible code jobs; preflight failures are not silently dropped.
+
 The dashboard's native Copilot transport uses `@microsoft/copilot-sdk` v2
 and runtime protocol 4. Client startup explicitly selects coding-agent mode
 and a spawned stdio transport; session permissions, managed settings, tools
@@ -1103,12 +1105,9 @@ historical evidence as unavailable. Summary text omits sensitive details and
 unvalidated URLs; validated work-item and pull-request links are retained for
 job reports. Raw retained logs remain under **Run details** and may be absent
 after a restart. **View report** in Jobs opens this summary and its Word report
-download. A job's **Open details** provides the Word technical-specification
-and Excel test-case downloads. Documents are generated locally only on request.
-The Excel draft uses recorded requirements, scenario and expected behavior to
-suggest reviewable non-production live-test steps; missing information and
-not-run status are explicit. Downloads do not generate code, run tests, or
-create Azure DevOps records. The view does not reconstruct
+download. A job's **Open details** provides a Word summary of recorded evidence.
+The document is generated locally only on request. Missing information remains
+explicit. Downloads do not generate code, run tests, or create Azure DevOps records. The view does not reconstruct
 missing findings or claim agent-reported messages are independent runner proof.
 
 Selected-job controls sit above the full **Jobs** list, apply only to the

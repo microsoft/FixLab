@@ -221,8 +221,8 @@ them from a passed status or parse raw logs. For an AI-written
 handoff with richer context, use the optional prompt in its original conversation.
 
 In **Jobs**, **View report** opens the summary and its Word report download.
-Select **Open details** for a job to download its Word technical-specification
-draft. Missing information is marked for review.
+Select **Open details** for a job to download its recorded Word summary.
+Missing information is marked for review.
 These local downloads do not run tests or publish ADO records. Historical
 logs may be unavailable.
 

@@ -1667,7 +1667,7 @@ function downloadJobDocument(jobId, kind) {
   const url = URL.createObjectURL(file);
   const link = document.createElement("a");
   link.href = url;
-  link.download = `fixlab-${kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.docx`;
+  link.download = `fixlab-${kind === "spec" ? "summary" : kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.docx`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
@@ -1793,33 +1793,17 @@ let draftingConversation = false;
 let showEmptyDetails = false;
 const chatThread = document.querySelector("#chat-thread");
 const conversationPanel = document.querySelector("#chat-view");
-const conversationContent = document.querySelector("#conversation-content");
-const conversationCollapse = document.querySelector("#conversation-collapse");
 const conversationFullscreen = document.querySelector("#conversation-fullscreen");
 const conversationDialog = document.querySelector("#conversation-dialog");
 const conversationHome = conversationPanel.parentElement;
 const conversationNextSibling = conversationPanel.nextElementSibling;
 let conversationReturnFocus = conversationFullscreen;
 
-function setConversationExpanded(expanded) {
-  conversationContent.hidden = !expanded;
-  conversationCollapse.setAttribute("aria-expanded", String(expanded));
-  conversationCollapse.textContent = expanded ? "Collapse conversation" : "Show conversation";
-  if (!expanded && conversationDialog.open) {
-    conversationReturnFocus = conversationCollapse;
-    conversationDialog.close();
-  }
-}
-
-conversationCollapse.addEventListener("click", () => {
-  setConversationExpanded(conversationContent.hidden);
-});
 conversationFullscreen.addEventListener("click", () => {
   if (conversationDialog.open) {
     conversationDialog.close();
     return;
   }
-  setConversationExpanded(true);
   conversationReturnFocus = conversationFullscreen;
   conversationDialog.append(conversationPanel);
   conversationFullscreen.textContent = "Exit full screen";
@@ -1877,7 +1861,7 @@ jobsToggle.addEventListener("click", () => {
 jobsTableToggle.addEventListener("click", () => {
   setJobsTableView(jobsTableToggle.getAttribute("aria-pressed") !== "true");
 });
-chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel);
+chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel, sourceEditReviewPanel);
 
 export function openWorkspaceSection(id) {
   if (!document.querySelector("#setup-dialog").hidden) { setDashboardMode("workspace"); }
@@ -1891,9 +1875,6 @@ export function openWorkspaceSection(id) {
   if (id === "details-group") {
     showEmptyDetails = true;
     section.hidden = false;
-  }
-  if (conversationPanel.contains(section)) {
-    setConversationExpanded(true);
   }
   if (workspaceTools.contains(section)) {
     workspaceTools.hidden = false;
@@ -1940,7 +1921,13 @@ document.querySelector("#add-local-repository").addEventListener("click", () => 
   setNavigationExpanded(false);
 });
 document.querySelectorAll("[data-open]").forEach((button) => {
-  button.addEventListener("click", () => openWorkspaceSection(button.dataset.open));
+  button.addEventListener("click", () => {
+    if (button.dataset.open === "chat-view" && approvalCount(activeJob)) {
+      selectJob(activeJob.id);
+      openWorkspaceSection("chat-view");
+      focusPendingApproval();
+    } else { openWorkspaceSection(button.dataset.open); }
+  });
 });
 document.querySelector("#new-conversation").addEventListener("click", () => {
   jobSubmissionError = "";
@@ -1963,14 +1950,36 @@ document.querySelectorAll("[data-suggestion]").forEach((button) => {
     requestInput.focus();
   });
 });
-needsResponse.addEventListener("click", () => {
-  const panel = [runtimePanel, permissionPanel, jobInputPanel].find((element) => !element.hidden);
+function focusPendingApproval() {
+  const panel = [runtimePanel, permissionPanel, sourceEditReviewPanel, workspaceRecoveryPanel, jobInputPanel]
+    .find((element) => !element.hidden);
   if (panel) {
-    openWorkspaceSection("chat-view");
     panel.scrollIntoView({ behavior: "smooth", block: "center" });
     panel.querySelector("button:not([hidden]):not(:disabled), textarea:not([hidden])")?.focus();
   }
+}
+needsResponse.addEventListener("click", () => {
+  openWorkspaceSection("chat-view");
+  focusPendingApproval();
 });
+
+function approvalCount(job) {
+  if (!job) { return 0; }
+  const requests = job.runtimeRequests ?? [];
+  return requests.length + Number(Boolean(job.permissionRequest)) +
+    Number(Boolean(job.sourceEditReview && !requests.some((request) => request.id === job.sourceEditReview.requestId))) +
+    Number(Boolean(job.workspaceReview)) + (job.pendingInputCount ?? 0);
+}
+
+function renderApprovalIndicator(job) {
+  const count = approvalCount(job);
+  for (const id of ["chat-approval-badge", "menu-approval-badge"]) {
+    const badge = document.getElementById(id);
+    badge.hidden = count === 0;
+    badge.textContent = count ? `Approval needed (${count})` : "";
+  }
+  document.title = count ? `(${count}) Approval needed - FixLab` : "FixLab";
+}
 
 function renderRepositoryCatalog() {
   const list = document.querySelector("#repository-list");
@@ -2053,6 +2062,7 @@ function renderConversation(job, isActive) {
   document.querySelector("#conversation-state").hidden = !job;
   const pending = isActive ? job?.runtimeRequests?.[0] : null;
   const waiting = Boolean(pending || (isActive && (job?.permissionRequest ||
+    job?.sourceEditReview || job?.workspaceReview || job?.pendingInputCount ||
     job?.status === "blocked" || job?.status === "failed")));
   document.querySelector("#conversation-state").classList.toggle("waiting", waiting);
   needsResponse.hidden = !waiting;
@@ -2204,7 +2214,7 @@ function renderReadiness(readiness) {
   const authenticationPending = readiness.configurationReady === true && !readiness.profileReady && !hostedReady;
   const apiOnly = readiness.playwrightMode === "api";
   const unitTestsOnly = readiness.unitTestsOnly === true;
-  const noUi = apiOnly || unitTestsOnly;
+  const noUi = apiOnly || unitTestsOnly || readiness.skipLiveTest === true;
   postUiBlocked = noUi || hostedSelected;
   for (const name of ["prestartFrontend", "manualLocalhostTest", "recordPlaywrightVideo", "runAllUiScenarios"]) {
     const input = document.querySelector(`[name="${name}"]`);
@@ -2342,6 +2352,7 @@ function inferActiveStageFromLogs(logs = []) {
 }
 
 function renderJob(job, currentActiveJob = job) {
+  renderApprovalIndicator(currentActiveJob);
   if (job && job.id === currentActiveJob?.id && job.workspace?.jobId === job.id && job.workspace.url) {
     const workspace = new URL(job.workspace.url);
     if (workspace.protocol === "http:" && workspace.hostname === "127.0.0.1" &&
@@ -3692,7 +3703,7 @@ async function refresh() {
       selectedJobId = activeJob?.id ?? null;
     }
     renderRuntime(body.runtime);
-    renderReadiness(body.readiness);
+    renderReadiness({ ...body.readiness, skipLiveTest: body.skipLiveTest });
     const runnerValue = testingRunnerSelect.value;
     const runnerOptions = (body.readiness.testRunners ?? []).filter((runner) => !body.skipLiveTest || runner.framework !== "playwright");
     if (JSON.stringify(runnerOptions) !== testingRunnerSelect.dataset.runners) {
@@ -4342,7 +4353,7 @@ restartJobButton.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jobId: selectedJob.id })
     });
-    selectedJobId = body.restartedJob?.id ?? body.job?.id ?? null;
+    selectedJobId = body.restartedJobId ?? body.restartedJob?.id ?? body.job?.id ?? null;
     jobControlsMessage.textContent = body.queued
       ? "Restarted job added to the waiting queue."
       : "Restarted job is running from intake.";

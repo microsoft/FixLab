@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { assertContainedWorkspace } from "../security/credential-policy.js";
+import { assertContainedWorkspace, assertSafeUrl, containsCredential } from "../security/credential-policy.js";
 
 export function resolveGuidance(repository, profile = {}) {
   const guidance = profile.guidance ?? {};
@@ -39,12 +39,21 @@ export function resolveGuidance(repository, profile = {}) {
       typeof source.url === "string" &&
       typeof source.revision === "string"
     ) {
-      sources.push({
-        kind: "external-guidance",
-        source: source.url,
-        revision: source.revision,
-        approved: source.approved === true
-      });
+      try {
+        const url = assertSafeUrl(source.url);
+        const revision = source.revision.trim();
+        if (!revision || revision.length > 128 || /[\u0000-\u001f\u007f]/u.test(revision) || containsCredential(revision)) {
+          continue;
+        }
+        sources.push({
+          kind: "external-guidance",
+          source: url.toString(),
+          revision,
+          approved: source.approved === true
+        });
+      } catch {
+        continue;
+      }
     }
   }
   return {

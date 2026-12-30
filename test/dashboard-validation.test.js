@@ -90,6 +90,21 @@ function stagedFixture() {
   } };
 }
 
+test("skipping live tests preserves offline gates without executing live phases", async () => {
+  const { repository, profile } = stagedFixture();
+  try {
+    const session = new ValidationSession(repository, profile, "validate-only", { skipLiveTest: true });
+    const initial = session.summary();
+    assert.equal(initial.gates.find((gate) => gate.id === "tests").status, "pending");
+    assert.ok(initial.gates.filter((gate) => gate.liveTestPhase).every((gate) => gate.status === "skipped" && !gate.required));
+    await assert.rejects(session.run("live-synthetic", repository, profile), /explicitly skipped/);
+    const offline = await session.run("tests", repository, profile);
+    assert.equal(offline.status, 0, offline.summary);
+    assert.equal(session.verify().status, "passed");
+    assert.equal(session.summary().fullValidationPassed, false);
+  } finally { rmSync(repository, { recursive: true, force: true }); }
+});
+
 test("staged DEV commands require real ordered runner results and never replay business writes", async () => {
   const { repository, profile, execution } = stagedFixture();
   try {

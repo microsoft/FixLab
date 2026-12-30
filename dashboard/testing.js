@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonicalStatePath, suppliedBrowserOrigins } from "./browser-targets.js";
+import { containsCredential } from "../security/credential-policy.js";
 
 export const MAX_TEST_FILES = 5;
 export const MAX_TEST_FILE_BYTES = 64 * 1024;
@@ -123,13 +124,22 @@ export function configuredTestRunners(profile, repository) {
         command.args.some((arg) => typeof arg !== "string" || arg.length > 500 || /[\r\n\u0000]/u.test(arg))) {
       throw new Error(`runner ${runner.id} requires a command executable and bounded string args`);
     }
+    if (containsCredential(command.args.join(" "))) {
+      throw new Error("runner arguments cannot contain credentials; use protected runtime environment sources");
+    }
     const testPatterns = runner.testPatterns ?? [];
     if (!Array.isArray(testPatterns) || testPatterns.length > 20 ||
         testPatterns.some((pattern) => typeof pattern !== "string" || !pattern || pattern.length > 300 ||
           /[\r\n\u0000]|(?:^|[\\/])\.\.(?:[\\/]|$)|^[\\/]|^[A-Za-z]:/u.test(pattern))) {
       throw new Error(`runner ${runner.id} requires bounded testPatterns`);
     }
-    return { id: runner.id, framework: runner.framework, workingDirectory, command, testPatterns };
+    return {
+      id: runner.id,
+      framework: runner.framework,
+      workingDirectory,
+      command: { executable: command.executable, args: [...command.args] },
+      testPatterns
+    };
   });
 }
 
@@ -203,7 +213,8 @@ export function storeTestingInput(directory, input, policies = {}) {
     writeFileSync(path, policies.pr, { flag: "wx", mode: 0o600 });
     stages.pr = path;
   }
-  return { stages, fileCount: files.length, runnerId: input.runnerId };
+  const hasPrivateInputs = Boolean(input.review || input.instructions || files.length || input.runnerId);
+  return { stages, fileCount: files.length, runnerId: input.runnerId, hasPrivateInputs };
 }
 
 export function testingStageGuidance(input) {

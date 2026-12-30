@@ -17,7 +17,7 @@
       <aside class="repository-sidebar" aria-label="Repository navigation">
         <div class="sidebar-top">
           <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">F</span><span>FixLab<small>Your engineering workspace</small></span></a>
-          <button id="navigation-toggle" type="button" class="secondary" aria-controls="repository-navigation" aria-expanded="false">Menu</button>
+          <button id="navigation-toggle" type="button" class="secondary" aria-controls="repository-navigation" aria-expanded="false">Menu <span id="menu-approval-badge" class="approval-badge" hidden></span></button>
         </div>
         <div id="repository-navigation">
         <button id="new-conversation" class="new-conversation" type="button">+ New conversation</button>
@@ -27,7 +27,7 @@
         <p id="repositories-message" class="sidebar-note" role="status"></p>
         <button id="setup-wizard-open" type="button" class="secondary">Guided setup</button>
         <nav class="workspace-navigation" aria-label="Workspace sections">
-          <button type="button" data-open="chat-view" aria-current="page">Chat</button>
+          <button type="button" data-open="chat-view" aria-current="page">Chat <span id="chat-approval-badge" class="approval-badge" hidden></span></button>
           <button type="button" data-open="queue-panel">Jobs <span id="queue-nav-count">0</span></button>
           <button type="button" data-open="details-group">Run details</button>
           <button type="button" data-open="watcher-group">Watcher jobs</button>
@@ -58,7 +58,6 @@
         <div class="section-heading conversation-heading">
           <h2 id="conversation-title">Conversation</h2>
           <div class="conversation-actions">
-            <button id="conversation-collapse" type="button" class="secondary" aria-controls="conversation-content" aria-expanded="true">Collapse conversation</button>
             <button id="conversation-fullscreen" type="button" class="secondary">Expand conversation to full screen</button>
           </div>
         </div>
@@ -536,7 +535,7 @@
         </div>
         <div id="job-detail-documents">
           <div class="button-row">
-            <button id="job-spec-download" type="button" disabled>Download Word technical spec</button>
+            <button id="job-spec-download" type="button" disabled>Download summary</button>
           </div>
           <p class="guidance">The draft uses recorded requirements and evidence. Missing details require review.</p>
         </div>

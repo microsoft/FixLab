@@ -13,6 +13,8 @@ import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js"
 import { migrateProfile } from "../onboarding/profile-migration.js";
 import { resolveGuidance } from "../integrations/guidance-resolver.js";
 import { publicProviderMetadata, publicSapContext } from "../dashboard/provider-settings.js";
+import { inspectProfileModelPreferences, safeModelText } from "../dashboard/model-preferences.js";
+import { containsCredential } from "../security/credential-policy.js";
 import { planRegression } from "../testing/regression-planner.js";
 import { spawnSync } from "node:child_process";
 
@@ -404,7 +406,7 @@ function validationCommands(repositoryValue) {
 }
 
 function readPersistedJobs(repository) {
-  const gitResult = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+  const gitResult = spawnSync("git", ["rev-parse", "--absolute-git-dir"], {
     cwd: repository,
     encoding: "utf8",
     shell: false
@@ -426,6 +428,51 @@ function readPersistedJobs(repository) {
   } catch {
     return [];
   }
+}
+
+function publicModel(value) {
+  return typeof value === "string" && value.length <= 128 && safeModelText(value) &&
+    !containsCredential(value) ? value : null;
+}
+
+function publicModelPreferences(ai) {
+  if (!ai || typeof ai !== "object" || Array.isArray(ai)) { return null; }
+  let defaultModel = null;
+  try {
+    defaultModel = publicModel(inspectProfileModelPreferences({
+      ai: { defaultModel: ai.defaultModel }
+    }).aiDefaultModel);
+  } catch {}
+  const taskModels = {};
+  const tasks = {
+    sapDevelopment: "aiSapDevelopmentModel",
+    browserValidation: "aiBrowserValidationModel",
+    securityRemediation: "aiSecurityRemediationModel"
+  };
+  if (ai.taskModels && typeof ai.taskModels === "object" && !Array.isArray(ai.taskModels)) {
+    for (const [task, field] of Object.entries(tasks)) {
+      try {
+        const preferences = inspectProfileModelPreferences({
+          ai: { taskModels: { [task]: ai.taskModels[task] } }
+        });
+        const model = publicModel(preferences[field]);
+        if (model) { taskModels[task] = model; }
+      } catch {}
+    }
+  }
+  return { defaultModel, taskModels };
+}
+function publicGuidanceSettings(repository, guidance) {
+  if (!guidance || typeof guidance !== "object" || Array.isArray(guidance)) { return null; }
+  const resolved = resolveGuidance(repository, { guidance });
+  return {
+    discoverLocalInstructions: guidance.discoverLocalInstructions !== false,
+    discoverInstalledSkills: guidance.discoverInstalledSkills !== false,
+    externalSkillSources: resolved.sources
+      .filter((source) => source.kind === "external-guidance")
+      .map(({ source, revision, approved }) => ({ url: source, revision, approved })),
+    allowGenericGuidance: resolved.allowGenericGuidance
+  };
 }
 
 function normalizeIssue(issue) {
@@ -464,6 +511,7 @@ function analyzeImpact(repository, changedPaths) {
       changedPaths.some((changedPath) =>
         paths.some(
           (componentPath) =>
+            componentPath === "." ||
             changedPath === componentPath ||
             changedPath.startsWith(`${componentPath}/`)
         )
@@ -601,13 +649,16 @@ async function toolCall(params = {}) {
         limitations: ["No matching sanitized local job record was found."]
       });
     }
+    const savedModel = publicModel(selected.model);
+    const requestedModel = publicModel(selected.requestedModel) ?? savedModel ?? "default";
+    const effectiveModel = publicModel(selected.effectiveModel) ?? savedModel ?? null;
     if (params.name === "fixlab_get_job_status") {
       return textResult({
         repository: repositoryPath,
         jobId: selected.id,
         status: selected.status,
-        requestedModel: selected.requestedModel ?? "default",
-        effectiveModel: selected.effectiveModel ?? selected.requestedModel ?? "default",
+        requestedModel,
+        effectiveModel,
         stages: selected.stages,
         canResume: false
       });
@@ -620,8 +671,8 @@ async function toolCall(params = {}) {
         selected.testEvidence
           ? [selected.testEvidence]
           : [],
-      requestedModel: selected.requestedModel ?? "default",
-      effectiveModel: selected.effectiveModel ?? selected.requestedModel ?? "default",
+      requestedModel,
+      effectiveModel,
       sapContext: publicSapContext(selected.sapContext),
       limitations: []
     });
@@ -677,8 +728,8 @@ async function toolCall(params = {}) {
       schemaVersion: profile.schemaVersion,
       workspaceType: profile.workspaceType ?? "repository",
       provider: publicProviderMetadata(profile.provider),
-      guidance: profile.guidance ?? null,
-      ai: profile.ai ?? null,
+      guidance: publicGuidanceSettings(repositoryPath, profile.guidance),
+      ai: publicModelPreferences(profile.ai),
       componentCount: profile.components.length,
       components: profile.components,
       environments: profile.environments ?? [],

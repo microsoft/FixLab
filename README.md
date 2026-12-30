@@ -66,10 +66,10 @@ without bundling their code, endpoints or credentials in FixLab.
 
 Open **Jobs** to review a selected job's history and available work-item and
 PR links. **View report** opens the summary and its Word report download.
-Collapse the conversation or expand it to full screen without losing your draft.
+Expand the conversation to full screen without losing your draft.
 When uncommitted changes block a new job branch, **Delete changes and retry**
 offers an exact file list and requires confirmation before deleting or retrying.
-Choose **Open details** on a job for its Word technical-specification draft.
+Choose **Open details** on a job to download its recorded Word summary.
 Missing details need human review; historical logs may no longer be retained.
 
 **Settings → Live-test setup** can suggest local applications and Playwright

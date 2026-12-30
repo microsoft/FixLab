@@ -218,6 +218,21 @@ test("agent rule governance accepts a bounded lifecycle corpus", () => {
   }
 });
 
+test("staged testing and read-only authentication guidance stays aligned", () => {
+  const root = join(testDirectory, "..");
+  for (const entryPoint of [
+    "agents/fixlab.md", "com.github.copilot/agents/fixlab.agent.md",
+    "templates/fixlab-autofix.agent.md", ".github/agents/fixlab-autofix.agent.md",
+    ".github/agents/fixlab.agent.md"
+  ]) {
+    const content = readFileSync(join(root, entryPoint), "utf8").replace(/\s+/gu, " ");
+    assert.match(content, /Load stage-specific review and testing inputs only when entering those stages/, entryPoint);
+    assert.match(content, /Use configured .?testing\.runners.? commands and test patterns/, entryPoint);
+    assert.match(content, /When .?browserAutomation\.enabled.? is false, skip browser startup/, entryPoint);
+    assert.match(content, /Run (?:that helper|sign-in) in a separate subprocess with .?FIXLAB_BROWSER_WRITE_MODE=none.?; never inherit the test executor's business-update grant/, entryPoint);
+  }
+});
+
 test("cross-runtime validation guidance stays aligned", () => {
   const root = join(testDirectory, "..");
   const runtimeEntryPoints = [
