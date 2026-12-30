@@ -3689,7 +3689,7 @@ async function refresh() {
       renderRepositoryCatalog();
     }
     activeJob = body.job;
-    updateSapJobs([body.job, ...body.queue, ...(body.history ?? [])]);
+    updateSapJobs([body.job, ...body.queue, ...(body.held ?? []), ...(body.history ?? [])]);
     if (currentJobDialog.open) {
       selectedJobId = activeJob?.id ?? null;
     }
@@ -5533,7 +5533,7 @@ function startSapJob(context) {
   updateSapJobFields();
   for (const [id, value] of [
     ["sap-system", context.system], ["sap-client", context.client],
-    ["sap-package", context.package], ["sap-object", context.objectRef]
+    ["sap-package", context.package], ["sap-object", context.objectRef], ["sap-transport", ""]
   ]) {
     document.querySelector(`#${id}`).value = value ?? "";
   }
@@ -5590,6 +5590,8 @@ function updateSapJobFields() {
   sapContextGrid.hidden = !sapTarget;
   sapTaskOption.hidden = !sapTarget;
   sapTaskOption.disabled = !sapTarget;
+  // SAP jobs cannot write repository source; a disabled box is left out of the submission.
+  document.querySelector('[name="routineFileAccess"]').disabled = sapTarget;
   if (!sapTarget && taskTypeSelect.value === "sapDevelopment") {
     taskTypeSelect.value = "";
   }

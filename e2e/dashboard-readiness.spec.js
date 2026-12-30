@@ -4232,6 +4232,7 @@ for (const workspaceType of ["repository", "connected-system"]) {
     await page.getByRole("navigation", { name: "SAP packages" }).getByRole("button", { name: "ZSALES" }).click();
     await expect(page.locator("#job-target")).toHaveValue("sap");
     await expect(page.locator("#sap-package")).toHaveValue("ZSALES");
+    await expect(page.locator('[name="routineFileAccess"]')).toBeDisabled();
     await page.locator("#run-options > summary").click();
     await expect(page.locator("#job-target-field")).toBeVisible();
     const repositoryOption = page.locator('#job-target option[value="repository"]');
