@@ -51,6 +51,8 @@ test("issue plans execute a real browser repro before and after the local fixtur
 });
 
 test("linked frontend opening confirms its separate owner, rejects stale review and starts no job", async ({ page }) => {
+  // Two real dashboards and Git start here, which can exceed the default timeout on a loaded machine.
+  test.setTimeout(90000);
   const directory = mkdtempSync(join(tmpdir(), "fixlab-linked-browser-"));
   const source = join(directory, "api");
   const target = join(directory, "web");

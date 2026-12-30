@@ -96,6 +96,9 @@ export function updateLiveConfiguration(profile, input, repository, containedPat
   const healthUrl = localUrl(input.healthUrl);
   if (typeof input.authRequired !== "boolean") { throw new Error("Select whether authentication is required"); }
   const browser = profile.browserAutomation ?? {};
+  if (input.mode === "api" && browser.targets !== undefined) {
+    throw new Error("API mode cannot be used while hosted browser targets are configured. Remove browserAutomation.targets from the repository profile first.");
+  }
   const authentication = { ...(browser.authentication ?? {}), required: input.authRequired };
   if (input.authRequired) {
     authentication.command = safeCommand(input.authCommand, "Sign-in command");

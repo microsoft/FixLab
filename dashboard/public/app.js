@@ -1478,6 +1478,7 @@ const playwrightCheck = document.querySelector("#playwright-check");
 const playwrightConnect = document.querySelector("#playwright-connect");
 const playwrightTarget = document.querySelector("#playwright-target");
 let selectedAuthenticationReady = false;
+let playwrightTargetChosen = false;
 const frontendStatusBadge = document.querySelector("#frontend-status");
 const frontendGuidance = document.querySelector("#frontend-guidance");
 const frontendStart = document.querySelector("#frontend-start");
@@ -4156,7 +4157,9 @@ form.addEventListener("submit", async (event) => {
           ? authenticationSelection().targetEnvironment : data.get("targetEnvironment"),
         baseBranch: data.get("baseBranch") || "",
         ...(data.get("mode") === "playwright-only"
-          ? { browserTarget: playwrightTarget.value } : {}),
+          ? { browserTarget: playwrightTarget.value,
+            ...(!playwrightTargetChosen && playwrightTarget.value === "local" ? { browserTargetDefaulted: true } : {}) }
+          : {}),
         testMutationMode: data.get("testMutationMode") ?? "",
         allowPostRequests: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
         postWriteApprovalConfirmed: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
@@ -4660,6 +4663,7 @@ approvePullRequestButton.addEventListener("click", async () => {
 
 playwrightCheck.addEventListener("click", refreshPlaywrightStatus);
 playwrightTarget.addEventListener("change", () => {
+  playwrightTargetChosen = true;
   selectedAuthenticationReady = false;
   if (repositoryReadiness) { renderReadiness(repositoryReadiness); }
   void refreshPlaywrightStatus();

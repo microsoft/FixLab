@@ -2015,6 +2015,20 @@ function hash(value) {
   return createHash("sha256").update(value).digest("hex");
 }
 
+// server.close() waits indefinitely on a browser connection that never completes a request.
+async function closeServer(server, graceMs = 3_000) {
+  if (!server.listening) { return; }
+  const force = setTimeout(() => server.closeAllConnections(), graceMs);
+  try {
+    await new Promise((resolveClose, reject) => {
+      server.close(error => error ? reject(error) : resolveClose());
+      server.closeIdleConnections();
+    });
+  } finally {
+    clearTimeout(force);
+  }
+}
+
 function runGit(repository, args) {
   const result = spawnSync("git", args, {
     cwd: repository,
@@ -4655,7 +4669,7 @@ export function createSetupOnlyDashboardServer({
         try { await workspace.ready; } finally { await workspace.dashboard.close(); }
       }));
       workspaceServers.clear();
-      if (server.listening) { await new Promise((resolveClose, reject) => server.close(error => error ? reject(error) : resolveClose())); }
+      await closeServer(server);
       const failures = results.filter(result => result.status === "rejected").map(result => result.reason);
       if (failures.length) { throw new AggregateError(failures, "One or more owned workspaces could not be closed."); }
     }
@@ -9461,7 +9475,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           selectedModel = selected.model;
           modelTaskType = body.taskType ?? "";
         } else {
-          selectedModel = validateCopilotModel(body.model ?? defaultModel, runtime);
+          selectedModel = validateCopilotModel((restartSource ? restartSource.model || undefined : body.model) ?? defaultModel, runtime);
         }
       } catch (error) {
         sendJson(response, 400, { error: safeRuntimeText(error.message, 1000)
@@ -9580,11 +9594,16 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           allowedEnvironments
         );
         let targetId = body.browserTarget;
-        if ((targetId === undefined || targetId === "") && body.mode === "playwright-only") {
-          browserTargetTexts = [requestText, testingInput.instructions, ...testingInput.files.map((file) =>
+        // The form preselects "local"; an approved site named by the supplied tests still wins over that default.
+        const defaultedLocal = targetId === "local" && body.browserTargetDefaulted === true;
+        if ((targetId === undefined || targetId === "" || defaultedLocal) && body.mode === "playwright-only") {
+          const texts = [requestText, testingInput.instructions, ...testingInput.files.map((file) =>
             file.content ?? readFileSync(resolve(resolvedRepository, file.path), "utf8"))];
-          const matched = matchSuppliedBrowserTarget(repositoryProfile, browserTargetTexts, resolvedRepository);
-          targetId = matched?.id;
+          const matched = matchSuppliedBrowserTarget(repositoryProfile, texts, resolvedRepository);
+          if (matched || !defaultedLocal) {
+            browserTargetTexts = texts;
+            targetId = matched?.id;
+          }
           if (matched && !targetEnvironment) { targetEnvironment = matched.environment; }
         }
         if (targetId && targetId !== "local" && !targetEnvironment) {
@@ -9646,6 +9665,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           if (requestedUrls.some(url => !safeRuntimeText(url.href, 3000))) {
             throw new Error("Hosted browser request URLs must not contain credentials or private authentication data.");
           }
+          // Work item and repository links (for example the Source line of an imported test case) are not application sites.
+          requestedUrls = requestedUrls.filter(url => url.username || url.password ||
+            !/^(?:dev\.azure\.com|github\.com|[a-z0-9-]+\.visualstudio\.com)$/u.test(url.hostname));
           if (!hostedTarget && requestedUrls.some(url =>
             !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
             throw new Error("The requested hosted URL is not a profile-approved browserTarget. Select an explicit target; localhost fallback is not allowed.");
@@ -10625,16 +10647,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (!retainedDirectories.has(directory)) { await attempt(() => removeArtifactDirectory(directory)); }
       }
       artifactDirectories.clear();
-      await attempt(async () => {
-        server.closeIdleConnections?.();
-        await new Promise((resolveClose, reject) => {
-          if (!server.listening) {
-            resolveClose();
-            return;
-          }
-          server.close((error) => (error ? reject(error) : resolveClose()));
-        });
-      });
+      await attempt(() => closeServer(server));
       await attempt(() => sessions.unregister());
       if (failures.length) {
         throw new AggregateError(failures, "FixLab shutdown could not complete every owned cleanup step");

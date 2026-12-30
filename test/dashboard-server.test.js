@@ -15,7 +15,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { createServer as createHttpServer, request as createHttpRequest } from "node:http";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -537,6 +537,17 @@ test("model preference real admission rejects stale and unavailable catalogs and
     assert.equal(legacy.response.status, 202, JSON.stringify(legacy.body));
     assert.equal(defaultPreference.response.status, 202, JSON.stringify(defaultPreference.body));
     assert.equal(discoveries, beforeLegacy, "Legacy and default selections must not discover models.");
+    await postJson(url, "/api/job/stop", { jobId: legacy.body.job.id });
+    let stopped = false;
+    for (let attempt = 0; attempt < 100 && !stopped; attempt += 1) {
+      stopped = (await jsonRequest(url, "/api/status")).body.history
+        .some((job) => job.id === legacy.body.job.id && job.status === "cancelled");
+      if (!stopped) { await new Promise((resolve) => setTimeout(resolve, 10)); }
+    }
+    assert.equal(stopped, true);
+    const legacyRestart = await postJson(url, "/api/jobs/restart", { jobId: legacy.body.job.id });
+    assert.equal(legacyRestart.response.status, 202, JSON.stringify(legacyRestart.body));
+    assert.equal(legacyRestart.body.job.model, "legacy-model");
   } finally {
     releaseDiscovery?.();
     await dashboard.close();
@@ -3693,6 +3704,25 @@ function commitFixture(repository, path = ".github/fixlab") {
 }
 
 const committedFixtures = new Set();
+
+test("dashboard shutdown does not wait on a browser connection with no complete request", async () => {
+  const repository = createRepository();
+  const { dashboard, url } = await startDashboard(repository, () => ({ completion: new Promise(() => {}), terminate() {} }));
+  const socket = connect(Number(new URL(url).port), "127.0.0.1").on("error", () => {});
+  try {
+    await once(socket, "connect");
+    socket.write("GET / HTTP/1.1\r\n");
+    await new Promise((resolve) => setTimeout(resolve, 200)); // Let the server read it.
+    let timer;
+    const outcome = await Promise.race([dashboard.close().then(() => "closed"),
+      new Promise((resolve) => { timer = setTimeout(resolve, 10_000, "still open"); })]);
+    clearTimeout(timer);
+    assert.equal(outcome, "closed");
+  } finally {
+    socket.destroy();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
 
 async function startDashboard(
   repository,
@@ -7556,7 +7586,8 @@ test("hosted browser-only jobs pin the requested deployed target and deny writes
     const accepted = await jsonRequest(url, "/api/jobs", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ request: "Run browser-only read-only validation against https://portal.dev.example.test/items?q=1.",
-        mode: "playwright-only" }) });
+        mode: "playwright-only", browserTarget: "local", browserTargetDefaulted: true,
+        testing: { instructions: "Source: https://dev.azure.com/synthetic/project/_workitems/edit/7" } }) });
     assert.equal(accepted.response.status, 202, accepted.body.error);
     assert.equal(accepted.body.job.browserTarget, "hosted-dev");
     assert.equal(accepted.body.job.targetEnvironment, "dev");

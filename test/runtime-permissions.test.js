@@ -40,13 +40,15 @@ test("credential policy redacts JSON and rejects URL userinfo and sensitive comm
     testCommand: "npm test", port: 3000, healthUrl: "http://127.0.0.1:3000", authRequired: false
   };
   assert.throws(() => updateLiveConfiguration({}, input, tmpdir(), (root) => root), /without credentials/);
+  assert.throws(() => updateLiveConfiguration({ browserAutomation: { targets: {} } },
+    { ...input, mode: "api", appCommand: "npm start" }, tmpdir(), (root) => root), /hosted browser targets/);
 });
 
 test("credential formats and authentication schemes are detected and fully redacted", () => {
   const personalAccessToken = "ghp_" + "a".repeat(36);
   const apiKey = "AIza" + "B".repeat(35);
   const bearer = "synthetic-bearer-value-123456";
-  for (const credential of [personalAccessToken, apiKey]) {
+  for (const credential of [personalAccessToken, apiKey, "github_pat_" + "c".repeat(22) + "_" + "d".repeat(59)]) {
     assert.equal(containsCredential(credential), true);
     assert.doesNotMatch(redactCredentials(credential), new RegExp(credential, "u"));
   }

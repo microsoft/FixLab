@@ -5,7 +5,7 @@ const credentialPatterns = [
   /\b(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b["']?\s*(?:=|:)\s*(?:["'][^"']*["']|[^\s]+)/gi,
   /(--(?:password|passwd|secret|access[-_]?token|refresh[-_]?token|token|authorization|bearer|cookie|client[-_]?secret|api[-_]?key)(?:=|\s+))(?:'[^']*'|"[^"]*"|\S+)/gi,
   /https?:\/\/[^\s/@]+@/gi,
-  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/gi
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/gi
 ];
 
 
