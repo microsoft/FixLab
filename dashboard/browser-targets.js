@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
+import { assertSafeUrl } from "../security/credential-policy.js";
 export { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
 
 export function canonicalBrowserStatePath(path, workingDirectory) {
@@ -231,9 +232,7 @@ export function suppliedBrowserOrigins(texts) {
         if (!(error instanceof TypeError)) { throw error; }
         continue;
       }
-      if (url.username || url.password) {
-        throw new Error("Supplied test URLs must not contain credentials.");
-      }
+      assertSafeUrl(url.href);
       origins.add(url.origin);
     }
   }

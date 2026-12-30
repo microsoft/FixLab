@@ -41,6 +41,7 @@ import {
   createProcessCompletion,
   terminateOwnedExecutor,
   recoverInterruptedDashboardJob,
+  retainedUsage,
   requiresFreshRetry,
   resolveContainedPath,
   FIXLAB_STAGES,
@@ -63,7 +64,7 @@ import {
   normalizeTestingInput
 } from "../dashboard/testing.js";
 import { removeArtifactDirectory, resolveArtifactRoot, storeScreenshots } from "../dashboard/intake.js";
-import { configuredBrowserTargets, configuredBrowserWriteScopes, selectedBrowserTarget, updateBrowserSettings } from "../dashboard/browser-targets.js";
+import { configuredBrowserTargets, configuredBrowserWriteScopes, selectedBrowserTarget, suppliedBrowserOrigins, updateBrowserSettings } from "../dashboard/browser-targets.js";
 import { jobSummarySections, summaryText } from "../dashboard/public/job-summary.js";
 import { createJobWordDocument, relatedJobLinks, safeJobLink } from "../dashboard/public/office-documents.js";
 import { createExecutorLease } from "../dashboard/executor-lease.js";
@@ -7550,6 +7551,14 @@ test("hosted browser targets preserve local defaults and reject unsafe configura
   assert.throws(() => configuredBrowserTargets(malformed), /array of strings/);
 });
 
+test("supplied test URLs reject credentials in queries and fragments", () => {
+  for (const url of ["https://example.test/?access_token=synthetic", "https://example.test/#id_token=synthetic",
+    "https://user:password@example.test/"]) {
+    assert.throws(() => suppliedBrowserOrigins([url]), /credential-bearing/u);
+  }
+  assert.deepEqual([...suppliedBrowserOrigins(["https://example.test/#/items?view=all"])], ["https://example.test"]);
+});
+
 test("hosted browser targets reject escaping state ancestors before missing files are created", () => {
   const repository = createRepository();
   const workingDirectory = join(repository, "browser");
@@ -7630,6 +7639,16 @@ test("hosted browser-only jobs pin the requested deployed target and deny writes
     ]) {
       const denied = await postJson(url, "/api/jobs", { request: "Validate the supplied browser test.", mode: "playwright-only", testing });
       assert.equal(denied.response.status, 400);
+    }
+    for (const selection of [{}, { browserTarget: "local" }, { browserTarget: "hosted-dev", targetEnvironment: "dev" }]) {
+      for (const suffix of ["?access_token=synthetic", "#id_token=synthetic"]) {
+        const denied = await postJson(url, "/api/jobs", {
+          request: "Validate the supplied browser test.", mode: "playwright-only", ...selection,
+          testing: { instructions: `Visit https://portal.dev.example.test/${suffix}` }
+        });
+        assert.equal(denied.response.status, 400);
+        assert.match(denied.body.error, /credential-bearing/u);
+      }
     }
     const accepted = await jsonRequest(url, "/api/jobs", { method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -10939,6 +10958,13 @@ test("dashboard dismisses a blocked job and continues the queue", async () => {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
   }
+});
+
+test("legacy token counters remain reported without inventing unknown usage", () => {
+  assert.equal(retainedUsage({ inputTokens: 10 }).reported, true);
+  assert.equal(retainedUsage({ outputTokens: 1, reported: false }).reported, false);
+  assert.equal(retainedUsage({ inputTokens: 0 }).reported, false);
+  assert.equal(retainedUsage({ reported: true }).reported, true);
 });
 
 test("dashboard restores private job summaries and PR readiness after restart", async () => {
@@ -14618,6 +14644,40 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
   } finally {
     rmSync(repository, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("dashboard live-test policy is applied to job preflight", async () => {
+  for (const [dashboardSkip, profileDisabled, expected] of [[true, false, true], [false, true, true], [false, false, false]]) {
+    const repository = createGitRepository();
+    const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+    const profile = validProfile();
+    profile.applications.backend = {
+      workingDirectory: ".", command: "dotnet run", port: 5001, healthUrl: "http://127.0.0.1:5001"
+    };
+    profile.testing = { runners: [
+      { id: "unit", framework: "node", workingDirectory: ".", command: { executable: "node", args: ["--test"] }, testPatterns: ["*.test.cjs"] }
+    ] };
+    if (profileDisabled) { profile.browserAutomation.enabled = false; }
+    writeFileSync(profilePath, JSON.stringify(profile));
+    let preflightOptions;
+    const { dashboard, url } = await startDashboard(repository,
+      () => ({ completion: Promise.resolve({ code: 0 }), terminate() {} }), undefined,
+      { skipLiveTest: dashboardSkip, preflight: (options) => {
+        preflightOptions = options;
+        return runJobPreflight({ ...options, resolve: (tool) => tool !== "dotnet" });
+      } });
+    try {
+      const started = await postJson(url, "/api/jobs", {
+        request: "Validate the change.", mode: "validate-only"
+      });
+      assert.equal(started.response.status, expected ? 202 : 400, JSON.stringify(started.body));
+      assert.equal(preflightOptions.skipLiveTests, expected);
+      if (!expected) { assert.match(started.body.error, /dotnet/u); }
+    } finally {
+      await dashboard.close();
+      rmSync(repository, { recursive: true, force: true });
+    }
   }
 });
 

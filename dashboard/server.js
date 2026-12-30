@@ -60,6 +60,7 @@ import {
   configuredBrowserWriteScopes,
   matchSuppliedBrowserTarget,
   selectedBrowserTarget,
+  suppliedBrowserOrigins,
   updateBrowserSettings
 } from "./browser-targets.js";
 import { formatPreflightFailure } from "./preflight.js";
@@ -2155,7 +2156,7 @@ function writeMetrics(path, records) {
   renameSync(temporaryPath, path);
 }
 
-function retainedUsage(value) {
+export function retainedUsage(value) {
   const counters = Object.fromEntries(
     ["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"]
       .map((key) => [key, key === "cacheWriteTokens" ? value?.[key] ?? null : value?.[key] ?? 0])
@@ -2165,7 +2166,8 @@ function retainedUsage(value) {
   }
   return {
     ...counters,
-    reported: value?.reported === true,
+    reported: value?.reported === true ||
+      (value?.reported === undefined && Object.values(counters).some((count) => count > 0)),
     cacheReusePercent: counters.inputTokens > 0
       ? Math.round(counters.cachedInputTokens / counters.inputTokens * 1000) / 10
       : 0
@@ -9645,7 +9647,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
       const preflightIssues = preflight
         ? preflight({ repository: resolvedRepository, profile: repositoryProfile, mode: body.mode,
-          deferValidation, skipLiveTests, useDeployedBackend })
+          deferValidation, skipLiveTests: skipLiveTests || skipLiveTest || repositoryProfile.browserAutomation?.enabled === false,
+          useDeployedBackend })
         : [];
       if (preflightIssues.length > 0 && body.mode !== "fix-and-validate") {
         sendJson(response, 400, {
@@ -9667,14 +9670,17 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         let targetId = body.browserTarget;
         // The form preselects "local"; an approved site named by the supplied tests still wins over that default.
         const defaultedLocal = targetId === "local" && body.browserTargetDefaulted === true;
-        if ((targetId === undefined || targetId === "" || defaultedLocal) && body.mode === "playwright-only") {
+        if (body.mode === "playwright-only") {
           const texts = [requestText, testingInput.instructions, ...testingInput.files.map((file) =>
             file.content ?? readFileSync(resolve(resolvedRepository, file.path), "utf8"))];
-          const matched = matchSuppliedBrowserTarget(repositoryProfile, texts, resolvedRepository);
-          // Keep the texts even without a match so an unapproved site is still rejected below.
-          browserTargetTexts = texts;
-          if (matched || !defaultedLocal) { targetId = matched?.id; }
-          if (matched && !targetEnvironment) { targetEnvironment = matched.environment; }
+          suppliedBrowserOrigins(texts);
+          if (targetId === undefined || targetId === "" || defaultedLocal) {
+            const matched = matchSuppliedBrowserTarget(repositoryProfile, texts, resolvedRepository);
+            // Keep the texts even without a match so an unapproved site is still rejected below.
+            browserTargetTexts = texts;
+            if (matched || !defaultedLocal) { targetId = matched?.id; }
+            if (matched && !targetEnvironment) { targetEnvironment = matched.environment; }
+          }
         }
         if (targetId && targetId !== "local" && !targetEnvironment) {
           targetEnvironment = configuredBrowserTargets(repositoryProfile, resolvedRepository)[targetId]?.environment ?? "";
