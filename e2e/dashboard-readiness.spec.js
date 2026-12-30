@@ -564,7 +564,8 @@ test("editing from an isolated checkout follows the same job and recovers watche
     await openWorkflowControls(page, address.url);
     await page.getByLabel("Bug or required enhancement").fill("Fix this synthetic workflow in its owned checkout.");
     await page.getByRole("button", { name: "Start job", exact: true }).click();
-    await page.waitForURL(url => url.origin !== new URL(address.url).origin, { timeout: 30000 });
+    // waitForURL can report an aborted frame while the page moves to the owned checkout.
+    await expect.poll(() => new URL(page.url()).origin, { timeout: 30000 }).not.toBe(new URL(address.url).origin);
     expect(workspaces.size).toBe(1);
     const owned = await [...workspaces.values()][0].ready;
     await expect(page).toHaveURL(`${owned.url}/`);

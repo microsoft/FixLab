@@ -5112,7 +5112,10 @@ export function createDashboardServer({
   }
 
   function isForeignLiveJob(job) {
-    return ["active", "queued"].includes(job.placement) && (job.runtime ?? (job.model ? "copilot" : "")) !== runtime;
+    const owner = job.runtime ?? (job.model ? "copilot" : "");
+    // Pre-upgrade snapshots have no placement; keep those with a known owner.
+    const live = job.placement === undefined ? Boolean(owner) : ["active", "queued"].includes(job.placement);
+    return live && owner !== runtime;
   }
 
   function persistDashboardState() {

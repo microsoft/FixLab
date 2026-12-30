@@ -35,6 +35,13 @@ export function containsCredential(value) {
   });
 }
 
+// Only recognizable token formats, so ordinary test code that names a password or token still passes.
+export function containsCredentialToken(value) {
+  const pattern = credentialPatterns.at(-1);
+  pattern.lastIndex = 0;
+  return pattern.test(value);
+}
+
 export function assertSafeUrl(value) {
   if (typeof value !== "string" || value.trim() === "") {
     throw new Error("URL is required");

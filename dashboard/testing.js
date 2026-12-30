@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonicalStatePath, suppliedBrowserOrigins } from "./browser-targets.js";
-import { containsCredential } from "../security/credential-policy.js";
+import { containsCredential, containsCredentialToken } from "../security/credential-policy.js";
 
 export const MAX_TEST_FILES = 5;
 export const MAX_TEST_FILE_BYTES = 64 * 1024;
@@ -15,7 +15,7 @@ function boundedText(value, label, maximum = 4000) {
   if (typeof value !== "string" || value.length > maximum || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value)) {
     throw new Error(`${label} must be text of at most ${maximum} characters without control characters`);
   }
-  if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/-]{16,}/iu.test(value)) {
+  if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/-]{16,}/iu.test(value) || containsCredentialToken(value)) {
     throw new Error(`${label} contains potentially sensitive authentication data; remove it before submitting`);
   }
   suppliedBrowserOrigins([value]);

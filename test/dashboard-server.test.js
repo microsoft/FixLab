@@ -14518,6 +14518,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ name: "fixture.json", content: "x".repeat(65537) }],
       [{ name: "storage-state.json", content: "{}" }],
       [{ name: "cases.txt", content: "Bearer abcdefghijklmnopqrstuvwxyz" }],
+      [{ name: "cases.txt", content: `ghp_${"a".repeat(36)}` }],
       [{ name: "script.exe", content: "not text" }],
       Array.from({ length: 6 }, () => ({ name: "cases.txt", content: "case" }))
     ]) {
