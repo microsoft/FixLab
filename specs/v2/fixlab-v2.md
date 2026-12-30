@@ -453,7 +453,7 @@ Every execution attempt shall have an immutable identity and isolated evidence:
 {
   "jobId": "job-001",
   "attemptId": "attempt-002",
-  "repositoryId": "fmdm",
+  "repositoryId": "sample-app",
   "commitSha": "verified-source-revision",
   "environment": "SIT",
   "targetId": "approved-sit-target",
@@ -771,7 +771,7 @@ FixLab V2 is ready when:
 - regression testing covers verified dependent components;
 - every result is associated with the correct execution attempt and
   environment;
-- FMDM, ADO watcher, IcM and S360 workflows remain functional;
+- Pilot application, ADO watcher, IcM and S360 workflows remain functional;
 - installation and backward compatibility are verified; and
 - GitHub Copilot and M365 consume the same bounded capabilities where
   supported.
