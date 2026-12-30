@@ -278,7 +278,9 @@ checks do not intercept all agent tools or enforce external PR permissions.
 Set the optional boolean `requiresLiveIntegration: true` for other commands
 that genuinely require live services, such as backend health/Key Vault checks.
 Use `requiresLiveIntegration: false` to retain a live-stage offline check as
-draft-blocking. Local builds, type-checks and unit tests remain local gates;
+draft-blocking. When live tests are skipped, explicitly offline `local-stack`
+and `live-test` gates remain required and runnable. Local builds, type-checks
+and unit tests remain local gates;
 do not relabel them to bypass failures. This classification affects only
 eligible draft publication: all applicable gates keep their outcomes and
 remain required for full validation. Missing or stale local evidence blocks

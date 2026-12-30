@@ -14604,6 +14604,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
     profile.browserAutomation.authentication.statusPaths = ["sessions/dev/session.json", "sessions/profile"];
     symlinkSync(join(repository, "sessions"), join(repository, "session-alias"), process.platform === "win32" ? "junction" : "dir");
     writeFileSync(join(repository, "bearer.txt"), "Bearer abcdefghijklmnopqrstuvwxyz");
+    writeFileSync(join(repository, "basic.txt"), "Authorization: Basic dXNlcjpwYXNz");
     writeFileSync(join(repository, "invalid.txt"), Buffer.from([0xc3, 0x28]));
     writeFileSync(join(repository, "binary.txt"), "case\u0000data");
     writeFileSync(join(repository, "url.txt"), "https://user:password@app.example.test");
@@ -14618,6 +14619,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ path: "sessions/profile/session.json" }],
       [{ path: "session-alias/dev/session.json" }],
       [{ path: "bearer.txt" }],
+      [{ path: "basic.txt" }],
       [{ path: "invalid.txt" }],
       [{ path: "binary.txt" }],
       [{ path: "url.txt" }],
@@ -14627,12 +14629,19 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ name: "fixture.json", content: "x".repeat(65537) }],
       [{ name: "storage-state.json", content: "{}" }],
       [{ name: "cases.txt", content: "Bearer abcdefghijklmnopqrstuvwxyz" }],
+      [{ name: "cases.txt", content: "Authorization: Basic dXNlcjpwYXNz" }],
       [{ name: "cases.txt", content: `ghp_${"a".repeat(36)}` }],
       [{ name: "script.exe", content: "not text" }],
       Array.from({ length: 6 }, () => ({ name: "cases.txt", content: "case" }))
     ]) {
       assert.throws(() => normalizeTestingInput({ files }, repository, profile));
     }
+    for (const field of ["review", "instructions"]) {
+      assert.throws(() => normalizeTestingInput({ [field]: "Authorization: Basic dXNlcjpwYXNz" }, repository, profile));
+    }
+    assert.throws(() => normalizeTestingInput({ instructions: "Basic YTpi" }, repository, profile));
+    assert.equal(normalizeTestingInput({ instructions: "Verify Basic authentication is available." }, repository, profile).instructions,
+      "Verify Basic authentication is available.");
     assert.equal(normalizeTestingInput({ files: [{ name: "fixture.json", content: '{"cookies":"synthetic"}' }] }, repository, profile).files.length, 1);
     const { dashboard, url } = await startDashboard(repository, () => {
       assert.fail("invalid inputs must not launch the executor");

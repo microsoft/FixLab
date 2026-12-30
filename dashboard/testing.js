@@ -11,11 +11,19 @@ const extensions = new Set([
 ]);
 const frameworks = new Set(["playwright", "node", "dotnet", "pytest", "command"]);
 
+function containsBasicAuthorization(value) {
+  for (const match of value.matchAll(/\bBasic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])/giu)) {
+    if (Buffer.from(match[1], "base64").includes(0x3a)) { return true; }
+  }
+  return false;
+}
+
 function boundedText(value, label, maximum = 4000) {
   if (typeof value !== "string" || value.length > maximum || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/u.test(value)) {
     throw new Error(`${label} must be text of at most ${maximum} characters without control characters`);
   }
-  if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/-]{16,}/iu.test(value) || containsCredentialToken(value)) {
+  if (/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._~+/-]{16,}/iu.test(value) ||
+      containsBasicAuthorization(value) || containsCredentialToken(value)) {
     throw new Error(`${label} contains potentially sensitive authentication data; remove it before submitting`);
   }
   suppliedBrowserOrigins([value]);

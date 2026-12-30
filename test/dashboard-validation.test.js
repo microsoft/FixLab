@@ -93,9 +93,22 @@ function stagedFixture() {
 test("skipping live tests preserves offline gates without executing live phases", async () => {
   const { repository, profile } = stagedFixture();
   try {
+    profile.validation.gates.push(
+      { ...profile.validation.gates[0], id: "local-offline", stage: "local-stack", requiresLiveIntegration: false },
+      { ...profile.validation.gates[0], id: "live-offline", stage: "live-test", requiresLiveIntegration: false },
+      { ...profile.validation.gates[0], id: "local-default", stage: "local-stack" }
+    );
+    writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
     const session = new ValidationSession(repository, profile, "validate-only", { skipLiveTest: true });
     const initial = session.summary();
     assert.equal(initial.gates.find((gate) => gate.id === "tests").status, "pending");
+    for (const id of ["local-offline", "live-offline"]) {
+      const gate = initial.gates.find((item) => item.id === id);
+      assert.equal(gate.status, "pending");
+      assert.equal(gate.required, true);
+      assert.equal((await session.run(id, repository, profile)).status, 0);
+    }
+    assert.equal(initial.gates.find((gate) => gate.id === "local-default").status, "skipped");
     assert.ok(initial.gates.filter((gate) => gate.liveTestPhase).every((gate) => gate.status === "skipped" && !gate.required));
     await assert.rejects(session.run("live-synthetic", repository, profile), /explicitly skipped/);
     const offline = await session.run("tests", repository, profile);

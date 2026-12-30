@@ -64,6 +64,16 @@ test("credential formats and authentication schemes are detected and fully redac
   const redacted = redactCredentials("Authorization: Bearer " + bearer + "; Bearer " + bearer);
   assert.doesNotMatch(redacted, new RegExp(bearer, "u"));
   assert.equal(redacted, "[REDACTED]; [REDACTED]");
+  for (const scheme of ["Negotiate", "NTLM"]) {
+    const header = `Authorization: ${scheme} synthetic-ticket\nNext: retained`;
+    assert.equal(containsCredential(header), true);
+    assert.equal(redactCredentials(header), "[REDACTED]\nNext: retained");
+  }
+  for (const name of ["Cookie", "Set-Cookie"]) {
+    const header = `${name}: theme=light; session=synthetic-session-value\nNext: retained`;
+    assert.equal(containsCredential(header), true);
+    assert.equal(redactCredentials(header), "[REDACTED]\nNext: retained");
+  }
 });
 
 test("quoted passwords, database URLs and fragment tokens are treated as credentials", () => {

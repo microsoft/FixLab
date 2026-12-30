@@ -208,6 +208,7 @@ export function validationGates(profile, mode) {
       reuse: gate.reuse === true && reusableValidationCommand(gate.command, gate.args),
       required: gate.required === true,
       requiresLiveIntegration: gate.requiresLiveIntegration ?? (gate.stage === "live-test"),
+      skipWhenLiveTestsSkipped: gate.requiresLiveIntegration ?? ["local-stack", "live-test"].includes(gate.stage),
       kind: gate.kind ?? (/^(?:test|test:|--test)/.test(gate.args[0] === "run" ? gate.args[1] ?? "" : gate.args[0] ?? "")
         ? "tests" : gate.args.includes("build") ? "builds" : "checks"),
       stage: gate.stage ?? "review",
@@ -335,7 +336,7 @@ export class ValidationSession {
   }
 
   skipsLiveGate(gate) {
-    return this.skipLiveTest && (gate.requiresLiveIntegration || ["local-stack", "live-test"].includes(gate.stage));
+    return this.skipLiveTest && gate.skipWhenLiveTestsSkipped;
   }
 
   required(gate, scope) {
