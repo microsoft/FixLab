@@ -1097,6 +1097,21 @@ pre {
   color: #6b618a;
 }
 
+#sap-navigation ul {
+  list-style: none;
+  margin: 0;
+  padding-left: .75rem;
+}
+
+.sap-tree-node {
+  width: 100%;
+  padding: .2rem .4rem;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
 .repository-link {
   display: block;
   overflow-wrap: anywhere;

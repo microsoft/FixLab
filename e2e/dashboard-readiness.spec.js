@@ -4207,6 +4207,7 @@ test("unavailable discovery preserves the configured model and reports provider 
   await expect(page.locator("#task-type")).toBeDisabled();
   await expect(page.locator("#provider-capabilities-status")).toContainText("Connected-system execution is not available");
   await expect(page.locator("#job-target-field")).toBeHidden();
+  await expect(page.locator("#sap-navigation")).toBeHidden();
 });
 
 test("provider status does not imply operations when none are available", async ({ page }) => {
@@ -4224,9 +4225,13 @@ for (const workspaceType of ["repository", "connected-system"]) {
   test(`${workspaceType} workspace honors SAP provider capability`, async ({ page }) => {
     await mockChatWorkspace(page);
     await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
-      workspaceType, provider: { type: "sap" }, sapAvailable: true, operations: ["read"]
+      workspaceType, provider: { type: "sap" }, sapAvailable: true, operations: ["read"],
+      sapContext: { system: "DEV", client: "100", package: "ZSALES", transport: "", objectRef: "" }
     } }));
     await page.goto(baseUrl);
+    await page.getByRole("navigation", { name: "SAP packages" }).getByRole("button", { name: "ZSALES" }).click();
+    await expect(page.locator("#job-target")).toHaveValue("sap");
+    await expect(page.locator("#sap-package")).toHaveValue("ZSALES");
     await page.locator("#run-options > summary").click();
     await expect(page.locator("#job-target-field")).toBeVisible();
     const repositoryOption = page.locator('#job-target option[value="repository"]');

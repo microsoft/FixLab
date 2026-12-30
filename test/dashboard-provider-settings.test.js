@@ -8,6 +8,22 @@ import {
   publicProviderMetadata,
   publicSapContext
 } from "../dashboard/provider-settings.js";
+import { buildSapTree } from "../dashboard/public/sap-tree.js";
+
+test("SAP tree groups configured and job references without inventing entries", () => {
+  const tree = buildSapTree([
+    { system: "DEV", client: "100", package: "ZSALES", objectRef: "" },
+    { system: "DEV", client: "100", package: "ZSALES", objectRef: "ZCL_ORDER" },
+    { system: "DEV", client: "100", package: "ZFIN", objectRef: "" },
+    { system: "", client: "", package: "", objectRef: "" },
+    null
+  ]);
+  assert.deepEqual(tree.map((node) => node.label), ["DEV"]);
+  const [client] = tree[0].children;
+  assert.deepEqual(client.children.map((node) => node.label), ["ZFIN", "ZSALES"]);
+  assert.deepEqual(client.children[1].children.map((node) => node.context),
+    [{ system: "DEV", client: "100", package: "ZSALES", objectRef: "ZCL_ORDER" }]);
+});
 
 test("SAP references are normalized and invalid or sensitive input is never echoed", () => {
   assert.deepEqual(normalizeSapContext({ system: " QAS ", package: "$TMP", objectRef: "/ABC/CL_NAME" }), {
