@@ -1537,6 +1537,12 @@ job activity, and the job's agent is told to run `npm ci` under its normal
 approval rules before building or testing. A linked `node_modules` folder is
 reported instead of reinstalled. Only npm lock files are checked.
 
+Each run of a repository or SAP job adds a record to `attempts` (the last 20 are
+kept): attempt, job, owner and workspace IDs, the commit and a hash of the
+changed-file list at start, target, environment, mode and start time. Resuming
+adds a record and leaves earlier ones unchanged. It is history for tracing what a
+run started from and grants no permissions.
+
 Interrupted capture windows close at the last recorded activity. Shutdown
 waits for the owned executor to exit before preserving eligible screenshots
 and videos from all temporary allowlisted roots and removing private inputs.

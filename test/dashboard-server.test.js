@@ -10053,6 +10053,10 @@ test("job prompt asks for a reinstall when installed packages do not match the l
     assert.match(prompts[0], /stale-pkg installed 17\.0\.2, locked 18\.3\.1/);
     assert.match(prompts[0], /Run `npm ci` there/);
     assert.doesNotMatch(prompts[0], /current-pkg|platform-pkg/);
+    const [attempt] = (await jsonRequest(url, "/api/status")).body.job.attempts;
+    assert.match(attempt.sourceRevision, /^(?:[0-9a-f]{40}|unversioned)$/);
+    assert.equal(attempt.jobId, started.body.job.id);
+    assert.ok(attempt.attemptId && attempt.ownerId && attempt.workspaceId && attempt.startTime);
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });

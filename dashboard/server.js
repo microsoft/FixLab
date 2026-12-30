@@ -49,6 +49,7 @@ import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
 import { prepareSameFolderBranch } from "./same-folder-branch.js";
 import { staleDependencies, staleDependencyNotice } from "./dependency-drift.js";
+import { createExecutionAttempt, createNextAttempt } from "../core/attempt-manager.js";
 import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
 import { discoverLiveTests } from "./live-discovery.js";
 import { liveConfigurationView, updateLiveConfiguration } from "./live-configuration.js";
@@ -919,6 +920,7 @@ function dashboardSnapshot(job, placement = "history") {
       safePersistedSummary(job.request) === job.request,
     screenshotCount: job.screenshotCount ?? job.screenshots?.length ?? 0,
     executionWindows: job.executionWindows ?? [],
+    attempts: job.attempts ?? [],
     browserEvidenceSince: job.browserEvidenceSince ?? null,
     browserAttempt: job.browserAttempt ?? 0,
     browserPolicyHash: job.browserPolicyHash ?? null,
@@ -3050,6 +3052,7 @@ function publicJob(job) {
     skipLiveTests: job.skipLiveTests === true,
     useDeployedBackend: job.useDeployedBackend === true,
     setupRecovery: job.setupRecovery ?? [],
+    attempts: job.attempts ?? [],
     model: job.model,
     useModelPreference: job.useModelPreference === true,
     modelTaskType: job.modelTaskType ?? "",
@@ -5899,6 +5902,20 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     job.executionWindows ??= [];
     job.executionWindows.push({ start: job.lastActivityAt, end: null });
     job.executionWindows = job.executionWindows.slice(-20);
+    // Each run records what it started from; earlier attempts stay as history.
+    const previousAttempt = job.attempts?.at(-1);
+    const changes = {
+      sourceRevision: runGit(resolvedRepository, ["rev-parse", "HEAD"]) || "unversioned",
+      workingTreeFingerprint: hash(runGit(resolvedRepository, ["status", "--porcelain"]) ?? ""),
+      targetId: hostedTarget?.id ?? null,
+      environment: job.targetEnvironment,
+      mode: job.mode
+    };
+    job.attempts = [...(job.attempts ?? []), previousAttempt?.ownerId === sessions.id
+      ? createNextAttempt(previousAttempt, changes)
+      : createExecutionAttempt({
+        ...changes, jobId: job.id, ownerId: sessions.id, workspaceId: hash(resolvedRepository)
+      })].slice(-20);
     let executionFinished = false;
     let lateOutputReported = false;
     let dependencyNotice = "";
