@@ -5,6 +5,7 @@ import {
   inspectProviderSettings,
   normalizeConnectionRef,
   normalizeSapContext,
+  providerSapContext,
   publicProviderMetadata,
   publicSapContext
 } from "../dashboard/provider-settings.js";
@@ -23,6 +24,15 @@ test("SAP tree groups configured and job references without inventing entries", 
   assert.deepEqual(client.children.map((node) => node.label), ["ZFIN", "ZSALES"]);
   assert.deepEqual(client.children[1].children.map((node) => node.context),
     [{ system: "DEV", client: "100", package: "ZSALES", objectRef: "ZCL_ORDER" }]);
+});
+
+test("SAP projection exposes only reviewed context fields and fails closed", () => {
+  assert.deepEqual(providerSapContext({ type: "approved-connection", connectionRef: "approved/connection-1",
+    system: "DEV", package: "ZSALES", note: "unrelated" }),
+  { system: "DEV", client: "", package: "ZSALES", transport: "", objectRef: "" });
+  for (const provider of ["DEV", { system: "https://example.test" }, { package: "password" }]) {
+    assert.equal(providerSapContext(provider), null);
+  }
 });
 
 test("SAP references are normalized and invalid or sensitive input is never echoed", () => {

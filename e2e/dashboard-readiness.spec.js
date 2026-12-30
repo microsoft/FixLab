@@ -4229,7 +4229,13 @@ for (const workspaceType of ["repository", "connected-system"]) {
       sapContext: { system: "DEV", client: "100", package: "ZSALES", transport: "", objectRef: "" }
     } }));
     await page.goto(baseUrl);
+    await page.evaluate(() => {
+      document.querySelector("#base-branch").value = "release/old";
+      document.querySelector('[name="mode"][value="playwright-only"]').checked = true;
+    });
     await page.getByRole("navigation", { name: "SAP packages" }).getByRole("button", { name: "ZSALES" }).click();
+    await expect(page.locator("#base-branch")).toHaveValue("");
+    await expect(page.locator('[name="mode"][value="validate-only"]')).toBeChecked();
     await expect(page.locator("#job-target")).toHaveValue("sap");
     await expect(page.locator("#sap-package")).toHaveValue("ZSALES");
     await expect(page.locator('[name="routineFileAccess"]')).toBeDisabled();

@@ -5529,6 +5529,11 @@ useModelPreference.addEventListener("change", () => {
 
 function startSapJob(context) {
   document.querySelector("#new-conversation").click();
+  // SAP jobs reject a branch override or browser-only mode left over from an earlier draft.
+  document.querySelector("#base-branch").value = "";
+  if (document.querySelector('[name="mode"][value="playwright-only"]').checked) {
+    document.querySelector('[name="mode"][value="validate-only"]').click();
+  }
   jobTargetSelect.value = "sap";
   updateSapJobFields();
   for (const [id, value] of [
