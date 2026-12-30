@@ -1099,7 +1099,7 @@ function initializeJobValidation(job, repository) {
     job.mode,
     {
       validationIntent: job.validationIntent,
-      skipLiveTest: job.skipLiveTest === true,
+      skipLiveTest: job.skipLiveTest === true || profile.browserAutomation?.enabled === false,
       advisory: job.mode === "fix-and-validate" && job.workflow?.mode === "efficient",
       baseCommit: job.validationBaseline ?? job.sharedWorkspace?.baseCommit ??
         (job.validationRecovered ? null : undefined),
@@ -6635,8 +6635,14 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
 
     if (request.method === "GET" && requestUrl.pathname === "/api/provider-capabilities") {
       // A repository that has not been onboarded has no profile yet.
-      const profile = existsSync(join(resolvedRepository, profileRelativePath))
-        ? loadRepositoryProfile(resolvedRepository) : {};
+      let profile;
+      try {
+        profile = existsSync(join(resolvedRepository, profileRelativePath))
+          ? loadRepositoryProfile(resolvedRepository) : {};
+      } catch (error) {
+        sendJson(response, 409, { error: `The repository profile could not be read: ${error.message}` });
+        return;
+      }
       const sapAvailable = isSapWorkspace(profile);
       sendJson(response, 200, {
         workspaceType: ["repository", "connected-system", "hybrid"].includes(profile.workspaceType)
@@ -8550,7 +8556,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           }
           retarget = { id: target?.id ?? "local", environment, target, profile, evidence: target
             ? hostedTestEvidence(profile, target, environment, currentJob.hostedReadOnlySelected)
-            : configuredTestSynthesis(profile, currentJob.hostedReadOnlySelected ? "none" : "", undefined, environment) };
+            : configuredTestSynthesis(profile, currentJob.hostedReadOnlySelected
+              ? currentJob.testEvidence.selectedMutationMode || "none" : "", undefined, environment) };
         } catch (error) {
           sendJson(response, 400, { error: error.message });
           return;
@@ -9932,7 +9939,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         jobTarget,
         sapContext,
         browserPolicyHash: hostedTarget ? hash(JSON.stringify(hostedTarget)) : null,
-        hostedReadOnlySelected: body.testMutationMode === "none",
+        hostedReadOnlySelected: ["none", "intercepted"].includes(body.testMutationMode),
         prestartFrontend: prestartFrontend && !skipLiveTests && !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false,
         recordPlaywrightVideo,
         manualLocalhostTest,

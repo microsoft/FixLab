@@ -128,8 +128,9 @@ export function updateBrowserSettings(profile, rows, repository) {
 
 export function browserAuthenticationProtectedPaths(profile, repository) {
   const browser = profile.browserAutomation ?? {};
-  const local = browser.authentication?.statusPaths ?? [];
-  if (!Array.isArray(local) || local.some(path => typeof path !== "string")) {
+  const local = [browser.authentication, browser.apiAuthentication]
+    .flatMap(authentication => authentication?.statusPaths ?? []);
+  if (local.some(path => typeof path !== "string")) {
     throw new Error("Authentication status paths must be an array of strings.");
   }
   const workingDirectory = resolve(repository, browser.workingDirectory ??

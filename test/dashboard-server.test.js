@@ -681,6 +681,7 @@ test("job summaries preserve recorded failures and missing RCA without inventing
   assert.match(result, /Recorded error: \[Sensitive detail omitted\]/);
   assert.doesNotMatch(result, /Unverified scenario sentinel|synthetic-summary-credential/);
   assert.equal(summaryText("Read https://private.example.test/diagnostic"), "Read [Link omitted]");
+  assert.equal(summaryText(`Found ghp_${"a".repeat(36)} in the log`), "[Sensitive detail omitted]");
   for (const value of ["X-API-Key: synthetic-value", "api_key=synthetic-value", "API KEY: synthetic-value"]) {
     assert.equal(summaryText(value), "[Sensitive detail omitted]");
   }

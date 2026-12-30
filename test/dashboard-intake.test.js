@@ -4182,6 +4182,8 @@ test("hosted browser targets retain scoped writes and protect distinct authentic
   };
   assert.equal(selectedBrowserTarget(profile, "hosted", "dev", "playwright-only").writeScope.enabled, true);
   assert.equal(browserAuthenticationProtectedPaths(profile, process.cwd()).length, 2);
+  assert.equal(browserAuthenticationProtectedPaths({ ...profile, browserAutomation: { ...profile.browserAutomation,
+    apiAuthentication: { statusPaths: ["runtime/session.json"] } } }, process.cwd()).length, 3);
   assert.throws(() => selectedBrowserTarget(profile, "hosted", "dev", "fix-and-validate"), /browser-only/);
   profile.browserAutomation.targets.hosted.statusPaths = [".auth/local/state.json"];
   assert.throws(() => configuredBrowserTargets(profile), /separate/);

@@ -42,7 +42,7 @@ export function assertSafeUrl(value) {
   const url = new URL(value);
   const credentialQuery = [...url.searchParams].some(([key, secret]) => {
     const normalizedKey = key.replace(/([a-z0-9])([A-Z])/gu, "$1_$2");
-    return secret && /(?:^|[-_])(?:token|key|secret|password|credential|authorization|signature|sig|auth)(?:$|[-_])/iu.test(normalizedKey);
+    return secret && /^code$|(?:^|[-_])(?:token|key|secret|password|credential|authorization|signature|sig|auth)(?:$|[-_])/iu.test(normalizedKey);
   });
   if (url.username || url.password || credentialQuery || containsCredential(value)) {
     throw new Error("credential-bearing URLs are not allowed");

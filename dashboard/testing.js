@@ -74,6 +74,7 @@ export function repositoryTestFile(repository, value, profile) {
     effectiveProfile.applications?.frontend?.workingDirectory ?? ".");
   const protectedPaths = [
     ...(browser.authentication?.statusPaths ?? []),
+    ...(browser.apiAuthentication?.statusPaths ?? []),
     ...Object.values(browser.targets ?? {}).flatMap((target) => target.statusPaths ?? [])
   ];
   const canonical = canonicalStatePath(path, repository);

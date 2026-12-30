@@ -32,6 +32,7 @@ test("credential policy redacts JSON and rejects URL userinfo and sensitive comm
   assert.equal(containsCredential(json), true);
   assert.doesNotMatch(redactCredentials({ token: "synthetic-value" }), /synthetic-value/);
   assert.throws(() => assertSafeUrl("https://synthetic-value@example.test/"), /credential-bearing/);
+  assert.throws(() => assertSafeUrl("https://example.test/callback?code=synthetic-value"), /credential-bearing/);
   assert.equal(assertSafeUrl("https://example.test/").hostname, "example.test");
   const profile = { applications: { frontend: { command: "node login.js --token synthetic-value" } } };
   assert.equal(liveConfigurationView(profile).appCommand, "");
