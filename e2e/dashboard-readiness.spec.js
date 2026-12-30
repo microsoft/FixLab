@@ -1696,6 +1696,7 @@ test("large source-edit recovery reviews trust and prepares but never sends fres
     await page.locator('[name="routineFileAccess"]').uncheck();
     await page.locator("#request").fill("Synthetic React header edit recovery.");
     await page.locator("#start-button").click();
+    await expect.poll(() => Boolean(bridge)).toBe(true);
     const prompt = runtimePermissionPrompt({ kind: "write", fileName: "src/header.tsx", diff: "+".repeat(9000) });
     const id = randomUUID();
     bridge.receive({ ...prompt, id,
