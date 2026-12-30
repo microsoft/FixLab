@@ -3293,12 +3293,13 @@ async function submitJobWithBranchReview(jobRequest) {
     const plan = await post("/api/jobs/branch-review", reviewedRequest);
     if (plan.action !== "new" || !plan.planId || !plan.instanceId || !plan.jobId ||
         typeof plan.repository !== "string" || typeof plan.baseBranch !== "string" ||
+        typeof plan.sourceBranch !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(plan.sourceTip) ||
         typeof plan.implications !== "string" ||
         (dashboardInstanceId && plan.instanceId !== dashboardInstanceId)) {
       throw new Error("The branch review was incomplete or the dashboard changed. No job was started.");
     }
     if (!window.confirm(
-      `Review this server-generated plan for a NEW job:\n\nRequest: ${jobRequest.request}\nRepository: ${plan.repository}\nBase branch: ${plan.baseBranch}\nAction: ${plan.action}\nJob ID: ${plan.jobId}\nDashboard instance: ${plan.instanceId}\n\n${plan.implications}\n\nDirty, non-base, or conflicting work may still block the job; no stash or branch reuse is automatic. Approve this exact plan?`
+      `Review this server-generated plan for a NEW job:\n\nRequest: ${jobRequest.request}\nRepository: ${plan.repository}\nCurrent branch: ${plan.sourceBranch || "(detached)"}\nCurrent commit: ${plan.sourceTip}\nBase branch: ${plan.baseBranch}\nAction: ${plan.action}\nJob ID: ${plan.jobId}\nDashboard instance: ${plan.instanceId}\n\n${plan.implications}\n\nDirty or conflicting work may still block the job; no stash or branch reuse is automatic. Approve this exact plan?`
     )) {
       throw new Error("Branch plan not approved. No job was started.");
     }

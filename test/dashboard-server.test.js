@@ -720,6 +720,51 @@ test("job documents include only recorded evidence and validated work-item links
   assert.match(word["word/_rels/document.xml.rels"], /github\.com\/example\/project\/pull\/12/);
 });
 
+test("a new job reviews and revalidates the source branch before using a different base", async () => {
+  const source = createGitRepository();
+  const baseBranch = git(source, ["branch", "--show-current"]);
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-reviewed-base-"));
+  git(source, ["clone", "--quiet", source, repository]);
+  git(repository, ["config", "user.email", "fixlab@example.invalid"]);
+  git(repository, ["config", "user.name", "FixLab Test"]);
+  git(repository, ["switch", "-c", "feature"]);
+  const executions = [];
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    executions.push(input);
+    return { completion: new Promise(() => {}), terminate() {} };
+  });
+  try {
+    const post = (path, body) => jsonRequest(url, path, {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: url }, body: JSON.stringify(body)
+    });
+    const request = { request: "Implement a new change.", mode: "fix-and-validate", baseBranch };
+    const initial = await post("/api/jobs", request);
+    assert.equal(initial.response.status, 409);
+    assert.equal(initial.body.code, "FIXLAB_BRANCH_REVIEW_REQUIRED");
+    const reviewed = { ...request, branchAction: "new" };
+    const first = await post("/api/jobs/branch-review", reviewed);
+    assert.equal(first.response.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.sourceBranch, "feature");
+    assert.equal(first.body.sourceTip, git(repository, ["rev-parse", "HEAD"]));
+    git(repository, ["commit", "--allow-empty", "-m", "Move source"]);
+    const confirm = (plan) => ({ ...reviewed, branchPlanId: plan.planId,
+      branchPlanInstanceId: plan.instanceId, branchPlanConfirmed: true });
+    assert.equal((await post("/api/jobs", confirm(first.body))).response.status, 409);
+    const latest = await post("/api/jobs/branch-review", reviewed);
+    const savedTip = git(repository, ["rev-parse", "feature"]);
+    const started = await post("/api/jobs", confirm(latest.body));
+    assert.equal(started.response.status, 202, JSON.stringify(started.body));
+    assert.equal(started.body.job.status, "running", started.body.job.error);
+    assert.equal(started.body.job.sameFolderBranch.base, baseBranch);
+    assert.equal(git(repository, ["rev-parse", "feature"]), savedTip);
+    assert.equal(executions.length, 1);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+    rmSync(source, { recursive: true, force: true });
+  }
+});
+
 test("default detached editing prepares the existing folder and resumes its owned branch", async () => {
   const source = createGitRepository();
   const repository = mkdtempSync(join(tmpdir(), "fixlab-same-folder-"));

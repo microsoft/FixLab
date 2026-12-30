@@ -47,7 +47,7 @@ import {
 } from "./testing.js";
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
-import { configuredBaseBranch, prepareSameFolderBranch } from "./same-folder-branch.js";
+import { configuredBaseBranch, inspectSameFolderSource, prepareSameFolderBranch } from "./same-folder-branch.js";
 import { staleDependencies, staleDependencyNotice } from "./dependency-drift.js";
 import { createExecutionAttempt, createNextAttempt } from "../core/attempt-manager.js";
 import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
@@ -218,6 +218,7 @@ export async function prepareSameFolderAdmission({
     }
     const receipt = prepareBranch({ repository, jobId: job.id, baseBranch: job.baseBranch || "",
       profile, resourcesRunning: false, reviewedNewBranch: job.branchAction === "reviewed-new",
+      reviewedSource: job.reviewedSource,
       unambiguousNewWork: job.branchAction === "automatic-new" });
     job.sameFolderBranch = { ...receipt, status: "confirmed" };
     job.sameFolderPreparationPending = false;
@@ -988,6 +989,7 @@ function dashboardSnapshot(job, placement = "history") {
     branchSyncIssue: job.branchSyncIssue ?? null,
     branchAction: job.branchAction ?? null,
     reviewedRemoteDefault: job.reviewedRemoteDefault === true,
+    reviewedSource: job.reviewedSource ?? null,
     sameFolderBranch: job.sameFolderBranch ?? null,
     sameFolderPreparationPending: job.sameFolderPreparationPending === true,
     pullRequestLinks: (job.pullRequestLinks ?? []).map((url) => safeJobLink(url, "pr")).filter(Boolean),
@@ -5752,7 +5754,7 @@ export function createDashboardServer({
         if (job.sameFolderBranch) {
           prompt = prompt.replace(branchSyncInstructions(job.baseBranch ?? ""), "");
           prompt = prompt.replace(branchSyncInstructions(job.baseBranch ?? "", true), "");
-          prompt += `\nThe dashboard already prepared and verified this job's working folder on ${job.sameFolderBranch.branch} from ${job.sameFolderBranch.base} at ${job.sameFolderBranch.tip}. Continue on this exact branch; do not fetch, switch, create another branch, reset, or overwrite unrelated work. If uncommitted changes require handling, present the exact plan and wait for approval; never stash or delete changes without it.`;
+          prompt += `\nThe dashboard already prepared and verified this job's working folder on ${job.sameFolderBranch.branch} from ${job.sameFolderBranch.base} at ${job.sameFolderBranch.tip}. Continue on this exact branch; do not fetch, switch, create another branch, reset, or overwrite unrelated work. If uncommitted changes require handling, present the exact plan and wait for approval; never stash or delete changes without it.${job.sameFolderBranch.localSetupPreserved ? " Preserved untracked FixLab setup files are local configuration; do not include them in a commit or pull request unless explicitly requested." : ""}`;
         }
       }
       if (job.jobTarget !== "sap" && (job.mode === "fix-and-validate" || currentProfile.worktreeSetup?.refreshAllJobs === true ||
@@ -6494,6 +6496,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         }
         prepareSameFolderBranch({ repository: resolvedRepository, jobId: job.id, baseBranch: plan.baseBranch,
           profile: checked.profile, resourcesRunning: false, reviewedNewBranch: job.branchAction === "reviewed-new",
+          reviewedSource: job.reviewedSource,
           unambiguousNewWork: job.branchAction === "automatic-new", verifyOnly: true });
         if (reviewDiscardWorkspace(resolvedRepository, checked.profile).fingerprint !== plan.review.fingerprint) {
           throw new Error("The workspace changed during branch verification. Review it again.");
@@ -6554,17 +6557,18 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         const baseBranch = selectedBase || remoteDefaultBranch(resolvedRepository);
         const root = realpathSync.native(resolvedRepository);
         const info = lstatSync(root);
+        const source = inspectSameFolderSource(root);
         for (const [id, plan] of branchPlans) {
           if (Date.now() - plan.createdAt > 10 * 60 * 1000) { branchPlans.delete(id); }
         }
         if (branchPlans.size >= 20) { throw new Error("Too many branch reviews are pending; retry after they expire."); }
         const plan = { id: randomUUID(), jobId: randomUUID(), createdAt: Date.now(),
           fingerprint: branchReviewFingerprint(body), profileRevision: hash(JSON.stringify(profile)),
-          root, dev: info.dev, ino: info.ino, baseBranch, remoteDefault: !selectedBase };
+          root, dev: info.dev, ino: info.ino, baseBranch, source, remoteDefault: !selectedBase };
         branchPlans.set(plan.id, plan);
         sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: plan.jobId,
-          repository: root, baseBranch, action: "new",
-          implications: "Create a new job branch in this working folder from the fetched origin base. Do not select this for an existing PR or branch; reuse requires separate review. Dirty or conflicting work is preserved and blocks the switch." });
+          repository: root, baseBranch, sourceBranch: source.branch, sourceTip: source.tip, action: "new",
+          implications: "Create a new job branch from the fetched origin base. The current branch and its commits remain intact. Do not select this to reuse an existing PR or branch. Dirty or conflicting work blocks the switch." });
       } catch (error) { sendJson(response, 400, { error: error.message }); }
       return;
     }
@@ -9545,6 +9549,22 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         sendJson(response, 400, { error: "branchAction must be new or reuse." });
         return;
       }
+      if (!sameFolderRestart && branchIntent === "new" && body.mode === "fix-and-validate" &&
+          !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode && typeof body.baseBranch === "string" &&
+          body.baseBranch) {
+        try {
+          const base = validateBaseBranch(body.baseBranch);
+          const source = inspectSameFolderSource(resolvedRepository);
+          if (source.branch && source.branch !== base) {
+            sendJson(response, 409, { code: "FIXLAB_BRANCH_REVIEW_REQUIRED",
+              error: `The current branch '${source.branch}' differs from the selected base '${base}'. Review a new-branch plan.` });
+            return;
+          }
+        } catch (error) {
+          sendJson(response, 400, { error: error.message });
+          return;
+        }
+      }
       if (!sameFolderRestart && body.mode === "fix-and-validate" && !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode &&
           ["reuse", "ambiguous"].includes(branchIntent)) {
         sendJson(response, 409, { code: "FIXLAB_BRANCH_REVIEW_REQUIRED", error: branchIntent === "reuse"
@@ -9561,7 +9581,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             Date.now() - plan.createdAt > 10 * 60 * 1000 || plan.root !== root ||
             plan.dev !== info.dev || plan.ino !== info.ino ||
             plan.fingerprint !== submittedBranchFingerprint ||
-            plan.profileRevision !== hash(JSON.stringify(repositoryProfile))) {
+            plan.profileRevision !== hash(JSON.stringify(repositoryProfile)) ||
+            JSON.stringify(plan.source) !== JSON.stringify(inspectSameFolderSource(root))) {
           sendJson(response, 409, { error: "Review and explicitly confirm a current branch plan for this exact job and repository." });
           return;
         }
@@ -9968,6 +9989,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         baseBranch,
         branchAction: branchIntent === "review-new" ? "reviewed-new" : branchIntent === "new" ? "automatic-new" : null,
         reviewedRemoteDefault: reviewedBranchPlan?.remoteDefault === true,
+        reviewedSource: reviewedBranchPlan?.source ?? null,
         sameFolderBranch: sameFolderRestart ? structuredClone(restartSource.sameFolderBranch) : null,
         intakeSource,
         workItem,

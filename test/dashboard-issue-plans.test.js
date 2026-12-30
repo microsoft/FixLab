@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -134,6 +134,13 @@ function fixture(t) {
   writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
   return { repository, profile, policy, options, trace, browser, configuration };
 }
+
+test("missing configured browser helpers give actionable setup guidance", t => {
+  const f = fixture(t);
+  unlinkSync(join(f.repository, "browser", "fixture.mjs"));
+  assert.throws(() => issuePlanConfiguration(f.repository, f.profile, "dev"),
+    /configured FixLab helper is missing.*Restore the reviewed repository setup files/u);
+});
 
 test("issue-driven trace compilation binds source, environment, revision, window and metadata projection", t => {
   const f = fixture(t);

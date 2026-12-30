@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, realpathSync, renameSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { fetchBaseBranch, validateBaseBranch } from "./branch-sync.js";
+import { setupPath } from "./repository-setup.js";
 
 function failure(code, message, workspace) {
   const error = new Error(message);
@@ -47,6 +48,59 @@ function requireClean(git, workspace) {
       entry.slice(3).replaceAll("\\", "/").startsWith(".github/fixlab/")))) {
     throw failure("FIXLAB_BRANCH_UNCOMMITTED",
       "FIXLAB_BRANCH|uncommitted\nWorking folder has changes. Review an exact stash plan or handle them manually; no stash was made. Do not stash credentials or local FixLab configuration.", workspace);
+  }
+}
+
+export function inspectSameFolderSource(repository, git = gitFor(repository)) {
+  const current = git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (current.status !== 0 && current.status !== 1) {
+    throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not identify the current branch.");
+  }
+  const branch = current.status === 0 ? validateBaseBranch(current.stdout.trim()) : "";
+  const tip = requireSuccess(git(["rev-parse", "HEAD^{commit}"]), "Current commit verification");
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(tip)) {
+    throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not verify the current commit.");
+  }
+  return { branch, tip };
+}
+
+function setupFilesLeavingBranch(git, root, profile, tip) {
+  const files = profile?.worktreeSetup?.files ?? [];
+  if (!Array.isArray(files) || files.length > 100) {
+    throw failure("FIXLAB_BRANCH_CONFIGURATION", "Review the configured setup file list.");
+  }
+  const saved = [];
+  let total = 0;
+  for (const name of new Set([".github/fixlab/repository-profile.json", ...files])) {
+    if (typeof name !== "string" || !/^\.github\/fixlab\/[^\\]+$/u.test(name) ||
+        /(?:^|\/)(?:\.git|node_modules|\.auth|\.edge-profile|\.npmrc|\.env(?:\.[^/]*)?)(?:\/|$)|\.(?:pem|key|pfx|p12)$/iu.test(name)) {
+      continue;
+    }
+    const path = setupPath(root, name);
+    const tree = (ref) => requireSuccess(git(["ls-tree", "-z", ref, "--", name]), "Setup file verification");
+    const source = tree("HEAD");
+    if (!source || tree(tip)) { continue; }
+    const match = /^100(?:644|755) blob ([0-9a-f]{40,64})\t([^\0]+)\0?$/iu.exec(source);
+    if (!match || match[2] !== name) {
+      throw failure("FIXLAB_BRANCH_CONFIGURATION", "Configured setup files must be regular tracked files.");
+    }
+    const info = lstatSync(path);
+    total += info.size;
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 1024 * 1024 || total > 16 * 1024 * 1024 ||
+        requireSuccess(git(["hash-object", `--path=${name}`, "--", name]), "Setup file comparison") !== match[1]) {
+      throw failure("FIXLAB_BRANCH_CONFIGURATION", "A configured setup file changed or is unsafe; review it before switching.");
+    }
+    saved.push({ name, content: readFileSync(path) });
+  }
+  return saved;
+}
+
+function restoreSetupFiles(root, files) {
+  for (const { name, content } of files) {
+    let path = setupPath(root, name);
+    mkdirSync(dirname(path), { recursive: true });
+    path = setupPath(root, name);
+    writeFileSync(path, content, { flag: "wx" });
   }
 }
 
@@ -135,6 +189,7 @@ function isPushed(git, branch) {
  */
 export function prepareSameFolderBranch({
   repository, jobId, baseBranch = "", profile, resourcesRunning, unambiguousNewWork, reviewedNewBranch,
+  reviewedSource,
   verifyOnly = false,
   git = gitFor(repository), fetchBase = fetchBaseBranch, exists = pathExists
 }) {
@@ -173,6 +228,14 @@ export function prepareSameFolderBranch({
     throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not identify the current branch; workspace preparation stopped.");
   }
   const currentBranch = current.status === 0 ? current.stdout.trim() : "";
+  const sourceTip = requireSuccess(git(["rev-parse", "HEAD^{commit}"]), "Current commit verification");
+  const sourceApproved = reviewedNewBranch === true && reviewedSource &&
+    currentBranch && reviewedSource.branch === currentBranch &&
+    sourceTip === reviewedSource.tip;
+  if (reviewedSource && !sourceApproved && !(currentBranch === "" && reviewedSource.branch === "" &&
+      sourceTip === reviewedSource.tip)) {
+    throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED", "The checkout changed since branch review. Review a new plan.");
+  }
   let base = baseBranch || configuredBaseBranch(profile, repository, git);
   if (!base) {
     const remoteHead = requireSuccess(git(["ls-remote", "--symref", "origin", "HEAD"]), "Remote default branch discovery");
@@ -184,7 +247,7 @@ export function prepareSameFolderBranch({
   }
   // The new branch starts at the fetched base, so leaving an earlier job branch keeps its commits.
   const leftJobBranch = currentBranch !== base && isJobBranch(profile, currentBranch);
-  if (currentBranch && currentBranch !== base && !leftJobBranch) {
+  if (currentBranch && currentBranch !== base && !leftJobBranch && !sourceApproved) {
     throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
       `The current branch '${currentBranch}' is not the selected base '${base}'. Review whether to reuse the existing job or PR branch before switching.`);
   }
@@ -200,7 +263,7 @@ export function prepareSameFolderBranch({
   }
   const { tip } = fetched;
   const ancestor = git(["merge-base", "--is-ancestor", "HEAD", tip]);
-  if (ancestor.status === 1 && !(leftJobBranch && isPushed(git, currentBranch))) {
+  if (ancestor.status === 1 && !sourceApproved && !(leftJobBranch && isPushed(git, currentBranch))) {
     throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
       "Current HEAD has commits outside the fetched base. Review the existing branch or detached commit before switching.");
   }
@@ -223,8 +286,14 @@ export function prepareSameFolderBranch({
     }
   }
   if (!verifyOnly) { requireClean(git); }
+  const currentSource = inspectSameFolderSource(repository, git);
+  if (currentSource.branch !== currentBranch || currentSource.tip !== sourceTip) {
+    throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED", "The checkout changed during branch preparation. Review it again.");
+  }
   const workspace = { branch, base, tip };
   const copies = localConfigCopies(git, root, tip, exists);
+  const setupFiles = setupFilesLeavingBranch(git, root, profile, tip);
+  if (setupFiles.length) { workspace.localSetupPreserved = true; }
   if (verifyOnly) { return workspace; }
   const restore = copies.length ? setAside(git, root, jobId, copies) : null;
   try {
@@ -240,6 +309,7 @@ export function prepareSameFolderBranch({
       throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
         "The checkout changed during branch preparation; review its current branch and commit.");
     }
+    restoreSetupFiles(root, setupFiles);
     requireClean(git, workspace);
   } catch (error) {
     error.workspace = workspace;

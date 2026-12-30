@@ -3747,7 +3747,7 @@ for (const scenario of ["clean", "declined", "approved"]) {
       reviews.push(route.request().postDataJSON());
       return route.fulfill({ contentType: "application/json", body: JSON.stringify({
         planId: "plan-1", instanceId: "workspace-owner", jobId: "job-1",
-        repository: "C:\\code\\alpha", baseBranch: "main", action: "new",
+        repository: "C:\\code\\alpha", baseBranch: "main", sourceBranch: "develop", sourceTip: "a".repeat(40), action: "new",
         implications: "Create a new branch. Existing PR reuse is not supported."
       }) });
     });
@@ -3777,6 +3777,8 @@ for (const scenario of ["clean", "declined", "approved"]) {
     } else {
       await expect.poll(() => prompts.length).toBe(2);
       expect(prompts[1]).toContain("C:\\code\\alpha");
+      expect(prompts[1]).toContain("Current branch: develop");
+      expect(prompts[1]).toContain(`Current commit: ${"a".repeat(40)}`);
       expect(prompts[1]).toContain("Base branch: main");
       expect(prompts[1]).toContain("Job ID: job-1");
       expect(prompts[1]).toContain("Existing PR reuse is not supported.");

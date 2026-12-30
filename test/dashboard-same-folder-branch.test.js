@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -146,6 +146,17 @@ test("a new job can leave an earlier job branch only when its commits are safe",
     "FIXLAB_BRANCH_UNCOMMITTED");
 });
 
+test("a reviewed new branch can leave the exact reviewed named branch without publishing it", () => {
+  const reviewedSource = { branch: "feature", tip };
+  const options = { currentBranch: "feature", ancestor: 1 };
+  assertBlockedWithoutSwitch(fixture(options), "FIXLAB_BRANCH_REVIEW_REQUIRED");
+  assert.equal(fixture(options).run({ reviewedNewBranch: true, reviewedSource }).base, "main");
+  assertBlockedWithoutSwitch(fixture(options), "FIXLAB_BRANCH_REVIEW_REQUIRED",
+    { reviewedNewBranch: true, reviewedSource: { ...reviewedSource, tip: "b".repeat(40) } });
+  assertBlockedWithoutSwitch(fixture({ ...options, statuses: [" M source.js\0"] }), "FIXLAB_BRANCH_UNCOMMITTED",
+    { reviewedNewBranch: true, reviewedSource });
+});
+
 test("same-folder preparation never replaces local or published job branches", () => {
   assertBlockedWithoutSwitch(fixture({ localBranch: true }), "FIXLAB_BRANCH_REVIEW_REQUIRED");
   assertBlockedWithoutSwitch(fixture({ published: true }), "FIXLAB_BRANCH_REVIEW_REQUIRED");
@@ -201,6 +212,46 @@ test("same-folder preparation handles local FixLab files that the base branch no
   assert.equal(run().tip, baseTip);
   assert.equal(git("rev-parse", "HEAD"), baseTip);
   assert.equal(readFileSync(config, "utf8"), "team\n");
+});
+
+test("switching to a base without configured tracked helpers preserves local setup files", (t) => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-leaving-config-"));
+  t.after(() => rmSync(repository, { recursive: true, force: true }));
+  const git = (...args) => execFileSync("git", ["-c", "core.autocrlf=false", ...args],
+    { cwd: repository, encoding: "utf8" }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("commit", "--allow-empty", "-m", "main");
+  const base = git("rev-parse", "HEAD");
+  git("switch", "-c", "feature");
+  const name = ".github/fixlab/browser/issue-fixture.mjs";
+  const helper = join(repository, ...name.split("/"));
+  mkdirSync(join(repository, ".github", "fixlab", "browser"), { recursive: true });
+  writeFileSync(helper, "export const fixture = true;\n");
+  const profileName = ".github/fixlab/repository-profile.json";
+  const profilePath = join(repository, ...profileName.split("/"));
+  const keyName = ".github/fixlab/browser/private.key";
+  const keyPath = join(repository, ...keyName.split("/"));
+  writeFileSync(profilePath, '{"name":"example"}\n');
+  writeFileSync(keyPath, "synthetic\n");
+  git("add", "-f", name, profileName, keyName);
+  git("commit", "-m", "setup helper");
+  const source = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", repository);
+  const result = prepareSameFolderBranch({
+    repository, jobId, baseBranch: "main", resourcesRunning: false, reviewedNewBranch: true,
+    reviewedSource: { branch: "feature", tip: source },
+    profile: { worktreeSetup: { files: [name, keyName] } },
+    fetchBase: () => ({ base: "main", tip: base })
+  });
+  assert.equal(result.tip, base);
+  assert.equal(result.localSetupPreserved, true);
+  assert.equal(git("rev-parse", "feature"), source);
+  assert.equal(readFileSync(helper, "utf8"), "export const fixture = true;\n");
+  assert.equal(readFileSync(profilePath, "utf8"), '{"name":"example"}\n');
+  assert.equal(existsSync(keyPath), false);
+  assert.match(git("status", "--short", "--untracked-files=all"), /\?\? \.github\/fixlab\/browser\/issue-fixture\.mjs/u);
 });
 
 test("same-folder preparation retains an uncertain switch receipt after a Git failure", () => {

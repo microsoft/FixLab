@@ -1750,6 +1750,15 @@ text for assistive technology and on hover while keeping the exit button visible
 Opening and closing the inspector never starts, resumes or approves work.
 Stale artifact responses cannot replace another selected job's evidence.
 
+For a new same-folder job with a different selected base, the dashboard reviews
+the current branch and commit as well as the new base. The approved plan creates
+a new job branch; it never reassigns an existing job or replaces the old branch.
+The checkout is revalidated at submission and immediately before the switch;
+dirty work and changed source commits block it. Configured, tracked local
+`.github/fixlab` setup files absent from the new base are preserved as untracked
+local files, never overwriting an existing file. Missing helpers in an already
+switched checkout require reviewed setup rather than an automatic history search.
+
 Shared-worktree blockers expose **Review workspace** in the chat. A separate
 confirmed **Stash files and start fresh** action preserves reviewed untracked
 source files in a retained Git stash, fetches the configured remote/base branch,

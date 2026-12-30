@@ -7,7 +7,13 @@ export function apiSessionHelper(repository, sessionHelper) {
     throw new Error("The API session helper must be source code, not credentials, browser state or an external dependency.");
   }
   const helper = setupPath(repository, sessionHelper);
-  const info = lstatSync(helper);
+  let info;
+  try {
+    info = lstatSync(helper);
+  } catch (error) {
+    if (error.code !== "ENOENT") { throw error; }
+    throw new Error("A configured FixLab helper is missing from this checkout. Restore the reviewed repository setup files or select a checkout containing them.");
+  }
   if (!info.isFile() || info.nlink !== 1 || info.size > 1048576 ||
       !/\.(?:mjs|cjs|js)$/u.test(helper)) {
     throw new Error("The API session helper must be a contained, unlinked repository-owned JavaScript module.");
