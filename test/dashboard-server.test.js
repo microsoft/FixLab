@@ -14318,6 +14318,12 @@ test("saved live-test settings preserve target contracts and reject unsafe updat
       { dev: { enabled: true, baseUrls: [], methods: ["POST"] } },
       { dev: { enabled: true, baseUrls: ["http://api.example.test/dev/"], methods: ["POST"] } },
       { dev: { enabled: true, baseUrls: ["https://api.example.test/dev/%2e%2e/sit/"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.prod.example.test/v1"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.dev.example.test/production/v1"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.dev.example.test/%70rod/v1"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.dev.example.test/uat/v1"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.example.test/uat/v1"], methods: ["POST"] } },
+      { dev: { enabled: true, baseUrls: ["https://api.example.test/v1"], methods: ["POST"] } },
       { dev: { enabled: true, baseUrls: ["https://api.example.test/dev/"], methods: ["DELETE"] } },
       { prod: { enabled: true, baseUrls: ["https://api.example.test/"], methods: ["POST"] } },
       {

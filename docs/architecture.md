@@ -130,6 +130,10 @@ using the existing persistent DEV scope and session helper. The channel is
 passed only to that child, never published in the dashboard environment, and
 closed/revoked after success, failure or cancellation. Other validation gates,
 including synthetic runners, cannot inherit a browser-write channel.
+Hosted browser update API bases must identify the selected non-production
+environment in their host or path and cannot include production or conflicting
+environment labels. The repository helper remains responsible for enforcing
+the configured request scope.
 Specific live/DEV/PPE/database policy changes retain their actionable diagnostics
 before the general revision check. Recovery questions use recorded blocked-stage
 reasons when no job error exists, rather than asking for an unexplained retry.

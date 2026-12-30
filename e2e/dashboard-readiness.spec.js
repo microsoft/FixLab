@@ -4000,7 +4000,7 @@ test("persistent live-access scopes require explicit save and explain hosted aut
   await expect(page.locator("#live-access-message")).toContainText("Changes apply only after saving");
   await page.locator("#live-dev-url").fill("https://app.example.test");
   await page.locator("#live-dev-access").selectOption("updates");
-  await page.locator("#live-dev-bases").fill("https://api.example.test/v1/");
+  await page.locator("#live-dev-bases").fill("https://api.example.test/dev/v1/");
   expect(saved).toBeUndefined();
   await expect(page.locator("#allow-post-requests")).not.toBeChecked();
   page.once("dialog", (dialog) => dialog.accept());

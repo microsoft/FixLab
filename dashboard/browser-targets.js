@@ -55,9 +55,18 @@ export function configuredBrowserWriteScopes(profile) {
         throw new Error("Browser update API bases must be bounded, unambiguous HTTPS URLs.");
       }
       const url = new URL(value);
+      const labels = `${url.hostname}${url.pathname}`.toLowerCase().split(/[./_-]/u)
+        .map((label) => label === "development" ? "dev" : label);
       if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
           ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
         throw new Error("Browser update API bases require credential-free HTTPS URLs without queries.");
+      }
+      if (!/^\/[A-Za-z0-9._~/-]*$/u.test(url.pathname) ||
+          ["prod", "prd", "production"].some((label) => labels.includes(label)) ||
+          !labels.includes(environment) ||
+          ["dev", "ppe", "sit", "uat", "stage", "staging"]
+            .some((label) => labels.includes(label) && label !== environment)) {
+        throw new Error("Browser update API bases must identify only their selected non-production environment.");
       }
       const base = `${url.href.replace(/\/+$/u, "")}/`;
       if (prefixes.some((existing) => existing.environment !== environment &&
