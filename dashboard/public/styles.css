@@ -462,6 +462,16 @@ button.secondary {
   margin: 0;
 }
 
+.queued-only {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+}
+
+.queued-only input {
+  width: auto;
+}
+
 .queue-panel ol {
   margin: .75rem 0 0;
   padding: 0;

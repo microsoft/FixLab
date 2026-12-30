@@ -162,6 +162,8 @@ const testMutationMode = document.querySelector("#test-mutation-mode");
 const queuePanel = document.querySelector("#queue-panel");
 const queueCount = document.querySelector("#queue-count");
 const queueList = document.querySelector("#queue-list");
+const queuedOnly = document.querySelector("#jobs-queued-only");
+queuedOnly.addEventListener("change", () => { renderQueue(...latestQueueSnapshot); });
 const jobLifecycleStatus = document.querySelector("#job-lifecycle-status");
 const holdJobButton = document.querySelector("#hold-job");
 const resumeHeldJobButton = document.querySelector("#resume-held-job");
@@ -3109,8 +3111,10 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
       job: observedJobs.get(job.id),
       label: `Waiting #${job.position}`
     })),
-    ...held.map((job) => ({ job, label: "Held" })),
-    ...recentJobs.map((job) => ({ job, label: "Recent" }))
+    ...(queuedOnly.checked ? [] : [
+      ...held.map((job) => ({ job, label: "Held" })),
+      ...recentJobs.map((job) => ({ job, label: "Recent" }))
+    ])
   ];
 
   queuePanel.hidden = false;
@@ -3121,7 +3125,7 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
   jobLifecycleStatus.textContent =
     `${queue.length} waiting · ${held.length} held · ${recentJobs.length} recent`;
   renderRepositoryMemory();
-  const signature = JSON.stringify([selectedJobId, entries.map(({ job, label }) => [
+  const signature = JSON.stringify([selectedJobId, queuedOnly.checked, entries.map(({ job, label }) => [
     label, job.id, job.status, job.requestType, job.model, job.request, job.bugCount,
     job.startedAt, job.createdAt, job.stages?.fix?.message, job.stages?.diagnosis?.message,
     job.bugs, job.workItem, job.workItems, job.pullRequestLinks

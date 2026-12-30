@@ -4153,6 +4153,7 @@ for (const profileExists of [true, false]) {
       await expect(page.locator("#live-config-auth-required")).toHaveValue("no");
       await expect(page.locator("#live-config-message")).toContainText("Nothing is saved yet");
     } else {
+      await expect(page.locator("#repository-onboarding-chat")).toBeVisible();
       await page.locator("#repository-onboarding-answer").press("Enter");
       await expect(page.locator("#repository-onboarding-answer")).toHaveAttribute("placeholder", "npm run guided");
     }
@@ -4408,7 +4409,7 @@ test("Jobs navigation expands history in the sidebar without changing jobs", asy
   await mockChatWorkspace(page, { job, queue: [{
     id: "queue-next", request: "Synthetic next bug", requestType: "bug-fix",
     mode: "playwright-only", status: "queued", position: 1, bugCount: 1
-  }] });
+  }], history: [{ ...job, id: "queue-old", request: "Synthetic finished bug", status: "passed" }] });
   await page.setViewportSize({ width: 1500, height: 1000 });
   await page.goto(baseUrl);
   await page.locator("#request").fill("Keep this draft");
@@ -4423,10 +4424,14 @@ test("Jobs navigation expands history in the sidebar without changing jobs", asy
   const sidebar = await page.locator("#job-sidebar").boundingBox();
   expect(sidebar.x).toBeGreaterThanOrEqual(conversation.x + conversation.width - 1);
   await expect(page.locator("#queue-list")).toHaveJSProperty("tagName", "OL");
-  await expect(page.locator("#queue-list > li")).toHaveCount(2);
+  await expect(page.locator("#queue-list > li")).toHaveCount(3);
   await expect(page.locator("#queue-list")).toContainText("Waiting #1");
   await expect(page.locator("#queue-list")).toContainText("Synthetic next bug");
   await expect(page.locator("#queue-list .history-cell").first()).toBeVisible();
+  await page.locator("#jobs-queued-only").check();
+  await expect(page.locator("#queue-list > li")).toHaveCount(2);
+  await expect(page.locator("#queue-list")).not.toContainText("Synthetic finished bug");
+  await page.locator("#jobs-queued-only").uncheck();
   await page.locator("#jobs-table-toggle").click();
   await expect(page.locator("#jobs-table-toggle")).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator("#jobs-table-hint")).toBeVisible();
