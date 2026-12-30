@@ -16,6 +16,7 @@ import { assertSafeUrl, containsCredential, redactCredentials } from "../securit
 import { readApprovedGuidanceFile, resolveGuidance } from "../integrations/guidance-resolver.js";
 import { liveConfigurationView, updateLiveConfiguration } from "../dashboard/live-configuration.js";
 import { configuredTestRunners } from "../dashboard/testing.js";
+import { runRegisteredCommand } from "../runners/command-runner.js";
 
 test("attempt grants cannot be forged, mutated, or reused after revocation", () => {
   const identity = { capability: "read", ownerId: "owner", attemptId: "test-revocation" };
@@ -63,6 +64,37 @@ test("credential formats and authentication schemes are detected and fully redac
   const redacted = redactCredentials("Authorization: Bearer " + bearer + "; Bearer " + bearer);
   assert.doesNotMatch(redacted, new RegExp(bearer, "u"));
   assert.equal(redacted, "[REDACTED]; [REDACTED]");
+});
+
+test("quoted passwords, database URLs and fragment tokens are treated as credentials", () => {
+  for (const password of ["prefix'synthetic-private-suffix", "prefix\"synthetic-private-suffix"]) {
+    assert.doesNotMatch(redactCredentials({ password }), /synthetic-private-suffix/);
+  }
+  const database = "postgresql://test-user:synthetic-db-password@db.example.test/test";
+  assert.equal(containsCredential(database), true);
+  assert.doesNotMatch(redactCredentials(database), /synthetic-db-password/);
+  assert.equal(containsCredential("ssh://git@example.test/repository.git"), false);
+  for (const hash of ["#id_token=synthetic-value", "#/callback?code=synthetic-value"]) {
+    assert.throws(() => assertSafeUrl(`https://example.test/${hash}`), /credential-bearing/);
+  }
+  assert.equal(assertSafeUrl("https://example.test/#/items?view=all").hostname, "example.test");
+});
+
+test("a timed-out command is reported only after its process tree has stopped", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "fixlab-timeout-"));
+  const pidFile = join(directory, "child.pid");
+  const script = `const child = require("node:child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+    require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);`;
+  try {
+    await assert.rejects(runRegisteredCommand({ executable: process.execPath, args: ["-e", script], timeoutMs: 3000 }),
+      /timed out after 3000ms$/);
+    const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
+    assert.throws(() => process.kill(grandchild, 0), { code: "ESRCH" });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("testing runners reject credential arguments and expose only executable inputs", () => {

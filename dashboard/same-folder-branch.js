@@ -106,6 +106,19 @@ function branchForJob(profile, jobId) {
   return `${prefix}/fixlab-${jobId}`;
 }
 
+// A branch FixLab created for an earlier job, which a finished job leaves checked out.
+function isJobBranch(profile, branch) {
+  const id = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.exec(branch)?.[0];
+  return Boolean(id) && branch === branchForJob(profile, id);
+}
+
+function isPushed(git, branch) {
+  const head = requireSuccess(git(["rev-parse", "HEAD^{commit}"]), "Job commit verification");
+  const published = requireSuccess(git(["ls-remote", "--heads", "--", "origin", `refs/heads/${branch}`]),
+    "Published branch check");
+  return published.split(/\s/u)[0] === head;
+}
+
 /**
  * Prepare only a new, unambiguous default-mode job while the executor lease is held.
  * Reviewed reuse, isolated/shared worktrees and resumed jobs have separate flows.
@@ -160,7 +173,9 @@ export function prepareSameFolderBranch({
     }
     base = validateBaseBranch(match[1]);
   }
-  if (currentBranch && currentBranch !== base) {
+  // The new branch starts at the fetched base, so leaving an earlier job branch keeps its commits.
+  const leftJobBranch = currentBranch !== base && isJobBranch(profile, currentBranch);
+  if (currentBranch && currentBranch !== base && !leftJobBranch) {
     throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
       "The current branch is not the selected base. Review whether to reuse the existing job or PR branch before switching.");
   }
@@ -176,11 +191,11 @@ export function prepareSameFolderBranch({
   }
   const { tip } = fetched;
   const ancestor = git(["merge-base", "--is-ancestor", "HEAD", tip]);
-  if (ancestor.status === 1) {
+  if (ancestor.status === 1 && !(leftJobBranch && isPushed(git, currentBranch))) {
     throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
       "Current HEAD has commits outside the fetched base. Review the existing branch or detached commit before switching.");
   }
-  if (ancestor.status !== 0) {
+  if (ancestor.status !== 0 && ancestor.status !== 1) {
     throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not verify base ancestry; workspace preparation stopped.");
   }
   const local = git(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`]);

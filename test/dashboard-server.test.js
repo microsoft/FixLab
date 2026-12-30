@@ -7571,10 +7571,12 @@ test("hosted browser-only jobs pin the requested deployed target and deny writes
       "Validate https://portal.dev.example.test/ and https://unapproved.example.test/.",
       "Validate https://user:secret@portal.dev.example.test/."
     ]) {
-      const denied = await jsonRequest(url, "/api/jobs", { method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ request, mode: "playwright-only" }) });
-      assert.equal(denied.response.status, 400);
+      for (const selection of [{}, { browserTarget: "local", browserTargetDefaulted: true }]) {
+        const denied = await jsonRequest(url, "/api/jobs", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ request, mode: "playwright-only", ...selection }) });
+        assert.equal(denied.response.status, 400, request);
+      }
     }
     for (const testing of [
       { instructions: "Validate https://unapproved.example.test/" },
@@ -8254,14 +8256,14 @@ test("loads and starts one Azure DevOps multi-bug batch", async () => {
     commitFixture(repository);
     git(repository, ["remote", "set-url", "origin", repository]);
 
-    const started = await jsonRequest(url, "/api/jobs", {
+    const startJob = (pullRequestStrategy) => jsonRequest(url, "/api/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         request:
           "Azure DevOps Bug 101: First bug\n\nAzure DevOps Bug 202: Second bug",
         mode: "fix-and-validate",
-        pullRequestStrategy: "per-bug",
+        pullRequestStrategy,
         runAllUiScenarios: true,
         manualLocalhostTest: true,
         holdForManualLiveTest: true,
@@ -8269,9 +8271,12 @@ test("loads and starts one Azure DevOps multi-bug batch", async () => {
         workItems: loaded.body.workItems
       })
     });
+    const perBug = await startJob("per-bug");
+    assert.equal(perBug.response.status, 400);
+    assert.match(perBug.body.error, /one branch/);
+    const started = await startJob("common");
     assert.equal(started.response.status, 202, JSON.stringify(started.body));
     assert.equal(started.body.job.workItems.length, 2);
-    assert.equal(started.body.job.pullRequestStrategy, "per-bug");
     assert.equal(started.body.job.runAllUiScenarios, true);
     assert.equal(started.body.job.manualLocalhostTest, true);
     assert.equal(
@@ -8290,8 +8295,7 @@ test("loads and starts one Azure DevOps multi-bug batch", async () => {
     );
     assert.equal("description" in started.body.job.workItems[0], false);
     receivedPrompt = stagePrompt(receivedPrompt);
-    assert.match(receivedPrompt, /Pull request strategy: per-bug/);
-    assert.match(receivedPrompt, /isolated delivery unit/);
+    assert.match(receivedPrompt, /Pull request strategy: common/);
     assert.match(receivedPrompt, /every repository-defined Playwright\/UI scenario/);
     assert.match(receivedPrompt, /Keep the FixLab-owned frontend running/);
     assert.match(
@@ -8844,6 +8848,34 @@ test("branch sync blockers preserve the selected base and resume the same job", 
     assert.equal(calls[1].sessionId, calls[0].sessionId);
     assert.match(calls[1].prompt, /dashboard already prepared and verified.*from develop/);
     assert.match(calls[1].prompt, /wait for approval/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("a job blocked before its first session starts a new session when continued", async () => {
+  const repository = createAdmissionRepository();
+  const calls = [];
+  const executor = ({ prompt, resume }) => {
+    calls.push({ prompt, resume });
+    return { completion: Promise.resolve({ code: 0 }), terminate() {} };
+  };
+  const { dashboard, url } = await startDashboard(repository, executor);
+  git(repository, ["switch", "-c", "someone-elses-work"]);
+  const post = (path, body) => jsonRequest(url, path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+  });
+  try {
+    await post("/api/jobs", { request: "Fix issue", mode: "fix-and-validate", baseBranch: "develop" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal((await jsonRequest(url, "/api/job")).body.job.status, "blocked");
+    assert.equal(calls.length, 0);
+    git(repository, ["switch", "develop"]);
+    await post("/api/job/input", { action: "continue", details: "The checkout is on the base branch now." });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(calls[0].resume, false);
+    assert.match(calls[0].prompt, /Start this job again from intake/);
   } finally {
     await dashboard.close();
     rmSync(repository, { recursive: true, force: true });
@@ -14625,9 +14657,9 @@ test("dashboard live-test opt-out keeps local checks and persists explicit skipp
     assert.equal(body.skipLiveTest, false);
     assert.equal(body.job.skipLiveTest, true);
     assert.equal(body.job.stages["live-test"].status, "skipped");
-    assert.match(stagePrompt(buildJobPrompt({
-      request: "Fix the calculation.", mode: "fix-and-validate", browserEnabled: false
-    })), /focused local unit and regression checks/);
+    const offline = buildJobPrompt({ request: "Fix the calculation.", mode: "fix-and-validate", browserEnabled: false });
+    assert.match(stagePrompt(offline), /focused local unit and regression checks/);
+    assert.doesNotMatch(offline, /Run the live gate|synthesize the smallest scenario|execute its repository-defined live test|start stacks/);
   } finally {
     await second.dashboard.close();
     rmSync(repository, { recursive: true, force: true });

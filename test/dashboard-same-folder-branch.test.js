@@ -41,6 +41,9 @@ function fixture(options = {}) {
     if (command === "show-ref") { return { status: options.localBranch ? 0 : 1, stdout: "" }; }
     if (command === "remote") { return { status: 0, stdout: "origin\n" }; }
     if (command === "ls-tree") { return { status: 0, stdout: "" }; }
+    if (command === "ls-remote" && options.pushed && args.at(-1) === `refs/heads/${options.currentBranch}`) {
+      return { status: 0, stdout: `${tip}\t${args.at(-1)}\n` };
+    }
     if (command === "ls-remote") {
       return { status: options.remoteFailure ? 1 : 0, stdout: options.published ? `${tip}\trefs/heads/job\n` : "" };
     }
@@ -123,6 +126,16 @@ test("same-folder preparation blocks Git operations and ambiguous existing branc
   assertBlockedWithoutSwitch(otherBranch, "FIXLAB_BRANCH_REVIEW_REQUIRED");
   assert.equal(otherBranch.fetchCalls.length, 0);
   assertBlockedWithoutSwitch(fixture({ ancestor: 1 }), "FIXLAB_BRANCH_REVIEW_REQUIRED");
+});
+
+test("a new job can leave an earlier job branch only when its commits are safe", () => {
+  const earlier = "fixlab/job-11111111-2222-4333-8444-555555555555";
+  for (const options of [{ ancestor: 0 }, { ancestor: 1, pushed: true }]) {
+    assert.equal(fixture({ currentBranch: earlier, ...options }).run().branch, `fixlab/job-${jobId}`);
+  }
+  assertBlockedWithoutSwitch(fixture({ currentBranch: earlier, ancestor: 1 }), "FIXLAB_BRANCH_REVIEW_REQUIRED");
+  assertBlockedWithoutSwitch(fixture({ currentBranch: earlier, statuses: [" M source.js\0"] }),
+    "FIXLAB_BRANCH_UNCOMMITTED");
 });
 
 test("same-folder preparation never replaces local or published job branches", () => {

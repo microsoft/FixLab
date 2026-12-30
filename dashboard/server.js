@@ -1641,7 +1641,7 @@ export function buildJobPrompt({
       : browserTarget && testEvidence.mutationMode === "approved-write" ? "" : READ_ONLY_POST_GUIDANCE;
   }
   const efficient = !readOnly && workflow?.mode === "efficient";
-  const postPrLiveReview = allowsPostPrLiveReview({
+  const postPrLiveReview = browserEnabled && allowsPostPrLiveReview({
     mode, workflow, manualLocalhostTest, runAllUiScenarios, testEvidence, skipLiveTests, deferValidation
   });
   const unverifiedDraft = allowsUnverifiedDraft({
@@ -1901,13 +1901,13 @@ Repository requirements:
 ${COPILOT_EXECUTION_GUIDANCE}
 ${securityGuidance}
 ${RUNTIME_RECOVERY_GUIDANCE}
-${browserDataGuidance}
-${apiOnly ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
+${browserEnabled ? browserDataGuidance : ""}
+${apiOnly && browserEnabled ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
 ${!unverifiedDraft && allowsDraftIntegrationDeferral({ mode, workflow, manualLocalhostTest, runAllUiScenarios, testEvidence }) ? DRAFT_INTEGRATION_GUIDANCE : ""}
 ${skipLiveTests || useDeployedBackend ? `${OPTIONAL_INTEGRATION_GUIDANCE}\nSelected job choices: skipLiveTests=${skipLiveTests}; useDeployedBackend=${useDeployedBackend}; deferValidation=${deferValidation}.` : ""}
 ${!readOnly && !unverifiedDraft ? AUTONOMOUS_RECOVERY_GUIDANCE : ""}
 ${setupRecovery.length ? `Offline setup diagnostics to repair when needed for this task:\n${JSON.stringify(setupRecovery)}` : ""}
-- Reproduce on approved apps; start stacks only for changed code. Deployed baselines never prove unpublished fixes.
+- ${browserEnabled ? "Reproduce on approved apps; start stacks only for changed code. Deployed baselines never prove unpublished fixes." : "Reproduce with focused local tests only."}
 - New worktree: review \`fixlab onboard WORKTREE --from SOURCE --runtime RUNTIME\`; add \`--yes\` after scoped setup approval. Copy only non-sensitive \`worktreeSetup.files\`. Never copy credentials or browser state. Missing setup/auth/access blocks dependents; do not retry unchanged approvals or grant blanket path access. Sign-in and MFA remain human-controlled. In read-only modes, do not provision or alter configuration.
 - Inspect git status and effective diff; search task-relevant symbols and files only.
 - Reuse this job/session context. Do not reread unchanged files, repeat diagnosis, reinstall available dependencies or repeat broad checks without new evidence.
@@ -1915,14 +1915,10 @@ ${setupRecovery.length ? `Offline setup diagnostics to repair when needed for th
 ${readOnly ? "" : requestGuidance}
 ${readOnly ? "" : pullRequestGuidance}
 ${uiScenarioGuidance}
-${scenarioGuidance}
-${environmentGuidance}
-${applicationGuidance}
-${browserRecoveryGuidance}
-${videoGuidance}
+${browserEnabled ? [scenarioGuidance, environmentGuidance, applicationGuidance, browserRecoveryGuidance, videoGuidance].join("\n") : ""}
 ${stageInputs ? testingStageGuidance(stageInputs) : ""}
 ${!readOnly && baseBranch ? branchSyncInstructions(baseBranch) : ""}
-${manualLocalhostGuidance}
+${browserEnabled ? manualLocalhostGuidance : ""}
 ${readOnly ? "" : branchNamingGuidance}
 - ${readOnly ? "Do not edit files other than job-owned transient Playwright journeys and runner evidence. Do not create commits, push branches, create pull requests, or update pull requests. Report the pull-request outcome without creating or updating a pull request." : "Make the smallest complete change. Make no code change when none is needed."}
 ${readOnly ? "" : ENGINEERING_SUMMARY_GUIDANCE}
@@ -1936,13 +1932,13 @@ ${readOnly ? "" : `- Saved delivery workflow: ${unverifiedDraft ? "explicit unve
 - ${unverifiedDraft ? "Do not run local checks or live tests for this explicitly unverified draft. Preserve every gate as not run or its actual previous outcome." : playwrightOnly ? "Run only setup commands strictly required to launch the profile-defined applications and focused Playwright journey. Do not reinstall dependencies that are already available." : "Run the focused repository-owned tests, type-checks, and builds needed for the affected surface and risk. Preserve exact results."}
 - Run verbose tests/builds/lint/type/package checks via \`fixlab exec --stage <stage> -- <command> [args...]\`. PowerShell drops unquoted \`--\`: use \`'--'\`; never wrap \`fixlab exec\` in \`cmd /c\`. Keep compact results; private evidence for exact diagnostics only.
 - \`--reuse\`: deterministic local validation only; unchanged command/args, Git state, cwd, profile/stage. Never reuse startup, health, authentication, Playwright/live/external-data checks, installs, deployments or mutations.
-- ${postPrLiveReview ? "After the user accepts post-PR live testing, run the independently ready focused live gate and preserve unrelated blockers separately." : "Do not skip Playwright merely because an unrelated non-browser test, build, or backend startup is failed or blocked. Run the live gate when frontend, authentication, safe data and journey are independently ready; retain the other blocker."}
+${browserEnabled ? `- ${postPrLiveReview ? "After the user accepts post-PR live testing, run the independently ready focused live gate and preserve unrelated blockers separately." : "Do not skip Playwright merely because an unrelated non-browser test, build, or backend startup is failed or blocked. Run the live gate when frontend, authentication, safe data and journey are independently ready; retain the other blocker."}
 - Use local-stack only for profile-defined application startup and health. Do not mark local-stack failed because a separate test, type-check, lint, or production build failed; preserve those diagnostics separately.
 - Reuse an equivalent repository Playwright journey; otherwise synthesize the smallest scenario with measurable assertions for expected behavior before execution.
-- Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation.
+- Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation.` : disabledBrowserGuidance}
 - Do not add a newly generated authenticated test such as \`*.auth.spec.ts\` to the product change unless the user explicitly requests permanent browser-test coverage or repository instructions require that exact persisted test.
 - Existing repository-owned Playwright tests may be changed only when the reported product behavior directly requires that regression update; do not broaden the pull request to repair unrelated or stale browser journeys.
-${testDataGuidance}
+${browserEnabled ? testDataGuidance : ""}
 ${readOnly ? "" : unverifiedDraft ? UNVERIFIED_DRAFT_GUIDANCE : efficient ? efficientWorkflowGuidance(workflow, { postPrLiveReview }) : `- After focused regression, transient cleanup and diff review, commit/push the authorized checkpoint; create or update a draft pull request before remaining independent validation completes.
 - Start long-running independent validation commands in parallel when supported; update the same PR with actual results/risks/checkpoints, never duplicate.
 - Keep the pull request draft and clearly marked validation-in-progress for pending/blocked/failed/unaccepted skipped gates or approvals. Mark ready/pr passed only after required gates pass or repository policy explicitly accepts the outcome.`}
@@ -1953,8 +1949,8 @@ ${readOnly ? "" : USER_FRIENDLY_UPDATE_GUIDANCE}
 ${readOnly ? "" : PR_LEARNING_GUIDANCE}
 ${!readOnly && workflow?.reviewTeams?.length ? `${PR_TEAM_REVIEW_GUIDANCE}\nReviewed team identities: ${JSON.stringify(workflow.reviewTeams)}. Profile changes require a fresh review.` : ""}
 ${workItemValidationEvidenceGuidance({ mode, testEvidence, skipLiveTests, deferValidation })}
-- ${PORTAL_SCREENSHOT_GUIDANCE}
-- ${postPrLiveReview ? "Only after live-test acceptance, start profile-defined apps and validate the matching PR checkout; deployed baselines never prove unpublished changes." : "Start only applications defined by the repository profile; execute its repository-defined live test in the approved environment. Do not invent or hardcode environment choices."}
+${browserEnabled ? `- ${PORTAL_SCREENSHOT_GUIDANCE}
+- ${postPrLiveReview ? "Only after live-test acceptance, start profile-defined apps and validate the matching PR checkout; deployed baselines never prove unpublished changes." : "Start only applications defined by the repository profile; execute its repository-defined live test in the approved environment. Do not invent or hardcode environment choices."}` : ""}
 - ${playwrightOnly ? "Record setup/auth/startup, Playwright results, skips, blockers and risks." : "Record diagnosis/surface, diff, review, local/startup/live results, skips, blockers and risks."}
 - Human interaction: only ${postPrLiveReview ? "post-PR live-test choice/PR review, " : ""}authentication, unsafe-data approval, deployment/PR approval or irreducible blockers.
 - Human blockers: emit FIXLAB_STAGE|stage|blocked|exact action and affected bugs; skip dependents, exit; dashboard input resumes.
@@ -5520,6 +5516,11 @@ export function createDashboardServer({
     }
     if (job.browserSessionNotStarted) {
       resume = false;
+    }
+    // Branch setup never finished, so no runtime session was created to resume.
+    if (resume && job.sameFolderPreparationPending && !job.sameFolderBranch) {
+      resume = false;
+      prompt = buildFreshRetryPrompt(job, prompt);
     }
     if (job.permissionPreflight && !job.permissionPreflightReviewed && !job.permissionRequest) {
       job.permissionRequest = newPermissionRequest({ preflight: true });
@@ -9527,6 +9528,15 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           error: "The prior job has no verified same-folder branch receipt. Review its existing branch or PR before restarting." });
         return;
       }
+      // These checkouts pin a job to one branch, so separate per-bug branches could never complete.
+      if (!sapJob && pullRequestStrategy === "per-bug" && body.mode === "fix-and-validate" && !assignedWorkspace &&
+          [undefined, "shared"].includes(repositoryProfile.worktreeSetup?.mode) &&
+          extractBugResults(requestText, Array.isArray(body.workItems) ? body.workItems : []).length > 1) {
+        sendJson(response, 400, {
+          error: "Separate pull requests per bug are not available because this checkout keeps each job on one branch. Start one job per bug, or choose one common pull request."
+        });
+        return;
+      }
       const branchIntent = sapJob ? null : classifySameFolderIntent(body);
       if (branchIntent === "invalid") {
         sendJson(response, 400, { error: "branchAction must be new or reuse." });
@@ -9637,10 +9647,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           const texts = [requestText, testingInput.instructions, ...testingInput.files.map((file) =>
             file.content ?? readFileSync(resolve(resolvedRepository, file.path), "utf8"))];
           const matched = matchSuppliedBrowserTarget(repositoryProfile, texts, resolvedRepository);
-          if (matched || !defaultedLocal) {
-            browserTargetTexts = texts;
-            targetId = matched?.id;
-          }
+          // Keep the texts even without a match so an unapproved site is still rejected below.
+          browserTargetTexts = texts;
+          if (matched || !defaultedLocal) { targetId = matched?.id; }
           if (matched && !targetEnvironment) { targetEnvironment = matched.environment; }
         }
         if (targetId && targetId !== "local" && !targetEnvironment) {

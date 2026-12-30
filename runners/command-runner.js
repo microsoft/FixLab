@@ -1,4 +1,18 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+
+// POSIX children lead their own process group, so the whole tree can be signalled.
+function stopTree(child) {
+  if (!Number.isInteger(child.pid)) { return; }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") { throw error; }
+  }
+}
 
 export function runRegisteredCommand({
   executable,
@@ -18,13 +32,20 @@ export function runRegisteredCommand({
       cwd,
       env,
       shell: false,
-      windowsHide: true
+      windowsHide: true,
+      detached: process.platform !== "win32"
     });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
+    let unconfirmed;
+    const timeoutError = `registered command timed out after ${timeoutMs}ms`;
     const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error(`registered command timed out after ${timeoutMs}ms`));
+      timedOut = true;
+      unconfirmed = setTimeout(() => {
+        reject(new Error(`${timeoutError}; its process tree could not be confirmed stopped`));
+      }, 10_000);
+      stopTree(child);
     }, timeoutMs);
     child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
     child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
@@ -34,6 +55,11 @@ export function runRegisteredCommand({
     });
     child.once("close", (code, signal) => {
       clearTimeout(timer);
+      clearTimeout(unconfirmed);
+      if (timedOut) {
+        reject(new Error(timeoutError));
+        return;
+      }
       resolve({
         status: code === 0 ? "passed" : "failed",
         code,
