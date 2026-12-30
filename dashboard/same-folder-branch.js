@@ -71,7 +71,9 @@ function setupFilesLeavingBranch(git, root, profile, tip) {
   }
   const saved = [];
   let total = 0;
-  for (const name of new Set([".github/fixlab/repository-profile.json", ...files])) {
+  const names = [".github/fixlab/repository-profile.json", ...files]
+    .map((name) => typeof name === "string" ? name.replaceAll("\\", "/") : name);
+  for (const name of new Set(names)) {
     if (typeof name !== "string" || !/^\.github\/fixlab\/[^\\]+$/u.test(name) ||
         /(?:^|\/)(?:\.git|node_modules|\.auth|\.edge-profile|\.npmrc|\.env(?:\.[^/]*)?)(?:\/|$)|\.(?:pem|key|pfx|p12)$/iu.test(name)) {
       continue;

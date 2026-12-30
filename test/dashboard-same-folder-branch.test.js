@@ -242,7 +242,7 @@ test("switching to a base without configured tracked helpers preserves local set
   const result = prepareSameFolderBranch({
     repository, jobId, baseBranch: "main", resourcesRunning: false, reviewedNewBranch: true,
     reviewedSource: { branch: "feature", tip: source },
-    profile: { worktreeSetup: { files: [name, keyName] } },
+    profile: { worktreeSetup: { files: [name.replaceAll("/", "\\"), keyName] } },
     fetchBase: () => ({ base: "main", tip: base })
   });
   assert.equal(result.tip, base);
