@@ -518,6 +518,14 @@ Instruction files are limited to 4,000 characters; scripts and fixtures to
 64 KiB each. All paths must remain inside the repository after resolving links.
 Use only non-sensitive inputs and synthetic fixtures.
 
+Any language with a command-line test tool can be configured. Use framework
+`command` when there is no specific type. `fixlab init` and dashboard setup
+suggest commands for npm, .NET, pytest, Maven, Gradle, Go, Cargo and CTest
+projects. Suggestions are not run, verified or saved: review one and add it to
+`testing.runners` yourself. The tools themselves must already be installed.
+Live browser and API validation is separate; it runs through Playwright against a
+running application.
+
 For Python-only repositories, adapt
 [the pytest example](../examples/python-repository-profile.json), install the
 repository's normal Python/pytest dependencies, and run

@@ -5120,6 +5120,12 @@ async function discoverSetupWorkspace() {
         card.className = "setup-status-card";
         card.innerHTML = `<strong>${escapeSetupHtml(component.id)}</strong><span>${escapeSetupHtml(component.technology)}</span><small>${escapeSetupHtml(component.path)}</small>`;
         return card;
+      }),
+      ...(result.proposed.suggestedTestRunners ?? []).map((runner) => {
+        const card = document.createElement("article");
+        card.className = "setup-status-card";
+        card.innerHTML = `<strong>Suggested test command</strong><span>${escapeSetupHtml(`${runner.command.executable} ${runner.command.args.join(" ")}`)}</span><small>${escapeSetupHtml(runner.workingDirectory)} — not run or verified</small>`;
+        return card;
       })
     );
     if (components.length === 0) {

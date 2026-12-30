@@ -255,13 +255,72 @@ function isManifest(name) {
     }
     return { applications: applications.slice(0, 30), runners: runners.slice(0, 30) };
   }
+// Proposals only: each needs evidence in the manifest and stays unverified until a person adds it to testing.runners.
+function suggestTestRunners(root, discoveries) {
+  const stacks = [
+    { id: "node", framework: "node", executable: "npm", args: ["test"],
+      matches: (entry) => entry.manifest === "package.json",
+      evidence: (content) => {
+        try {
+          const script = JSON.parse(content)?.scripts?.test;
+          return typeof script === "string" && !script.includes("no test specified");
+        } catch { return false; }
+      } },
+    { id: "dotnet", framework: "dotnet", executable: "dotnet", args: ["test"],
+      matches: (entry) => entry.manifest.endsWith(".csproj"),
+      evidence: (content) => /Microsoft\.NET\.Test\.Sdk/u.test(content) },
+    { id: "python", framework: "pytest", executable: "python", args: ["-m", "pytest", "-q"],
+      matches: (entry) => entry.manifest === "pyproject.toml",
+      evidence: (content) => /\bpytest\b/u.test(content) },
+    { id: "maven", framework: "command", executable: "mvn", args: ["test"],
+      matches: (entry) => entry.manifest === "pom.xml" },
+    { id: "gradle", framework: "command", executable: "gradle", args: ["test"],
+      matches: (entry) => ["build.gradle", "build.gradle.kts"].includes(entry.manifest) },
+    { id: "go", framework: "command", executable: "go", args: ["test", "./..."],
+      matches: (entry) => entry.manifest === "go.mod" },
+    { id: "rust", framework: "command", executable: "cargo", args: ["test"],
+      matches: (entry) => entry.manifest === "Cargo.toml" },
+    { id: "cpp", framework: "command", executable: "ctest",
+      args: ["--test-dir", "build", "--output-on-failure"],
+      matches: (entry) => entry.manifest === "CMakeLists.txt",
+      evidence: (content) => /\b(?:enable_testing\s*\(|include\s*\(\s*CTest\b)/iu.test(content) }
+  ];
+  const depth = (directory) => directory === "." ? 0 : directory.split(/[\\/]/u).length;
+  const runners = [];
+  for (const stack of stacks) {
+    const directories = [];
+    const matches = discoveries.filter(stack.matches)
+      .map((entry) => ({ entry, directory: dirname(entry.path).replaceAll("\\", "/") }))
+      .sort((a, b) => depth(a.directory) - depth(b.directory) || a.directory.localeCompare(b.directory));
+    for (const { entry, directory } of matches) {
+      // A parent project already runs its nested modules.
+      if (directories.some((parent) => parent === "." || directory === parent ||
+          directory.startsWith(`${parent}/`))) {
+        continue;
+      }
+      if (stack.evidence && !stack.evidence(readDiscoveryFile(root, entry.path) ?? "")) {
+        continue;
+      }
+      directories.push(directory);
+      runners.push({
+        id: directories.length === 1 ? stack.id : `${stack.id}-${directories.length}`,
+        framework: stack.framework,
+        workingDirectory: directory,
+        command: { executable: stack.executable, args: [...stack.args] },
+        testPatterns: []
+      });
+    }
+  }
+  return runners.slice(0, 20);
+}
+
 export function scanRepositoryCapabilities(repository) {
   const root = resolve(repository);
   if (!existsSync(root)) {
     throw new Error("repository does not exist");
   }
   const discoveries = [];
-  const ignored = new Set(["node_modules", ".git", "dist", "build", "coverage"]);
+  const ignored = new Set(["node_modules", ".git", "dist", "build", "coverage", "target", "vendor", ".venv", "venv"]);
 
   function visit(directory, depth) {
     if (depth > 3) {
@@ -346,6 +405,7 @@ export function scanRepositoryCapabilities(repository) {
     },
     components,
     discoveries,
+    suggestedTestRunners: suggestTestRunners(root, discoveries),
     approvalRequired: true
   };
 }

@@ -12,6 +12,7 @@ import { dashboardAudit, dashboardControl, dashboardConversation } from "../mcp/
 import { randomUUID } from "node:crypto";
 import { auditToolEvent } from "../dashboard/execution-audit.js";
 import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
+import { configuredTestRunners } from "../dashboard/testing.js";
 
 const server = fileURLToPath(new URL("../mcp/server.js", import.meta.url));
 
@@ -535,6 +536,34 @@ test("onboarding maps root manifests to the repository root and root components 
     assert.deepEqual(JSON.parse(impact.result.content[0].text).affectedComponents.map(({ id }) => id), ["root"]);
   } finally {
     await client.stop();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("onboarding suggests usable test runners for each stack only with evidence", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-multi-stack-"));
+  const files = {
+    "api/pyproject.toml": "[project.optional-dependencies]\ntest = ['pytest']\n",
+    "lib/pyproject.toml": "[project]\nname = 'untested'\n",
+    "java/pom.xml": "<project/>",
+    "java/module/pom.xml": "<project/>",
+    "android/build.gradle.kts": "",
+    "go/go.mod": "module sample\n",
+    "rust/Cargo.toml": "[package]\n",
+    "native/CMakeLists.txt": "enable_testing()\n",
+    "tool/CMakeLists.txt": "project(tool)\n",
+    "web/package.json": JSON.stringify({ scripts: { test: "echo \"Error: no test specified\"" } })
+  };
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(join(repository, path, ".."), { recursive: true });
+      writeFileSync(join(repository, path), content);
+    }
+    const { suggestedTestRunners } = scanRepositoryCapabilities(repository);
+    assert.deepEqual(suggestedTestRunners.map(({ id, workingDirectory }) => `${id}:${workingDirectory}`).sort(),
+      ["cpp:native", "go:go", "gradle:android", "maven:java", "python:api", "rust:rust"]);
+    assert.equal(configuredTestRunners({ testing: { runners: suggestedTestRunners } }, repository).length, 6);
+  } finally {
     rmSync(repository, { recursive: true, force: true });
   }
 });

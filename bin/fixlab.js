@@ -596,6 +596,9 @@ function init(repository) {
     if (proposal.components.length > 50) {
       console.log("Additional discovery results omitted; review the repository before configuration.");
     }
+    for (const runner of proposal.suggestedTestRunners) {
+      console.log(`  Suggested test runner (unverified): ${runner.id}: ${runner.command.executable} ${runner.command.args.join(" ")} in ${redactCommandForDisplay(runner.workingDirectory)}`);
+    }
   } catch (error) {
     console.log(`Discovery blocked: ${redactCommandForDisplay(error.message)}`);
   }
