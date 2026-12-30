@@ -106,6 +106,15 @@ function branchForJob(profile, jobId) {
   return `${prefix}/fixlab-${jobId}`;
 }
 
+// The base to use when none is selected; empty means origin's default branch.
+export function configuredBaseBranch(profile, repository, git = gitFor(repository)) {
+  const branch = profile?.worktreeSetup?.baseBranch ?? profile?.pullRequests?.defaultTargetBranch;
+  if (!branch) { return ""; }
+  const ref = `refs/heads/${validateBaseBranch(branch)}`;
+  const published = requireSuccess(git(["ls-remote", "--heads", "--", "origin", ref]), "Configured base branch check");
+  return published.split(/\r?\n/u).some((line) => line.split("\t")[1] === ref) ? branch : "";
+}
+
 // A branch FixLab created for an earlier job, which a finished job leaves checked out.
 function isJobBranch(profile, branch) {
   const id = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.exec(branch)?.[0];
@@ -164,7 +173,7 @@ export function prepareSameFolderBranch({
     throw failure("FIXLAB_BRANCH_GIT_ERROR", "Could not identify the current branch; workspace preparation stopped.");
   }
   const currentBranch = current.status === 0 ? current.stdout.trim() : "";
-  let base = baseBranch;
+  let base = baseBranch || configuredBaseBranch(profile, repository, git);
   if (!base) {
     const remoteHead = requireSuccess(git(["ls-remote", "--symref", "origin", "HEAD"]), "Remote default branch discovery");
     const match = /^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/mu.exec(remoteHead);
@@ -177,7 +186,7 @@ export function prepareSameFolderBranch({
   const leftJobBranch = currentBranch !== base && isJobBranch(profile, currentBranch);
   if (currentBranch && currentBranch !== base && !leftJobBranch) {
     throw failure("FIXLAB_BRANCH_REVIEW_REQUIRED",
-      "The current branch is not the selected base. Review whether to reuse the existing job or PR branch before switching.");
+      `The current branch '${currentBranch}' is not the selected base '${base}'. Review whether to reuse the existing job or PR branch before switching.`);
   }
   let fetched;
   try {

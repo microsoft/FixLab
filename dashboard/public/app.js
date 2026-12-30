@@ -1971,7 +1971,7 @@ function approvalCount(job) {
   const requests = job.runtimeRequests ?? [];
   return requests.length + Number(Boolean(job.permissionRequest)) +
     Number(Boolean(job.sourceEditReview && !requests.some((request) => request.id === job.sourceEditReview.requestId))) +
-    Number(Boolean(job.workspaceReview)) + (job.pendingInputCount ?? 0);
+    Number(Boolean(job.workspaceReview));
 }
 
 function renderApprovalIndicator(job) {
@@ -2065,7 +2065,7 @@ function renderConversation(job, isActive) {
   document.querySelector("#conversation-state").hidden = !job;
   const pending = isActive ? job?.runtimeRequests?.[0] : null;
   const waiting = Boolean(pending || (isActive && (job?.permissionRequest ||
-    job?.sourceEditReview || job?.workspaceReview || job?.pendingInputCount ||
+    job?.sourceEditReview || job?.workspaceReview ||
     job?.status === "blocked" || job?.status === "failed")));
   document.querySelector("#conversation-state").classList.toggle("waiting", waiting);
   needsResponse.hidden = !waiting;

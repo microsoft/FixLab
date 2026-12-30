@@ -1204,6 +1204,8 @@ test("pending approvals highlight chat on desktop and mobile until resolved", as
   await mockChatWorkspace(page, { job });
   await page.route("**/api/job/runtime-response", async (route) => {
     job.runtimeRequests = [];
+    // A queued comment is not an approval.
+    job.pendingInputCount = 1;
     await route.fulfill({ contentType: "application/json", body: JSON.stringify({ job }) });
   });
   await page.setViewportSize({ width: 1440, height: 900 });

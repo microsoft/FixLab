@@ -86,6 +86,14 @@ test("same-folder preparation creates a job branch from the selected or remote d
   }
 });
 
+test("a blank base uses the repository's configured branch before the remote default", () => {
+  const profile = { pullRequests: { defaultTargetBranch: "develop" } };
+  const f = fixture({ currentBranch: "develop", defaultBase: "main", pushed: true });
+  assert.equal(f.run({ profile }).base, "develop");
+  assert.equal(f.fetchCalls[0].base, "develop");
+  assert.equal(fixture().run({ profile }).base, "main");
+});
+
 test("same-folder preparation allows detached HEAD only when it is on the fetched base", () => {
   const f = fixture({ detached: true });
   assert.equal(f.run().branch, `fixlab/job-${jobId}`);

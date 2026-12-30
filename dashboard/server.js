@@ -47,7 +47,7 @@ import {
 } from "./testing.js";
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
-import { prepareSameFolderBranch } from "./same-folder-branch.js";
+import { configuredBaseBranch, prepareSameFolderBranch } from "./same-folder-branch.js";
 import { staleDependencies, staleDependencyNotice } from "./dependency-drift.js";
 import { createExecutionAttempt, createNextAttempt } from "../core/attempt-manager.js";
 import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
@@ -6434,7 +6434,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         const { job, profile } = await dirtyPlanJob(body);
         const lease = executorLease.acquire(job.id);
         try {
-          const baseBranch = job.baseBranch || remoteDefaultBranch(resolvedRepository);
+          const selectedBase = job.baseBranch || configuredBaseBranch(profile, resolvedRepository);
+          const baseBranch = selectedBase || remoteDefaultBranch(resolvedRepository);
           const review = reviewDiscardWorkspace(resolvedRepository, profile);
           const root = realpathSync.native(resolvedRepository);
           const info = lstatSync(root);
@@ -6444,7 +6445,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           if (dirtyPlans.size >= 20) { throw new Error("Too many workspace reviews are pending; retry after they expire."); }
           const plan = { id: randomUUID(), jobId: job.id, createdAt: Date.now(), root,
             dev: info.dev, ino: info.ino, profileRevision: hash(JSON.stringify(profile)),
-            baseBranch, remoteDefault: !job.baseBranch, review };
+            baseBranch, remoteDefault: !selectedBase, review };
           dirtyPlans.set(plan.id, plan);
           sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: job.id,
             repository: root, branch: review.branch, head: review.head, baseBranch,
@@ -6548,7 +6549,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (assignedWorkspace || profile.worktreeSetup?.mode) {
           throw new Error("This repository uses a separate reviewed workspace workflow.");
         }
-        const baseBranch = body.baseBranch ? validateBaseBranch(body.baseBranch) : remoteDefaultBranch(resolvedRepository);
+        const selectedBase = body.baseBranch ? validateBaseBranch(body.baseBranch) :
+          configuredBaseBranch(profile, resolvedRepository);
+        const baseBranch = selectedBase || remoteDefaultBranch(resolvedRepository);
         const root = realpathSync.native(resolvedRepository);
         const info = lstatSync(root);
         for (const [id, plan] of branchPlans) {
@@ -6557,7 +6560,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (branchPlans.size >= 20) { throw new Error("Too many branch reviews are pending; retry after they expire."); }
         const plan = { id: randomUUID(), jobId: randomUUID(), createdAt: Date.now(),
           fingerprint: branchReviewFingerprint(body), profileRevision: hash(JSON.stringify(profile)),
-          root, dev: info.dev, ino: info.ino, baseBranch, remoteDefault: !body.baseBranch };
+          root, dev: info.dev, ino: info.ino, baseBranch, remoteDefault: !selectedBase };
         branchPlans.set(plan.id, plan);
         sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: plan.jobId,
           repository: root, baseBranch, action: "new",
