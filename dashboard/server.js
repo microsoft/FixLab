@@ -48,6 +48,7 @@ import {
 import { buildAdoTestFile } from "./public/test-specifications.js";
 import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
 import { prepareSameFolderBranch } from "./same-folder-branch.js";
+import { staleDependencies, staleDependencyNotice } from "./dependency-drift.js";
 import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
 import { discoverLiveTests } from "./live-discovery.js";
 import { liveConfigurationView, updateLiveConfiguration } from "./live-configuration.js";
@@ -5900,9 +5901,18 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     job.executionWindows = job.executionWindows.slice(-20);
     let executionFinished = false;
     let lateOutputReported = false;
+    let dependencyNotice = "";
+    try {
+      dependencyNotice = staleDependencyNotice(staleDependencies(resolvedRepository, loadRepositoryProfile(resolvedRepository)));
+    } catch {
+      // An unreadable profile is reported by the job's own setup checks.
+    }
+    if (dependencyNotice) {
+      pushActivity(job, { timestamp: new Date().toISOString(), stage: "intake", message: dependencyNotice });
+    }
     const executorPrompt = (job.prestartFrontend && job.targetEnvironment.toLowerCase() === "local"
       ? `${prompt}\nReact warm-up is requested in parallel in the dashboard repository. Before live testing, reuse that server only after its profile health check passes and you verify it serves the checkout containing the changes being validated. If using another isolated worktree, start the correct checkout instead; a healthy baseline server does not prove the fix. Never mark local-stack passed merely because warm-up was requested.`
-      : prompt) + sharedWorktreeGuidance(job.sharedWorkspace);
+      : prompt) + (dependencyNotice ? `\n${dependencyNotice}` : "") + sharedWorktreeGuidance(job.sharedWorkspace);
     if (!resume) { job.promptBytes = Buffer.byteLength(executorPrompt); }
     try {
       handle = executor({

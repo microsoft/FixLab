@@ -1531,6 +1531,12 @@ Jobs retain this policy across holds and recovery. Remove the startup option
 to enable live validation for new jobs; existing results are not rewritten.
 Retries retain the policy-skipped browser stages while rerunning local checks.
 
+When a job starts, FixLab compares the direct dependencies installed in each
+profile working directory with `package-lock.json`. A mismatch is shown in the
+job activity, and the job's agent is told to run `npm ci` under its normal
+approval rules before building or testing. A linked `node_modules` folder is
+reported instead of reinstalled. Only npm lock files are checked.
+
 Interrupted capture windows close at the last recorded activity. Shutdown
 waits for the owned executor to exit before preserving eligible screenshots
 and videos from all temporary allowlisted roots and removing private inputs.

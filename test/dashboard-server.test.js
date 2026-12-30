@@ -10020,6 +10020,45 @@ test("restarting a failed job advances the waiting queue without changing FIFO o
   }
 });
 
+test("job prompt asks for a reinstall when installed packages do not match the lock file", async () => {
+  const repository = createRepository();
+  const install = (name, version) => {
+    mkdirSync(join(repository, "node_modules", name), { recursive: true });
+    writeFileSync(join(repository, "node_modules", name, "package.json"), JSON.stringify({ name, version }));
+  };
+  writeFileSync(join(repository, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {
+    "": { dependencies: { "stale-pkg": "^18.0.0", "current-pkg": "^1.0.0" }, optionalDependencies: { "platform-pkg": "^1.0.0" } },
+    "node_modules/stale-pkg": { version: "18.3.1" },
+    "node_modules/current-pkg": { version: "1.0.0" },
+    "node_modules/platform-pkg": { version: "1.0.0", optional: true }
+  } }));
+  writeFileSync(join(repository, ".gitignore"), "node_modules/\n");
+  install("stale-pkg", "17.0.2");
+  install("current-pkg", "1.0.0");
+  const prompts = [];
+  const { dashboard, url } = await startDashboard(repository, (input) => {
+    prompts.push(input.prompt);
+    return { completion: new Promise(() => {}), terminate() {} };
+  });
+  try {
+    const started = await jsonRequest(url, "/api/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ request: "Fix the form.", requestType: "bug-fix", mode: "validate-only" })
+    });
+    assert.equal(started.response.status, 202);
+    for (let attempt = 0; attempt < 100 && prompts.length === 0; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.match(prompts[0], /stale-pkg installed 17\.0\.2, locked 18\.3\.1/);
+    assert.match(prompts[0], /Run `npm ci` there/);
+    assert.doesNotMatch(prompts[0], /current-pkg|platform-pkg/);
+  } finally {
+    await dashboard.close();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
 test("dashboard queues concurrent jobs and starts the next passed job", async () => {
   const repository = createRepository();
   let resolveJob;
