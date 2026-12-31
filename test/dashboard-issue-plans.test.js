@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -9,6 +9,7 @@ import { compileIssuePlan, executeBrowserPlan, executeTracePlan, issuePlanConfig
 import Reporter from "../bin/issue-plan-reporter.js";
 import { createHash } from "node:crypto";
 import { claimErrorPreviewApproval, readErrorPreviewApproval, sanitizeErrorPreview } from "../dashboard/error-preview.js";
+import { issuePlanEnvironment } from "../dashboard/validation-environments.js";
 
 test("single-record error preview requires exact fresh approval and never exports raw diagnostics", async t => {
   const f = fixture(t);
@@ -92,6 +93,17 @@ test("error preview redacts before truncating and omits payloads, credentials an
   assert.equal(sanitizeErrorPreview("Error 'unclosed-private-value").message, null);
 });
 
+test("an unselected environment uses DEV for browser issue plans or asks before starting", () => {
+  const profile = { environments: ["sit", "Dev"], browserAutomation: { testSynthesis: { issuePlans: {} } } };
+  assert.equal(issuePlanEnvironment(profile, ""), "Dev");
+  assert.equal(issuePlanEnvironment(profile, "sit"), "sit");
+  assert.equal(issuePlanEnvironment({ environments: ["dev"] }, ""), "");
+  assert.equal(issuePlanEnvironment({ ...profile, environments: ["local"],
+    browserAutomation: { ...profile.browserAutomation, enabled: false } }, ""), "");
+  assert.throws(() => issuePlanEnvironment({ ...profile, environments: ["sit", "uat"] }, ""),
+    /Choose a Validation environment in Run options \(sit, uat\)/u);
+});
+
 function fixture(t) {
   const repository = mkdtempSync(join(tmpdir(), "fixlab-issue-plan-"));
   t.after(() => rmSync(repository, { recursive: true, force: true }));
@@ -124,6 +136,13 @@ function fixture(t) {
   writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"), JSON.stringify(profile));
   return { repository, profile, policy, options, trace, browser, configuration };
 }
+
+test("missing configured browser helpers give actionable setup guidance", t => {
+  const f = fixture(t);
+  unlinkSync(join(f.repository, "browser", "fixture.mjs"));
+  assert.throws(() => issuePlanConfiguration(f.repository, f.profile, "dev"),
+    /configured FixLab helper is missing.*Restore the reviewed repository setup files/u);
+});
 
 test("issue-driven trace compilation binds source, environment, revision, window and metadata projection", t => {
   const f = fixture(t);

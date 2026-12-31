@@ -208,6 +208,7 @@ export function validationGates(profile, mode) {
       reuse: gate.reuse === true && reusableValidationCommand(gate.command, gate.args),
       required: gate.required === true,
       requiresLiveIntegration: gate.requiresLiveIntegration ?? (gate.stage === "live-test"),
+      skipWhenLiveTestsSkipped: gate.requiresLiveIntegration ?? ["local-stack", "live-test"].includes(gate.stage),
       kind: gate.kind ?? (/^(?:test|test:|--test)/.test(gate.args[0] === "run" ? gate.args[1] ?? "" : gate.args[0] ?? "")
         ? "tests" : gate.args.includes("build") ? "builds" : "checks"),
       stage: gate.stage ?? "review",
@@ -237,9 +238,10 @@ export function defaultValidationIntent(profile, mode = "fix-and-validate") {
 
 export class ValidationSession {
   constructor(repository, profile, mode, {
-    validationIntent, baseCommit, history = { complete: true, gates: [] }, advisory = false
+    validationIntent, baseCommit, history = { complete: true, gates: [] }, advisory = false, skipLiveTest = false
   } = {}) {
     this.repository = realpathSync(repository);
+    this.skipLiveTest = skipLiveTest;
     this.gates = validationGates(profile, mode);
     this.policy = mode === "playwright-only" ? null : validationScopePolicy(profile, this.gates);
     this.validationIntent = validationIntent ?? defaultValidationIntent(profile, mode);
@@ -333,7 +335,12 @@ export class ValidationSession {
     }
   }
 
+  skipsLiveGate(gate) {
+    return this.skipLiveTest && gate.skipWhenLiveTestsSkipped;
+  }
+
   required(gate, scope) {
+    if (this.skipsLiveGate(gate)) { return false; }
     if (gate.liveTestPhase || scope === "all" || this.results.has(gate.id)) {
       return true;
     }
@@ -391,7 +398,7 @@ export class ValidationSession {
         applications: this.scopeResult.applications,
         browserApplicable: this.scopeResult.browserApplicable
       } : {}),
-      fullValidationPassed: !this.error && this.gates !== null && this.gates.every((gate) =>
+      fullValidationPassed: !this.error && this.gates !== null && !this.gates.some((gate) => this.skipsLiveGate(gate)) && this.gates.every((gate) =>
         !this.required(gate, scope) || this.results.get(gate.id)?.status === "passed"),
       message: this.error ?? (this.gates === null
         ? "Configure validation.gates for executor-backed readiness."
@@ -410,7 +417,7 @@ export class ValidationSession {
         requiresLiveIntegration: gate.requiresLiveIntegration,
         required: this.blocking(gate, scope),
         ...Object.fromEntries(Object.entries(
-          this.results.get(gate.id) ?? (this.required(gate, scope)
+          (this.skipsLiveGate(gate) ? { status: "skipped", reason: "Live validation was explicitly skipped; application behavior remains unverified." } : this.results.get(gate.id)) ?? (this.required(gate, scope)
             ? { status: "pending" }
             : { status: "not-applicable", reason })
         ).filter(([key]) => key !== "state"))
@@ -459,6 +466,9 @@ export class ValidationSession {
     const gate = this.gates?.find((candidate) => candidate.id === id);
     if (!gate) {
       throw new Error("Unknown required validation gate.");
+    }
+    if (this.skipsLiveGate(gate)) {
+      throw new Error("Live validation was explicitly skipped for this dashboard job.");
     }
     if (JSON.stringify(profile) !== this.profile) {
       this.error = "Repository profile changed; start a new job with reviewed gates.";

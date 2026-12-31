@@ -124,7 +124,7 @@ function question() {
       appendMessage("FixLab", `${field.label}${hint ? ` Suggested: ${hint}` : ""}`);
       document.querySelector("#repository-onboarding-label").textContent = field.label;
       wizardAnswer.value = "";
-      wizardAnswer.placeholder = hint;
+      wizardAnswer.placeholder = hint || (field.optional ? "Optional: leave blank and submit to skip" : "");
       suggested.hidden = !hint;
       wizardAnswer.focus();
       return;
@@ -180,6 +180,34 @@ document.querySelector("#add-local-repository").addEventListener("click", () => 
   openWorkspaceSection("repository-onboarding-chat");
   wizardAnswer.focus();
 });
+document.addEventListener("fixlab:guided-live-values", (event) => {
+  if (!wizard) { return; }
+  wizard.guided = event.detail;
+  const api = event.detail.live.mode === "api";
+  wizardMessage.textContent += api
+    ? " Guided setup application values are suggested below. After applying, finish API mode in Settings → Live-test setup."
+    : " Your Guided setup live-test values are suggested below.";
+});
+
+// Guided setup values become suggested answers; the user still confirms and reviews the plan.
+function applyGuidedValues(current) {
+  if (!current.guided || current.enteredPath !== current.guided.repository) { return; }
+  const { live } = current.guided;
+  const app = live.mode === "api" ? "backend" : "frontend";
+  const answers = {
+    [`${app}Directory`]: live.appDirectory, [`${app}Command`]: live.appCommand,
+    [`${app}Port`]: Number(live.port), [`${app}HealthUrl`]: live.healthUrl,
+    ...(live.mode === "api" ? { backendEnabled: true } : {}),
+    browserDirectory: live.testDirectory, browserCommand: live.testCommand,
+    ...(live.authRequired ? { authenticationRequired: live.authRequired === "yes" } : {}),
+    authenticationCommand: live.authCommand,
+    authenticationPaths: live.authPaths.split(/\r?\n/u).map((path) => path.trim()).filter(Boolean).join(", ")
+  };
+  for (const [key, value] of Object.entries(answers)) {
+    if (value !== "" && value !== 0) { current.values[key] = value; }
+  }
+}
+
 document.querySelector("#repository-onboarding-close").addEventListener("click", () => {
   wizard = null;
   wizardPanel.hidden = true;
@@ -201,7 +229,8 @@ wizardForm.addEventListener("submit", async (event) => {
       wizardBusy(true);
       const configuration = await loadConfiguration(path);
       if (wizard !== current) { return; }
-      Object.assign(current, configuration, { index: 0 });
+      Object.assign(current, configuration, { index: 0, enteredPath: path });
+      applyGuidedValues(current);
       appendMessage("You", configuration.repository);
       appendMessage("FixLab", configuration.exists
         ? "This repository already has a profile. Existing custom settings and scaffolding will be preserved unless you explicitly change the displayed fields."
@@ -250,6 +279,7 @@ document.querySelector("#repository-onboarding-reload").addEventListener("click"
     const configuration = await loadConfiguration(current.repository);
     if (wizard !== current) { return; }
     Object.assign(current, configuration, { index: 0, plan: null });
+    applyGuidedValues(current);
     wizardForm.hidden = false;
     wizardApply.disabled = false;
     wizardOpen.hidden = true;

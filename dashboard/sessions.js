@@ -99,7 +99,12 @@ export function createSessionRegistry(repositoryIdentity) {
     } else {
       candidates = readdirSync(root, { withFileTypes: true })
         .filter(entry => entry.isDirectory() && !entry.isSymbolicLink() && /^[0-9a-f]{64}$/u.test(entry.name))
-        .map(entry => entry.name);
+        .map(entry => entry.name)
+        // Empty folders hold no owner. rmdir refuses non-empty ones, and register() retries if one vanishes.
+        .filter(name => {
+          try { rmdirSync(join(root, name)); return false; }
+          catch (error) { return error.code !== "ENOENT"; }
+        });
     }
     if (candidates.length > 10000) {
       throw new Error("too many retained repository session directories");
@@ -356,7 +361,7 @@ export function createSessionRegistry(repositoryIdentity) {
       await inspectOwner(record);
       const response = await fetch(`${record.url}/api/session/control`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Origin: record.url },
         body: JSON.stringify({ ...control, ownerId }),
         signal: AbortSignal.timeout(10000),
         redirect: "error"

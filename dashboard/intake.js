@@ -12,13 +12,16 @@ import {
 } from "node:fs";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { normalizeTestingInput } from "./testing.js";
+import { buildAdoTestFile } from "./public/test-specifications.js";
 import { safeRuntimeText } from "./runtime-requests.js";
 import { sanitizeCommandOutput } from "../bin/structured-command.js";
 
 export const MAX_SCREENSHOTS = 5;
 export const MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 export const MAX_SCREENSHOT_TOTAL_BYTES = 8 * 1024 * 1024;
+export const MAX_ADO_TEST_CASES = 20;
 const metadataHtmlTags = /<(?:[^"'<>]|"[^"]*"|'[^']*')*>/gu;
 
 function metadataHtmlRepresentations(value, tags) {
@@ -146,14 +149,14 @@ export function resolveArtifactRoot(repository) {
   return join(tmpdir(), "fixlab-dashboard-artifacts", identity);
 }
 
-export function storeScreenshots({ repository, jobId, screenshots = [] }) {
+export function storeScreenshots({ repository, jobId, screenshots = [], createDirectory = false }) {
   if (!Array.isArray(screenshots)) {
     throw new Error("screenshots must be an array");
   }
   if (screenshots.length > MAX_SCREENSHOTS) {
     throw new Error(`at most ${MAX_SCREENSHOTS} screenshots are allowed`);
   }
-  if (screenshots.length === 0) {
+  if (screenshots.length === 0 && !createDirectory) {
     return { directory: null, files: [] };
   }
 
@@ -204,6 +207,11 @@ export function storeScreenshots({ repository, jobId, screenshots = [] }) {
 
   const artifactRoot = resolveArtifactRoot(repository);
   const directory = join(artifactRoot, jobId);
+  for (const path of [dirname(artifactRoot), artifactRoot]) {
+    if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
+      throw new Error("job artifact storage cannot use symbolic links");
+    }
+  }
   mkdirSync(artifactRoot, { recursive: true });
   mkdirSync(directory, { mode: 0o700 });
   try {
@@ -238,26 +246,29 @@ export function pruneArtifactDirectories(
   maxAgeMilliseconds = 7 * 24 * 60 * 60 * 1000
 ) {
   const artifactRoot = resolveArtifactRoot(repository);
-  if (!existsSync(artifactRoot)) {
-    return;
-  }
   const cutoff = Date.now() - maxAgeMilliseconds;
-  for (const name of readdirSync(artifactRoot)) {
-    if (!/^\d{10,}-[a-f0-9]+$/i.test(name)) {
-      continue;
+  for (const root of [artifactRoot, join(artifactRoot, "evidence")]) {
+    if (!existsSync(root)) { continue; }
+    if (lstatSync(root).isSymbolicLink()) {
+      throw new Error("job artifact storage cannot use symbolic links");
     }
-    const directory = join(artifactRoot, name);
-    try {
-      const details = lstatSync(directory);
-      if (
-        details.isDirectory() &&
-        !details.isSymbolicLink() &&
-        details.mtimeMs < cutoff
-      ) {
-        removeArtifactDirectory(directory);
+    for (const name of readdirSync(root)) {
+      if (!/^(?:\d{10,}-[a-f0-9]+|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(name)) {
+        continue;
       }
-    } catch {
-      // A concurrent cleanup may already have removed the directory.
+      const directory = join(root, name);
+      try {
+        const details = lstatSync(directory);
+        if (
+          details.isDirectory() &&
+          !details.isSymbolicLink() &&
+          details.mtimeMs < cutoff
+        ) {
+          removeArtifactDirectory(directory);
+        }
+      } catch {
+        // A concurrent cleanup may already have removed the directory.
+      }
     }
   }
 }
@@ -329,6 +340,96 @@ export function parseAzureDevOpsWorkItem(value, profile = {}) {
     project: segments[1],
     id: numericId
   };
+}
+
+export function parseAzureDevOpsTestSource(value, profile = {}) {
+  const input = typeof value === "string" ? value.trim() : "";
+  if (!input || input.length > 2000) {
+    throw new Error("provide an ADO test-case ID, test-case URL, or Test Plans suite URL");
+  }
+  if (/^\d+$/u.test(input)) {
+    return { kind: "test-case", ...parseAzureDevOpsWorkItem(input, profile) };
+  }
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error("provide a valid HTTPS Azure DevOps test-case or suite URL");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443")) {
+    throw new Error("ADO test URLs must use HTTPS without credentials or a custom port");
+  }
+  const segments = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+  let organization;
+  if (url.hostname.toLowerCase() === "dev.azure.com") {
+    organization = segments.shift();
+  } else {
+    const match = /^([a-z0-9][a-z0-9-]*)\.visualstudio\.com$/iu.exec(url.hostname);
+    if (!match) {
+      throw new Error("ADO test URLs must use dev.azure.com or an organization.visualstudio.com host");
+    }
+    organization = match[1];
+    if (segments[0]?.toLowerCase() === "defaultcollection") {
+      segments.shift();
+    }
+  }
+  const project = segments.shift();
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/iu.test(organization ?? "") ||
+      typeof project !== "string" || !project || project.length > 200 ||
+      /[\\/\u0000-\u001f]/u.test(project) || [".", ".."].includes(project)) {
+    throw new Error("ADO test URLs require a valid organization and project");
+  }
+  const base = `https://dev.azure.com/${encodeURIComponent(organization)}/${encodeURIComponent(project)}`;
+  if (segments.length === 2 && segments[0].toLowerCase() === "_testplans" &&
+      ["define", "execute"].includes(segments[1].toLowerCase())) {
+    const planId = url.searchParams.get("planId");
+    const suiteId = url.searchParams.get("suiteId");
+    for (const id of [planId, suiteId]) {
+      if (!/^[1-9]\d*$/u.test(id ?? "") || !Number.isSafeInteger(Number(id)) || Number(id) > 2147483647) {
+        throw new Error("Test Plans links must include positive planId and suiteId values; select a suite, not the whole plan");
+      }
+    }
+    return {
+      kind: "suite", organization, project,
+      planId: Number(planId), suiteId: Number(suiteId),
+      webUrl: `${base}/_testPlans/define?planId=${planId}&suiteId=${suiteId}`
+    };
+  }
+  const target = parseAzureDevOpsWorkItem(`${base}/${segments.join("/")}`, profile);
+  return { kind: "test-case", ...target };
+}
+
+function testCaseText(value) {
+  return sanitizeAzureDevOpsHtml(sanitizeAzureDevOpsHtml(value));
+}
+
+function testCaseXml(value, label) {
+  if (value === undefined || value === null || value === "") {
+    return "";
+  }
+  if (typeof value !== "string" || Buffer.byteLength(value) > 64 * 1024 ||
+      /<!DOCTYPE|<!ENTITY/iu.test(value)) {
+    throw new Error(`ADO ${label} must be bounded XML without document types or entities`);
+  }
+  return value;
+}
+
+function sharedParameterId(value, organization) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("ADO shared-parameter reference is not a valid URL");
+  }
+  const sameOrganization = url.hostname.toLowerCase() === "dev.azure.com"
+    ? decodeURIComponent(url.pathname.split("/")[1] ?? "").toLowerCase() === organization.toLowerCase()
+    : url.hostname.toLowerCase() === `${organization}.visualstudio.com`.toLowerCase();
+  const match = /\/_apis\/wit\/workitems\/([1-9]\d*)\/?$/iu.exec(url.pathname);
+  if (url.protocol !== "https:" || url.username || url.password || (url.port && url.port !== "443") ||
+      !sameOrganization || !match || !Number.isSafeInteger(Number(match[1]))) {
+    throw new Error("ADO shared parameters must reference work items in the same organization");
+  }
+  return Number(match[1]);
 }
 
 function stripIgnoredHtmlElements(value, replacement) {
@@ -487,7 +588,7 @@ function azureDevOpsFailure(error, token, tokenProvider) {
   });
 }
 
-export function azureDevOpsRequestJson(url, token, { method = "GET", body, contentType = "application/json" } = {}) {
+export function azureDevOpsRequestJson(url, token, { method = "GET", body, contentType = "application/json", onHeaders } = {}) {
   return new Promise((resolveRequest, reject) => {
     const payload = body === undefined ? undefined :
       Buffer.isBuffer(body) && contentType === "application/octet-stream" ? body : JSON.stringify(body);
@@ -529,6 +630,7 @@ export function azureDevOpsRequestJson(url, token, { method = "GET", body, conte
           }
           const text = Buffer.concat(chunks).toString("utf8");
           try {
+            onHeaders?.(response.headers);
             resolveRequest(JSON.parse(text));
           } catch {
             reject(new Error("Azure DevOps returned invalid JSON"));
@@ -826,27 +928,29 @@ export function createAzureDevOpsLoader({
     }
   }
 
-  async function withToken(targets, includeImages = true) {
+  async function withAuthentication(operation) {
     let token;
     const authentication = { rejected: false };
     try {
       token = await tokenProvider();
-      const items = await Promise.all(
-        targets.map((target) => loadTarget(target, token, authentication))
-      );
-      if (includeImages) {
-        await loadImages(items, token, authentication);
-      } else {
-        for (const item of items) {
-          delete item.imageCandidates;
-        }
-      }
-      return items;
+      return await operation(token, authentication);
     } catch (error) {
       throw azureDevOpsFailure(error, token, tokenProvider);
     } finally {
       token = null;
     }
+  }
+
+  function withToken(targets, includeImages = true) {
+    return withAuthentication(async (token, authentication) => {
+      const items = await Promise.all(targets.map((target) => loadTarget(target, token, authentication)));
+      if (includeImages) {
+        await loadImages(items, token, authentication);
+      } else {
+        for (const item of items) { delete item.imageCandidates; }
+      }
+      return items;
+    });
   }
 
   const loader = async ({ workItem, profile, includeImages = true }) => {
@@ -860,6 +964,190 @@ export function createAzureDevOpsLoader({
       parseAzureDevOpsWorkItem(workItem, profile)
     );
     return withToken(targets);
+  };
+  loader.loadTestCases = async ({ source, profile, includeChildSuites = true }) => {
+    const target = parseAzureDevOpsTestSource(source, profile);
+    if (typeof includeChildSuites !== "boolean") {
+      throw new Error("includeChildSuites must be a boolean");
+    }
+    return withAuthentication(async (token) => {
+      const base = `https://dev.azure.com/${encodeURIComponent(target.organization)}/${encodeURIComponent(target.project)}`;
+      const ids = new Set();
+      if (target.kind === "test-case") {
+        ids.add(target.id);
+      } else {
+        const continuations = new Set();
+        let continuation = "";
+        do {
+          if (continuations.size >= 10 || continuations.has(continuation)) {
+            throw new Error("ADO suite pagination exceeded its limit; select a smaller child suite");
+          }
+          continuations.add(continuation);
+          const url = new URL(`${base}/_apis/testplan/Plans/${target.planId}/Suites/${target.suiteId}/TestCase`);
+          url.searchParams.set("api-version", "7.1");
+          url.searchParams.set("isRecursive", String(includeChildSuites));
+          url.searchParams.set("expand", "false");
+          if (continuation) {
+            url.searchParams.set("continuationToken", continuation);
+          }
+          continuation = "";
+          const page = await requestJson(url.href, token, {
+            onHeaders(headers) {
+              const next = headers["x-ms-continuationtoken"];
+              if (next !== undefined && (typeof next !== "string" || next.length > 2000)) {
+                throw new Error("ADO returned an invalid suite continuation token");
+              }
+              continuation = next ?? "";
+            }
+          });
+          if (!Array.isArray(page?.value)) {
+            throw new Error("ADO returned an invalid test-case list");
+          }
+          for (const entry of page.value) {
+            const id = Number(entry?.workItem?.id);
+            if (!Number.isSafeInteger(id) || id < 1) {
+              throw new Error("ADO returned an invalid test-case ID");
+            }
+            ids.add(id);
+          }
+          if (ids.size > MAX_ADO_TEST_CASES) {
+            throw new Error(`This suite contains more than ${MAX_ADO_TEST_CASES} cases; choose a smaller child suite or individual test case`);
+          }
+        } while (continuation);
+      }
+      if (!ids.size) {
+        throw new Error("No test cases were found in this suite; enable child suites or select a populated suite");
+      }
+      const warnings = [];
+      const sharedItems = new Map();
+      const references = new Map();
+      let stepCount = 0;
+      async function readItem(id) {
+        return requestJson(`${base}/_apis/wit/workitems/${id}?$expand=relations&api-version=7.1`, token);
+      }
+      async function readSteps(xml, ancestors = new Set()) {
+        const lines = [];
+        let stepNumber = 0;
+        for (const match of xml.matchAll(/<(step|compref)\b([^>]*?)(?:\/\s*>|>([\s\S]*?)<\/\1\s*>)/giu)) {
+          if (++stepCount > 500) {
+            throw new Error("ADO test steps exceed the 500-step import limit; choose fewer cases");
+          }
+          if (match[1].toLowerCase() === "compref") {
+            const id = Number(/\bref\s*=\s*["'](\d+)["']/iu.exec(match[2])?.[1]);
+            if (!Number.isSafeInteger(id) || id < 1 || ancestors.has(id) || ancestors.size >= 3) {
+              throw new Error("ADO shared steps contain an invalid, cyclic or overly deep reference");
+            }
+            if (!sharedItems.has(id)) {
+              if (sharedItems.size >= 20) {
+                throw new Error("ADO shared steps exceed the 20-reference import limit");
+              }
+              const item = await readItem(id);
+              if (item?.fields?.["System.WorkItemType"] !== "Shared Steps") {
+                throw new Error(`ADO shared-step reference ${id} is not a Shared Steps work item`);
+              }
+              sharedItems.set(id, item);
+            }
+            const item = sharedItems.get(id);
+            lines.push(`Shared steps #${id}: ${testCaseText(item.fields["System.Title"])}`);
+            const sharedSteps = await readSteps(
+              testCaseXml(item.fields["Microsoft.VSTS.TCM.Steps"], "shared steps"),
+              new Set([...ancestors, id])
+            );
+            if (!sharedSteps.length) {
+              throw new Error(`ADO shared steps ${id} contain no structured steps`);
+            }
+            lines.push(...sharedSteps);
+            if (match[3]?.trim()) {
+              lines.push(`Shared-step overrides (ADO XML):\n${match[3]}`);
+            }
+          } else {
+            const values = [...(match[3] ?? "").matchAll(/<parameterizedString\b[^>]*>([\s\S]*?)<\/parameterizedString\s*>/giu)]
+              .map((part) => testCaseText(part[1]));
+            if (!values.length || values.length > 2) {
+              throw new Error("ADO test case contains an unsupported step format; export its steps as a test file instead");
+            }
+            lines.push(`Step ${++stepNumber}\nAction: ${values[0] || "(not specified)"}\nExpected: ${values[1] || "(not specified)"}`);
+          }
+        }
+        if (xml.trim() && !lines.length) {
+          throw new Error("ADO test case has no readable steps; export its test specification as a file instead");
+        }
+        return lines;
+      }
+      const cases = [];
+      let totalBytes = 0;
+      for (const id of ids) {
+        const item = await readItem(id);
+        const fields = item?.fields ?? {};
+        if (fields["System.WorkItemType"] !== "Test Case") {
+          throw new Error(`ADO work item ${id} is not a Test Case; use bug intake for bugs and stories`);
+        }
+        const referenceIds = [];
+        for (const relation of item.relations ?? []) {
+          if (!/SharedParameter/iu.test(relation.rel ?? "")) {
+            continue;
+          }
+          const parameterId = sharedParameterId(relation.url, target.organization);
+          if (!references.has(parameterId)) {
+            if (references.size >= 20) {
+              throw new Error("ADO shared parameters exceed the 20-reference import limit");
+            }
+            const shared = await readItem(parameterId);
+            if (shared?.fields?.["System.WorkItemType"] !== "Shared Parameter") {
+              throw new Error(`ADO reference ${parameterId} is not a Shared Parameter work item`);
+            }
+            const parameterXml = testCaseXml(shared.fields["Microsoft.VSTS.TCM.Parameters"], "shared parameters");
+            const parameterData = testCaseXml(shared.fields["Microsoft.VSTS.TCM.LocalDataSource"], "shared parameter data");
+            if (!parameterXml && !parameterData) {
+              throw new Error(`ADO shared parameter ${parameterId} contains no readable parameter data`);
+            }
+            references.set(parameterId, {
+              id: parameterId,
+              content: [
+                `# Shared parameters ${parameterId}: ${testCaseText(shared.fields["System.Title"])}`,
+                `Source: ${base}/_workitems/edit/${parameterId}`,
+                parameterXml,
+                parameterData
+              ].filter(Boolean).join("\n\n")
+            });
+          }
+          referenceIds.push(parameterId);
+        }
+        const title = testCaseText(fields["System.Title"]);
+        const webUrl = `${base}/_workitems/edit/${id}`;
+        const steps = await readSteps(testCaseXml(fields["Microsoft.VSTS.TCM.Steps"], "test steps"));
+        if (!steps.length) {
+          warnings.push(`Test case ${id} has no structured steps; review its description before generating tests.`);
+        }
+        const parameters = testCaseXml(fields["Microsoft.VSTS.TCM.Parameters"], "parameters");
+        const data = testCaseXml(fields["Microsoft.VSTS.TCM.LocalDataSource"], "parameter data");
+        const content = [
+          `# ADO Test Case ${id}: ${title}`,
+          `Source: ${webUrl}`,
+          target.kind === "suite" ? `Suite: ${target.webUrl}` : "",
+          "Read-only test specification. This is not permission to change environments or execute business writes.",
+          testCaseText(fields["System.Description"]),
+          ...steps,
+          referenceIds.length ? `Shared parameter definitions: ${referenceIds.map((value) => `#${value}`).join(", ")} (included once at the end of this specification).` : "",
+          parameters ? `Parameters (ADO XML):\n${parameters}` : "",
+          data ? `Parameter data (ADO XML):\n${data}` : ""
+        ].filter(Boolean).join("\n\n");
+        totalBytes += Buffer.byteLength(content) + 10;
+        if (totalBytes > 64 * 1024) {
+          throw new Error("Imported test specifications exceed 64 KiB; choose a smaller suite or an individual case");
+        }
+        cases.push({ id, title, webUrl, content, referenceIds });
+      }
+      normalizeTestingInput({
+        files: [buildAdoTestFile(cases, [...references.values()])]
+      }, undefined, {});
+      return {
+        source: target.kind === "suite" ? target.webUrl : `${base}/_workitems/edit/${target.id}`,
+        cases,
+        references: [...references.values()],
+        warnings
+      };
+    });
   };
   return loader;
 }

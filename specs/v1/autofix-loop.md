@@ -52,3 +52,16 @@ review controls, expose credentials or private data, terminate unrelated
 processes, or broaden the change to unrelated components. Commit, push,
 deployment, and pull-request publication require the permissions and approval
 defined by the repository profile.
+
+For an unambiguous new default-mode dashboard job, prepare the branch in the
+existing checkout from the fetched selected base, or the remote default when
+none is selected, without an unnecessary per-job review. If the branch intent
+is ambiguous, require a decision instead of guessing whether the request
+targets an existing PR. Preserve untracked local FixLab configuration. Block on other
+uncommitted changes, an active Git operation, or active local testing or
+authentication resources. Offer a reviewed stash plan or manual handling; never
+stash automatically. A different current branch or commits outside the fetched
+base require manual handling rather than silently treating them as a new task
+or an existing PR; reviewing new-branch intent does not override those checks.
+Never overwrite an existing or published job branch. Resumed or explicitly
+reviewed work retains its existing branch and review workflow.

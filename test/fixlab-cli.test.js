@@ -21,6 +21,75 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { fetchBaseBranch, syncExistingBranch, validateBaseBranch } from "../dashboard/branch-sync.js";
+
+
+
+test("sync-base rebases from the selected or default base and preserves local configuration", () => {
+  const root = mkdtempSync(join(tmpdir(), "fixlab-branch-sync-"));
+  const remote = join(root, "origin.git");
+  const repo = join(root, "repo");
+  const git = (cwd, ...args) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  try {
+    git(root, "init", "--bare", remote);
+    git(root, "clone", remote, repo);
+    git(repo, "config", "user.email", "test@example.invalid");
+    git(repo, "config", "user.name", "FixLab Test");
+    git(repo, "checkout", "-b", "main");
+    writeFileSync(join(repo, "base.txt"), "base\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "base");
+    git(repo, "push", "-u", "origin", "main");
+    git(root, `--git-dir=${remote}`, "symbolic-ref", "HEAD", "refs/heads/main");
+    git(repo, "checkout", "-b", "job");
+    writeFileSync(join(repo, "job.txt"), "job\n");
+    git(repo, "add", "job.txt");
+    git(repo, "commit", "-m", "job");
+    git(repo, "checkout", "main");
+    writeFileSync(join(repo, "new.txt"), "new\n");
+    git(repo, "add", "new.txt");
+    git(repo, "commit", "-m", "new base");
+    git(repo, "push");
+    git(repo, "checkout", "job");
+    mkdirSync(join(repo, ".github", "fixlab"), { recursive: true });
+    writeFileSync(join(repo, ".github", "fixlab", "profile.json"), "{}");
+    assert.equal(fetchBaseBranch(repo).base, "main");
+    assert.equal(syncExistingBranch(repo, "main").base, "main");
+    assert.equal(git(repo, "merge-base", "--is-ancestor", "origin/main", "HEAD"), "");
+    assert.equal(readFileSync(join(repo, ".github", "fixlab", "profile.json"), "utf8"), "{}");
+    writeFileSync(join(repo, "dirty.txt"), "untouched");
+    assert.throws(() => syncExistingBranch(repo), /not clean/);
+    assert.equal(readFileSync(join(repo, "dirty.txt"), "utf8"), "untouched");
+    assert.throws(() => validateBaseBranch("--upload-pack=bad"), /valid branch/);
+    rmSync(join(repo, "dirty.txt"));
+    writeFileSync(join(repo, "base.txt"), "job change\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "job change");
+    git(repo, "push", "origin", "job");
+    git(repo, "branch", "job-unpublished");
+    git(repo, "checkout", "main");
+    writeFileSync(join(repo, "base.txt"), "base change\n");
+    git(repo, "add", "base.txt");
+    git(repo, "commit", "-m", "base change");
+    git(repo, "push");
+    git(repo, "checkout", "job");
+    const before = git(repo, "rev-parse", "HEAD");
+    assert.throws(() => syncExistingBranch(repo), /published.*merge plan/);
+    assert.equal(git(repo, "rev-parse", "HEAD"), before);
+    git(repo, "checkout", "job-unpublished");
+    assert.throws(() => syncExistingBranch(repo), /resolve conflicts/);
+    assert.match(readFileSync(join(repo, "base.txt"), "utf8"), /<<<<<<< /);
+    assert.equal(readFileSync(join(repo, ".github", "fixlab", "profile.json"), "utf8"), "{}");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
 import {
   parseKeepAwakeMinutes,
   startKeepAwake,
@@ -28,6 +97,7 @@ import {
 } from "../bin/keep-awake.js";
 import { buildQuerySetupPrompt } from "../dashboard/repository-setup.js";
 import { createExecutorLease } from "../dashboard/executor-lease.js";
+import { launchSetupOnlyDashboard } from "../bin/setup-only-dashboard.js";
 
 const cli = fileURLToPath(new URL("../bin/fixlab.js", import.meta.url));
 
@@ -787,6 +857,9 @@ test("init creates a parseable repository profile", () => {
   const repository = mkdtempSync(join(tmpdir(), "fixlab-cli-"));
 
   try {
+    writeFileSync(join(repository, "package.json"), JSON.stringify({
+      scripts: { postinstall: "node should-not-run.js" }
+    }));
     const result = run(["init", repository], repository);
     const profilePath = join(
       repository,
@@ -796,6 +869,9 @@ test("init creates a parseable repository profile", () => {
     );
 
     assert.equal(result.status, 0);
+    assert.match(result.stdout, /Discovery proposal: 1 component\(s\), 1 manifest\(s\); no commands executed/);
+    assert.match(result.stdout, /node-1: node at \./);
+    assert.equal(existsSync(join(repository, "node_modules")), false);
     assert.equal(existsSync(profilePath), true);
     const profile = JSON.parse(readFileSync(profilePath, "utf8"));
     assert.equal(profile.browserAutomation.package, "@playwright/test");
@@ -1266,7 +1342,8 @@ test("authenticate runs the repository-owned command from the configured directo
       [
         'const { mkdirSync, writeFileSync } = require("node:fs");',
         'mkdirSync("e2e/.auth", { recursive: true });',
-        'writeFileSync("e2e/.auth/user.json", process.env.E2E_START ?? "missing");'
+        'writeFileSync("e2e/.auth/user.json", process.env.E2E_START ?? "missing");',
+        'writeFileSync("auth-write-mode.txt", process.env.FIXLAB_BROWSER_WRITE_MODE ?? "missing");'
       ].join("\n")
     );
     const profilePath = join(
@@ -1281,7 +1358,8 @@ test("authenticate runs the repository-owned command from the configured directo
       required: true,
       command: "node authenticate-fixture.js --token super-secret",
       environment: {
-        E2E_START: "npm run start:test"
+        E2E_START: "npm run start:test",
+        FIXLAB_BROWSER_WRITE_MODE: "approved-write"
       },
       statusPaths: ["e2e/.auth/user.json"]
     };
@@ -1304,6 +1382,7 @@ test("authenticate runs the repository-owned command from the configured directo
       repository
     );
     assert.equal(executed.status, 0);
+    assert.equal(readFileSync(join(frontendDirectory, "auth-write-mode.txt"), "utf8"), "none");
     assert.match(
       executed.stdout,
       /Browser authentication helper completed and required state is present; this does not prove sign-in/
@@ -1825,6 +1904,24 @@ test("dashboard stop succeeds when no owned dashboard is registered", () => {
     assert.equal(result.status, 0);
     assert.match(result.stdout, /No running FixLab dashboard is registered/);
   } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("dashboard stop scopes control records to the selected state namespace", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-cli-"));
+  const identity = createHash("sha256").update(resolve(repository)).digest("hex").slice(0, 20);
+  const controlDirectory = join(tmpdir(), "fixlab-dashboard-control", identity);
+  try {
+    mkdirSync(controlDirectory, { recursive: true });
+    writeFileSync(join(controlDirectory, "dashboard.json"), "invalid record");
+    const isolated = run(["dashboard", repository, "--stop", "--state-namespace", "other"], repository);
+    assert.equal(isolated.status, 0, isolated.stderr);
+    assert.match(isolated.stdout, /No running FixLab dashboard is registered/);
+    assert.equal(run(["dashboard", repository, "--stop"], repository).status, 1);
+    assert.equal(readFileSync(join(controlDirectory, "dashboard.json"), "utf8"), "invalid record");
+  } finally {
+    rmSync(controlDirectory, { recursive: true, force: true });
     rmSync(repository, { recursive: true, force: true });
   }
 });
@@ -2505,4 +2602,213 @@ test("run rejects an environment outside the repository profile", () => {
   } finally {
     rmSync(repository, { recursive: true, force: true });
   }
+});
+
+test("run rejects invalid execution modes before opening a repository", () => {
+  for (const [args, expected] of [
+    [["--mode", "deploy"], /unsupported execution mode/],
+    [["--mode"], /requires a value/],
+    [["--mode="], /requires a value/]
+  ]) {
+    const result = run(["run", ...args], process.cwd(), { FIXLAB_RUNTIME: "agency", FIXLAB_MODEL: "" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, expected);
+  }
+});
+
+test("run validates execution modes and preserves their publication boundaries", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mode-"));
+  try {
+    assert.equal(run(["init", repository], repository).status, 0);
+    const executableDirectory = join(repository, "bin");
+    mkdirSync(executableDirectory);
+    const executable = join(executableDirectory, process.platform === "win32" ? "copilot.cmd" : "copilot");
+    writeFileSync(executable, process.platform === "win32" ? "@echo off\r\nmore\r\n" : "#!/bin/sh\ncat\n");
+    if (process.platform !== "win32") {
+      chmodSync(executable, 0o755);
+    }
+    const environment = { PATH: `${executableDirectory}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` };
+    for (const mode of ["test", "generate-tests"]) {
+      const result = run(["run", repository, "--runtime", "copilot", `--mode=${mode}`,
+        "--base-branch", "develop", "--", "complete the selected task"], repository, environment);
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, new RegExp(`Execution mode: ${mode}`));
+      assert.match(result.stdout, /Do not commit, push or publish a pull request|Do not modify source, commit, push, or publish a pull request/);
+      assert.doesNotMatch(result.stdout, /--base-branch develop --fetch-only/);
+    }
+    const rejected = run(["run", repository, "--mode", "deploy", "--", "validate"], repository, environment);
+    assert.equal(rejected.status, 1);
+    assert.match(rejected.stderr, /unsupported execution mode/);
+    const missing = run(["run", repository, "--mode"], repository, environment);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /requires a value/);
+    const contradictory = run(["run", repository, "--mode", "browser", "--skip-live-tests"], repository, environment);
+    assert.equal(contradictory.status, 1);
+    assert.match(contradictory.stderr, /cannot be combined/);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("test runner plans without execution and propagates real Node test results", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-testing-"));
+  try {
+    assert.equal(run(["init", repository], repository).status, 0);
+    const profilePath = join(repository, ".github", "fixlab", "repository-profile.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    profile.browserAutomation.enabled = false;
+    profile.testing.runners.push({
+      id: "unit", framework: "node", workingDirectory: ".",
+      command: { executable: "node", args: ["--test"] },
+      testPatterns: ["*.test.cjs"]
+    }, {
+      id: "browser", framework: "playwright", workingDirectory: ".",
+      command: { executable: "node", args: ["browser.js"] },
+      testPatterns: ["browser.js"]
+    });
+    writeFileSync(profilePath, JSON.stringify(profile));
+    writeFileSync(join(repository, "passing.test.cjs"), [
+      'const { test } = require("node:test");',
+      'test("acceptance", () => require("node:assert/strict").equal(2 + 2, 4));'
+    ].join("\n"));
+    writeFileSync(join(repository, "failing.test.cjs"), [
+      'const { test } = require("node:test");',
+      'test("regression", () => require("node:assert/strict").equal(2 + 2, 5));'
+    ].join("\n"));
+    const selected = ["test", repository, "--runner", "unit", "--test-file", "passing.test.cjs"];
+    const isolatedEnvironment = { NODE_TEST_CONTEXT: undefined };
+    const planned = run(selected, repository, isolatedEnvironment);
+    assert.equal(planned.status, 0, planned.stderr);
+    assert.match(planned.stdout, /No tests executed/);
+    assert.doesNotMatch(planned.stdout, /"status":"passed"/);
+    const passed = run([...selected, "--yes"], repository, isolatedEnvironment);
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.match(passed.stdout, /"status":"passed"/);
+    assert.doesNotMatch(passed.stdout, /regression/);
+    const failed = run(["test", repository, "--runner", "unit", "--test-file", "failing.test.cjs", "--yes"], repository, isolatedEnvironment);
+    assert.equal(failed.status, 1, `${failed.stdout}\n${failed.stderr}`);
+    assert.match(failed.stdout, /"status":"failed"/);
+    const unknown = run(["test", repository, "--runner", "missing", "--yes"], repository);
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /runnerId/);
+    const disabled = run(["test", repository, "--runner", "browser", "--yes"], repository);
+    assert.equal(disabled.status, 1);
+    assert.match(disabled.stderr, /unavailable under the current live-test policy/);
+    const disabledRun = run(["run", repository, "--runner", "browser", "--", "Validate"], repository);
+    assert.equal(disabledRun.status, 1);
+    assert.match(disabledRun.stderr, /browser automation is disabled/);
+    profile.browserAutomation.enabled = true;
+    profile.browserAutomation.mode = "api";
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const apiRunner = run(["test", repository, "--runner", "browser", "--yes"], repository);
+    assert.equal(apiRunner.status, 1);
+    profile.browserAutomation.mode = "browser";
+    profile.validation.liveTestsRequired = false;
+    writeFileSync(profilePath, JSON.stringify(profile));
+    const policyRunner = run(["test", repository, "--runner", "browser", "--yes"], repository);
+    assert.equal(policyRunner.status, 1);
+    assert.match(policyRunner.stderr, /unavailable under the current live-test policy/);
+    const policyRun = run(["run", repository, "--runner", "browser", "--", "Validate"], repository);
+    assert.equal(policyRun.status, 1);
+    assert.match(policyRun.stderr, /live tests are disabled by policy/);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("run passes separate stage references without embedding test inputs", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-testing-"));
+  try {
+    assert.equal(run(["init", repository], repository).status, 0);
+    writeFileSync(join(repository, "review.md"), "Review-only boundary sentinel.\n");
+    writeFileSync(join(repository, "testing.md"), "Testing-only scenario sentinel.\n");
+    writeFileSync(join(repository, "test_existing.py"), "def test_existing():\n    assert True\n");
+    const executableDirectory = join(repository, "bin");
+    mkdirSync(executableDirectory);
+    const executable = join(executableDirectory, process.platform === "win32" ? "copilot.cmd" : "copilot");
+    writeFileSync(executable, process.platform === "win32" ? "@echo off\r\nmore\r\n" : "#!/bin/sh\ncat\n");
+    if (process.platform !== "win32") {
+      chmodSync(executable, 0o755);
+    }
+    const result = run([
+      "run", repository, "--runtime", "copilot",
+      "--base-branch", "develop", "--skip-live-tests",
+      "--review-file", "review.md", "--test-instructions-file", "testing.md",
+      "--test-file", "test_existing.py", "--", "Validate the change"
+    ], repository, { PATH: `${executableDirectory}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /review-input\.txt|testing-input\.txt/);
+    assert.match(result.stdout, /--base-branch develop/);
+    assert.match(result.stdout, /skipLiveTests=true/);
+    assert.doesNotMatch(result.stdout, /Review-only boundary sentinel|Testing-only scenario sentinel|def test_existing/);
+    const invalid = run(["run", repository, "--test-file"], repository);
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /requires a value/);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("dashboard rejects invalid or missing state namespaces before startup", () => {
+  for (const args of [
+    ["dashboard", "--state-namespace"],
+    ["dashboard", "--state-namespace", "..\\escape"]
+  ]) {
+    const result = run(args, process.cwd());
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /state.namespace/);
+  }
+});
+
+test("repository-less dashboard rejects repository-specific flags before startup", () => {
+  for (const extra of [
+    ["."], ["--stop"], ["--prepare"], ["--state-namespace", "test"],
+    ["--skip-live-test"], ["--diagnostics"], ["--keep-awake-minutes", "1"]
+  ]) {
+    const result = run(["dashboard", "--no-repository", ...extra], process.cwd(),
+      { FIXLAB_RUNTIME: "agency", FIXLAB_MODEL: "" });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--no-repository/);
+  }
+});
+
+test("repository-less dashboard starts and closes only its setup host", async () => {
+  const calls = [];
+  const logs = [];
+  const launched = await launchSetupOnlyDashboard({
+    port: 4321, runtime: "copilot", model: "model-id", packageRoot: process.cwd(),
+    createServer(options) {
+      calls.push(["create", options]);
+      return {
+        async listen(options) { calls.push(["listen", options]); return { url: "http://127.0.0.1:4321", port: 4321 }; },
+        async close() { calls.push(["close"]); }
+      };
+    },
+    openBrowser(url) { calls.push(["open", url]); },
+    log(message) { logs.push(message); }
+  });
+  assert.deepEqual(calls, [
+    ["create", { packageRoot: process.cwd(), runtime: "copilot", model: "model-id" }],
+    ["listen", { port: 4321 }]
+  ]);
+  assert.match(logs.join("\n"), /No repository selected/);
+  await Promise.all([launched.close(), launched.close()]);
+  assert.equal(calls.filter(([name]) => name === "close").length, 1);
+});
+
+test("repository-less dashboard opens only on request and closes on startup failure", async () => {
+  const calls = [];
+  const createServer = () => ({
+    async listen() { return { url: "http://127.0.0.1:4321", port: 4321 }; },
+    async close() { calls.push("close"); }
+  });
+  const launched = await launchSetupOnlyDashboard({
+    createServer, shouldOpen: true, openBrowser(url) { calls.push(url); }, log() {}
+  });
+  assert.deepEqual(calls, ["http://127.0.0.1:4321"]);
+  await launched.close();
+  await assert.rejects(launchSetupOnlyDashboard({
+    createServer, shouldOpen: true, openBrowser() { throw new Error("browser failed"); }, log() {}
+  }), /browser failed/);
+  assert.equal(calls.filter((entry) => entry === "close").length, 2);
 });

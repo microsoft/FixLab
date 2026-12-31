@@ -13,6 +13,37 @@ import {
 
 const testDirectory = dirname(fileURLToPath(import.meta.url));
 
+test("branch synchronization and staged test guidance stay aligned", () => {
+  const root = join(testDirectory, "..");
+  for (const entryPoint of [
+    "agents/fixlab.md", "com.github.copilot/agents/fixlab.agent.md",
+    "templates/fixlab-autofix.agent.md", ".github/agents/fixlab-autofix.agent.md"
+  ]) {
+    const text = readFileSync(join(root, entryPoint), "utf8").replace(/\s+/gu, " ");
+    for (const contract of [
+      /selected base branch, or omit it for the remote default/u,
+      /Never rebase a published branch/u,
+      /same existing working folder/u,
+      /Honor dashboard-owned branch coordination/u,
+      /Do not sync read-only work/u,
+      /Load stage-specific review and testing inputs only when entering those stages/u
+    ]) {
+      assert.match(text, contract, entryPoint);
+    }
+  }
+  const githubAgent = readFileSync(join(root, ".github/agents/fixlab.agent.md"), "utf8")
+    .replace(/\s+/gu, " ");
+  for (const contract of [
+    /selected base branch.*remote default/u,
+    /same working folder/u,
+    /Never rebase a published branch/u,
+    /Do not sync read-only work/u,
+    /stash plan for explicit approval/u
+  ]) {
+    assert.match(githubAgent, contract, ".github/agents/fixlab.agent.md");
+  }
+});
+
 test("scenario-first validation and independent recovery stay aligned across browser entry points", () => {
   const root = join(testDirectory, "..");
   for (const entryPoint of ["dashboard/server.js", "bin/fixlab.js"]) {
@@ -60,7 +91,7 @@ test("persistent DEV browser/API access stays aligned across runtimes without jo
   }
 });
 
-test("automatic checkout assignment and shared-testing waits stay aligned across execution surfaces", () => {
+test("same-folder default and shared-testing waits stay aligned across execution surfaces", () => {
   const root = join(testDirectory, "..");
   for (const entryPoint of [
     "dashboard/server.js", "bin/fixlab.js", "agents/fixlab.md",
@@ -69,7 +100,9 @@ test("automatic checkout assignment and shared-testing waits stay aligned across
   ]) {
     const text = readFileSync(join(root, entryPoint), "utf8").replace(/\s+/gu, " ");
     for (const contract of [
-      /[Ii]solation is assigned automatically/u, /same job/u, /parallel in separate owned checkouts/u,
+      /Default to the existing working folder/u,
+      /do not create a new worktree unless the user explicitly selects isolation/u,
+      /same job/u, /coordinate concurrent jobs without overwriting work/u,
       /--resource local-testing/u, /wait without failing/u, /reservation until it stops/u,
       /not validation evidence/u, /never clear another owner's reservation/u
     ]) { assert.match(text, contract, entryPoint); }
@@ -185,6 +218,21 @@ test("agent rule governance accepts a bounded lifecycle corpus", () => {
   }
 });
 
+test("staged testing and read-only authentication guidance stays aligned", () => {
+  const root = join(testDirectory, "..");
+  for (const entryPoint of [
+    "agents/fixlab.md", "com.github.copilot/agents/fixlab.agent.md",
+    "templates/fixlab-autofix.agent.md", ".github/agents/fixlab-autofix.agent.md",
+    ".github/agents/fixlab.agent.md"
+  ]) {
+    const content = readFileSync(join(root, entryPoint), "utf8").replace(/\s+/gu, " ");
+    assert.match(content, /Load stage-specific review and testing inputs only when entering those stages/, entryPoint);
+    assert.match(content, /Use configured .?testing\.runners.? commands and test patterns/, entryPoint);
+    assert.match(content, /When .?browserAutomation\.enabled.? is false, skip browser startup/, entryPoint);
+    assert.match(content, /Run (?:that helper|sign-in) in a separate subprocess with .?FIXLAB_BROWSER_WRITE_MODE=none.?; never inherit the test executor's business-update grant/, entryPoint);
+  }
+});
+
 test("cross-runtime validation guidance stays aligned", () => {
   const root = join(testDirectory, "..");
   const runtimeEntryPoints = [
@@ -201,6 +249,7 @@ test("cross-runtime validation guidance stays aligned", () => {
 
   for (const entryPoint of entryPoints) {
     const content = readFileSync(join(root, entryPoint), "utf8");
+    assert.match(content, /FIXLAB_BROWSER_WRITE_MODE=none/, `${entryPoint} must keep authentication read-only`);
     assert.match(content, /permissionPreflight/, `${entryPoint} must describe opt-in permission preflight`);
     assert.match(content, /component path-to-gate policies/, `${entryPoint} must preserve reviewed component validation`);
     assert.match(
@@ -258,6 +307,10 @@ test("cross-runtime validation guidance stays aligned", () => {
 
   for (const entryPoint of agentEntryPoints) {
     const content = readFileSync(join(root, entryPoint), "utf8");
+    assert.match(content, /Load stage-specific review and testing\s+inputs only when entering those stages/);
+    assert.match(content, /Reuse supplied or repository-owned\s+equivalent tests before generating missing coverage/);
+    assert.match(content, /`testing\.runners` commands/);
+    assert.match(content, /`browserAutomation\.enabled` is false, skip browser startup/);
     assert.match(
       content,
       /profile selects `non-production-read-only`[\s\S]{0,160}selects any profile-approved non-production environment[\s\S]{0,220}primary business-data source/,

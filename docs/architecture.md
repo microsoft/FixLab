@@ -44,6 +44,8 @@ execution does not interpret it. Provider code, configuration and authentication
 remain outside the public package. Readiness never loads the provider or treats
 its installation as scanner access, remediation or validation proof.
 
+The compact staged intake retains offline setup diagnostics and autonomous repair guidance for eligible code jobs; preflight failures are not silently dropped.
+
 The dashboard's native Copilot transport uses `@microsoft/copilot-sdk` v2
 and runtime protocol 4. Client startup explicitly selects coding-agent mode
 and a spawned stdio transport; session permissions, managed settings, tools
@@ -128,6 +130,10 @@ using the existing persistent DEV scope and session helper. The channel is
 passed only to that child, never published in the dashboard environment, and
 closed/revoked after success, failure or cancellation. Other validation gates,
 including synthetic runners, cannot inherit a browser-write channel.
+Hosted browser update API bases must identify the selected non-production
+environment in their host or path and cannot include production or conflicting
+environment labels. The repository helper remains responsible for enforcing
+the configured request scope.
 Specific live/DEV/PPE/database policy changes retain their actionable diagnostics
 before the general revision check. Recovery questions use recorded blocked-stage
 reasons when no job error exists, rather than asking for an unexplained retry.
@@ -836,7 +842,7 @@ Local job queue and private metadata
         |
         v
 Owned local executor
-  - isolated worktree
+  - existing working folder or explicitly isolated worktree
   - repository profile
   - tests and builds
   - local applications
@@ -1089,6 +1095,76 @@ Collects defect details, screenshots, repository selection, validation mode,
 environment choice, and blocker policy. It displays stages, evidence, and
 required human actions.
 
+The light chat-first workspace shows the selected job's request and bounded
+progress summaries as a conversation. A repository sidebar selects recent or
+queued jobs; run details, connections and settings remain separate from the
+composer. Navigation preserves unsent input. New conversation changes only
+the view, not the active session, job queue or execution permissions.
+
+The header's **View summary** opens recorded findings for the selected current,
+queued or historical job: diagnosis/RCA stage messages, changes, browser
+evidence, gaps and retained logs. It renders existing data without an AI call
+or job action, stays bound to that job while refreshing, and labels missing
+historical evidence as unavailable. Summary text omits sensitive details and
+unvalidated URLs; validated work-item and pull-request links are retained for
+job reports. Raw retained logs remain under **Run details** and may be absent
+after a restart. **View report** in Jobs opens this summary and its Word report
+download. A job's **Open details** provides a Word summary of recorded evidence.
+The document is generated locally only on request. Missing information remains
+explicit. Downloads do not generate code, run tests, or create Azure DevOps records. The view does not reconstruct
+missing findings or claim agent-reported messages are independent runner proof.
+
+Selected-job controls sit above the full **Jobs** list, apply only to the
+selected job, and show only currently valid actions: **Hold**, **Resume held
+job**, **Stop / End**, or **Restart**. Unavailable actions are hidden; valid
+actions are disabled while a request is pending. Selection and action visibility
+use existing local state, not an AI request.
+Holding a running job requests termination of only its owned
+executor and waits for exit before releasing the queue. A held job retains its
+session and available private inputs; resuming joins the waiting queue when
+another job is active. Stop/End preserves failed outcomes or records unfinished
+work as cancelled, never passed, and does not roll back completed business
+requests. Restart creates a new job/session through the normal intake
+validation path and retains the original outcome. Expired private inputs or
+incomplete retained intake require a fresh submission, not a partial replay.
+Every action names the selected job; stale selections and failed termination
+are rejected explicitly.
+
+The bounded state store distinguishes active, queued, held, and historical jobs
+so ended jobs do not return as active after reopening the dashboard.
+Recovered queued work cannot execute with missing private inputs or
+incomplete original intake. Raw private inputs, including unsent queued
+comments, are not added to durable state; missing comments require resubmission.
+
+**View screenshots** opens the selected job's existing evidence gallery without
+starting tests or making an AI call. Images open at their original dimensions;
+missing evidence is explicit. Capture windows exclude other jobs' screenshots
+while a job is held. Late responses from a previously selected job or repository
+cannot replace the current gallery. Evidence comes only from repository-owned,
+allowlisted artifact roots and the selected job's verified output folders.
+
+Optional ADO testing imports extend the same loader and Azure CLI token path
+as work-item intake, using the Test Plans 7.1 suite API and work-item fields.
+They normalize legacy organization hosts, follow bounded suite pagination,
+optionally include child suites, and resolve same-organization shared
+parameters without forwarding authentication to linked hosts. Selected
+specifications become one bounded private testing-stage file, with common
+parameter definitions deduplicated. This is specification input, not test
+execution, environment selection or ADO result publication.
+
+The settings view can discover local application and Playwright candidates
+without running them. Suggestions fill empty fields only and require review
+and an explicit save. Discovery does not create authentication state or grant
+business-write permission; the job's reviewed policies remain authoritative.
+The **Live-test access** editor saves DEV/SIT/UAT target URLs and reviewed
+update scopes; saving a write-enabled scope requires confirmation. Eligible
+hosted browser-only jobs use the configured HTTPS API bases and POST/PUT/PATCH
+methods without a repeat per-job grant; production and DELETE are not allowed
+by these settings. Explicit read-only choices and other data-safety requirements
+still apply.
+FixLab supplies the scope as execution guidance but does not enforce network
+origin or method restrictions; repository helpers must enforce them.
+
 Run options include an explicit, default-off **Allow all tool commands for this
 run** choice. It is passed to the executor, not saved as a repository default.
 Direct Copilot can also grant it from an eligible live permission card. It skips
@@ -1281,11 +1357,24 @@ enable resume before the executor's termination promise settles. Unverified
 termination, partial reservations and owner crashes remain fail-closed; neither
 an HTTP timeout nor PID reuse authorizes automatic reclamation.
 
-An opt-in `worktreeSetup.mode: "shared"` profile lets sequential dashboard jobs
-reuse the selected checkout. Admission holds that same executor lease while
-checking cleanliness, refreshing the configured remote base and acquiring a
+The default is the existing working folder; automatic worktree isolation
+requires explicit `worktreeSetup.mode: "isolated"`. For clean, unambiguous
+new work, default admission fetches the selected or remote-default base and
+creates a job branch in that folder under the execution and local-testing
+reservations. Dirty, non-base, ahead/diverged, in-progress Git and published
+job-branch states block admission. Default mode does not automatically stash
+changes. **Delete changes and retry** shows the repository, branch, HEAD, base
+and exact files and requires confirmation. FixLab verifies the branch and
+checkout again, discards the reviewed staged, unstaged and untracked changes,
+and retries the same job. Existing stashes, ignored files and protected local
+configuration and authentication files are untouched; protected, linked,
+unsupported or excessive changes require manual handling. A partial or
+uncertain deletion blocks retry until manually reviewed. A
+`worktreeSetup.mode: "shared"` profile configures sequential shared-checkout
+preparation. Admission holds that same executor lease while checking
+cleanliness, refreshing the configured remote base and acquiring a
 job-specific branch. Its branch and base commit are persisted with the job.
-By default this preparation applies to `fix-and-validate`. The explicit shared
+In that shared profile, this preparation defaults to `fix-and-validate`. The explicit shared
 profile option `worktreeSetup.refreshAllJobs: true` also prepares fresh
 `validate-only` and `playwright-only` jobs from the configured base, not an
 existing feature/PR branch. With `worktreeSetup.autoStash: true`, eligible
@@ -1433,6 +1522,36 @@ manufactured defect reproductions and skip broad suites or full builds unless
 the profile or user-visible/risk evidence requires them. Unlike a general
 coding agent, FixLab retains explicit review, live-test, pull-request, and
 skipped-stage evidence while prohibiting unrelated changes.
+
+`fixlab dashboard --skip-live-test` opts new jobs in that dashboard process out
+of live application validation without changing the repository profile or other
+dashboards. Diagnosis, focused unit/regression checks, required type-checks and
+builds, review and authorized PR work remain enabled. Browser script generation,
+live-data discovery, sign-in, application startup and browser execution are
+excluded. Browser-only options and Playwright runner selections are rejected.
+The composer displays the policy; local-stack/live-test remain explicitly
+skipped with an unverified-live-app risk even if runtime output claims a pass.
+Jobs retain this policy across holds and recovery. Remove the startup option
+to enable live validation for new jobs; existing results are not rewritten.
+Retries retain the policy-skipped browser stages while rerunning local checks.
+
+When a job starts, FixLab compares the direct dependencies installed in each
+profile working directory with `package-lock.json`. A mismatch is shown in the
+job activity, and the job's agent is told to run `npm ci` under its normal
+approval rules before building or testing. A linked `node_modules` folder is
+reported instead of reinstalled. Only npm lock files are checked.
+
+Each run of a repository or SAP job adds a record to `attempts` (the last 20 are
+kept): attempt, job, owner and workspace IDs, the commit and a hash of the
+changed-file list at start, target, environment, mode and start time. Resuming
+adds a record and leaves earlier ones unchanged. It is history for tracing what a
+run started from and grants no permissions.
+
+Interrupted capture windows close at the last recorded activity. Shutdown
+waits for the owned executor to exit before preserving eligible screenshots
+and videos from all temporary allowlisted roots and removing private inputs.
+POSIX termination escalates from SIGTERM to SIGKILL after a bounded grace period.
+Historical evidence is deduplicated against retained copies.
 
 Playwright-validation-only mode provides a narrower read-only path for fixes
 that are already implemented. It skips source diagnosis, separate
@@ -1635,6 +1754,15 @@ text for assistive technology and on hover while keeping the exit button visible
 Opening and closing the inspector never starts, resumes or approves work.
 Stale artifact responses cannot replace another selected job's evidence.
 
+For a new same-folder job with a different selected base, the dashboard reviews
+the current branch and commit as well as the new base. The approved plan creates
+a new job branch; it never reassigns an existing job or replaces the old branch.
+The checkout is revalidated at submission and immediately before the switch;
+dirty work and changed source commits block it. Configured, tracked local
+`.github/fixlab` setup files absent from the new base are preserved as untracked
+local files, never overwriting an existing file. Missing helpers in an already
+switched checkout require reviewed setup rather than an automatic history search.
+
 Shared-worktree blockers expose **Review workspace** in the chat. A separate
 confirmed **Stash files and start fresh** action preserves reviewed untracked
 source files in a retained Git stash, fetches the configured remote/base branch,
@@ -1652,9 +1780,13 @@ values and non-overwriting scaffold list. Application paths stay inside that
 tree; credentials and authentication-state contents are not exposed. Applying
 acquires the repository executor lease, rechecks the fingerprint and uses an
 exclusive temporary profile file followed by atomic rename. Existing resource
-owners must be idle; the editor does not stop them. Opening an onboarded workspace
-registers a separate loopback owner in the same host without launching a job.
-Host shutdown fences new workspace creation and closes only its tracked children.
+owners must be idle; the editor does not stop them. A separate loopback
+setup-only host can start without a repository and hand off after explicit
+selection of an existing configured Git workspace. Its local catalog retains
+up to 50 configured repository root paths, not repository contents. Paths are
+revalidated when listed or opened; a saved path does not prove profile review
+or permissions. Picking one does not itself open a workspace. The host does
+not initialize a repository or run jobs.
 The Queue sidebar action opens the jobs list at the top of Run details, with
 the waiting count visible without opening the inspector. Navigation never
 starts, resumes, or grants access to a job.
@@ -1674,6 +1806,54 @@ profile acquired after preflight can still require a human-owned recovery;
 this is a prerequisite check, not a universal browser lock manager.
 
 ## Context and token efficiency
+
+Dashboard job intake now separates optional `testing.review`,
+`testing.instructions`, `testing.runnerId`, and `testing.files` from the main
+request. Files are either repository-relative references or uploaded UTF-8
+text, with five files maximum and 64 KiB per file. Real paths must remain inside
+the repository; uploaded scripts are inert inputs until inspected for an
+approved test run. Authentication-state files and unsupported binary inputs
+are rejected. Validation is not a general-purpose private-data detector; users
+must supply only non-sensitive instructions and synthetic fixtures.
+
+The initial dashboard prompt carries a compact lifecycle contract and references
+to private review, testing, and PR-stage files, rather than all stage policies.
+Stage files are loaded only when needed. Test scripts and fixtures are referenced,
+not inlined into intake. Request-bearing CLI runs support the same separation
+through `--review-file`, `--test-instructions-file`, `--test-file`, and `--runner`.
+Stage files share the existing job artifact ownership and cleanup lifecycle.
+Their contents and paths never enter persisted history or the reusable cache.
+History stores only counts, whether private inputs existed, initial prompt bytes,
+and runtime-reported token totals. A restored job that depended on private inputs
+must be submitted again with those inputs, rather than silently dropping them.
+If that job was blocked, recovery marks it failed with an explicit missing-input
+error so it can be dismissed before submitting the replacement job; prior gate
+evidence is preserved.
+
+Optional profile `testing.runners` entries declare a unique ID, framework,
+working directory, executable/argument array, and discovery patterns. The initial
+framework identifiers are `playwright`, `node`, `dotnet`, `pytest`, and `command`;
+they classify repository-owned runners, not guarantees of automatic setup or
+framework report parsing. `fixlab test` plans by default and executes only with
+`--yes`, directly spawning the configured command without an AI session or shell.
+It preserves nonzero exits, launch errors and timeouts in its structured summary.
+Selected repository test paths are appended as arguments; profile authors must
+choose commands supporting that contract. Patterns guide agent discovery and
+are not automatically expanded by the deterministic runner.
+
+Existing React/.NET and Playwright profiles remain valid. A profile can explicitly
+set `browserAutomation.enabled=false` when it configures at least one test
+runner, allowing Python/API-only jobs without frontend or Playwright setup.
+Browser-only job options are rejected for that profile. Required non-browser
+checks still run and browser gates remain explicitly skipped.
+
+Runtime-reported input/output/cache usage is displayed per job. Missing runtime
+usage remains unavailable rather than an invented zero. Both cache-only reports
+and reports including cache writes are accepted; omitted cache-write counts
+remain unknown. Reasoning subtotals are not added to output totals again.
+Initial prompt bytes are
+an independently measured payload size, not a tokenizer estimate or evidence of
+total savings. This release does not attribute usage to stages or select models.
 
 Each job reads the repository profile and existing instructions first, then
 uses git status, the effective diff, and task-relevant symbol/file searches to
@@ -1783,10 +1963,19 @@ permissions between jobs.
 
 The loopback dashboard exposes a bounded, selected-job Playwright evidence
 gallery. It scans
-only repository-owned `test-results`, `playwright-report`, and `artifacts`
-directories below the configured browser working directory, ignores symbolic
-links and unsupported files, and serves at most 20 images or videos created
-after the selected job started. Images use the normal screenshot size limit;
+repository-owned `test-results`, `playwright-report`, and `artifacts`
+directories below the configured browser working directory, plus the selected
+job's private output and evidence folders. Retained captures live in
+`dashboard-artifacts/evidence/<job-id>` below the private artifact root,
+separate from temporary intake. Job-folder captures remain discoverable;
+generated uploaded intake images are excluded. Ending a job or closing the
+dashboard copies eligible legacy captures into its evidence folder before
+cleaning private inputs, preserving timestamps and failing explicitly if
+retention fails. Retained evidence uses the existing seven-day pruning policy.
+Viewing uses local files only, adds no AI call or test rerun, and does not
+expand job prompts. The viewer ignores symbolic links and unsupported files, and serves at most
+20 images or videos within the selected job's capture windows.
+Images use the normal screenshot size limit;
 WebM and MP4 videos are limited to 50 MiB each.
 Authentication-state paths are outside these allowlisted roots and are never
 displayed.
@@ -1942,9 +2131,10 @@ It accepts only the current running job, rejects browser-origin requests,
 restricts the target to the assigned dashboard checkout, and runs one bounded
 gate at a time through the structured executor. This applies in shared and
 isolated modes; sharing a Git common directory does not establish assignment.
-For explicitly isolated editing jobs, and detached checkouts outside shared
-mode, the dashboard prepares a receipt-bound worktree and assigns the same job
-ID to its owned dashboard automatically. Declared non-sensitive configuration
+For explicitly isolated editing jobs, the dashboard prepares a receipt-bound
+worktree and assigns the same job ID to its owned dashboard automatically.
+Without that opt-in it uses the existing working folder rather than silently
+creating a worktree. Declared non-sensitive configuration
 and dependency restores are prepared there; source edits and other owners are
 preserved. Checkout-specific grants, credentials and successful gate evidence
 do not transfer. The browser and MCP follow that assignment. Gated jobs cannot

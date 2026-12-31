@@ -17,6 +17,31 @@ Open the dashboard URL Copilot provides. Resolve required readiness failures
 before submitting work. Already set up? Ask Copilot to start or reuse the
 matching dashboard instead of reinstalling.
 
+The optional `fixlab dashboard --no-repository` starts a loopback setup-only
+host. Select and confirm an existing configured Git workspace before running
+jobs; the saved-workspace picker fills the path but does not open it. This does
+not initialize or onboard a repository, and a saved path does not prove review
+or permissions. See the
+[command reference](commands.md#local-dashboard-command) for supported options
+and shutdown behavior.
+
+**Guided setup** provides a read-only preview for the current repository and hands off to **Open reviewed
+repository setup** for changes. Other-repository and connected-system selection
+and wizard API configuration are unavailable. Wizard model and provider
+choices are not saved.
+The sidebar's separate **Switch workspace** lists saved repository paths and
+verified active sessions when the registry is configured. **Add workspace**
+can open an accepted configured Git repository. Without a registry, the list
+contains active sessions only and is not saved.
+For clean, unambiguous new work, default admission fetches the selected or
+remote-default base and creates a job branch in the existing working folder.
+Dirty or ambiguous states block. **Delete changes and retry** shows the exact
+staged, unstaged and untracked files for confirmation. Once approved, FixLab
+checks the branch, deletes those changes and retries the same job. Existing
+stashes, ignored files and protected local configuration or authentication
+files are not deleted. Protected, linked or unsupported changes require manual
+handling; no deletion occurs when review or branch verification fails.
+
 ## 2. Submit a request
 
 Check the repository shown in the header. Open **Run options** and choose:
@@ -37,6 +62,14 @@ the PR. Report evidence and any failed, blocked, skipped or pending checks.
 Replace `123` with your PR number. For a bug, describe what happens, what
 should happen, and how to reproduce it. Enter it manually or load an authorized
 Azure DevOps work item, then select **Start job**.
+
+In **Settings → Live-test access**, explicitly save DEV/SIT/UAT targets and
+reviewed update scopes. Saving a write-enabled scope requires confirmation.
+Eligible hosted browser-only jobs use its HTTPS API bases and POST/PUT/PATCH
+methods without a repeat per-job grant; production and DELETE are not permitted
+by these settings. Read-only choices and data-safety requirements still apply.
+Repository helpers must enforce the scope: FixLab does not enforce network
+origin or method restrictions.
 
 ## 3. Respond when needed
 
@@ -82,6 +115,13 @@ credentials into chat. Backend-only jobs use their configured authentication.
 In **Run details**, check the changed source/branch, tests, browser/API evidence,
 and any PR link. Failed, blocked, skipped, or pending checks are not passes.
 Synthetic checks do not prove the real backend works.
+
+Open **Jobs** and select a current or saved job to review its recorded history.
+Use **View report** to open its summary and download the Word job report.
+Choose **Open details** for that job to download its recorded Word summary.
+Review missing details
+and do not treat agent-reported findings as independent runner proof. Older
+logs may be absent.
 
 Portal browser evidence uses full-page Playwright screenshots (`fullPage: true`),
 unmasked by default for approved portal pages, without a separate screenshot-scope

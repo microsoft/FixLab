@@ -1,6 +1,8 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
 import { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
+import { assertSafeUrl } from "../security/credential-policy.js";
+export { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
 
 export function canonicalBrowserStatePath(path, workingDirectory) {
   const absolute = resolve(workingDirectory, path.replaceAll("\\", sep).replaceAll("/", sep));
@@ -23,10 +25,122 @@ export function canonicalBrowserStatePath(path, workingDirectory) {
   }
 }
 
+export const canonicalStatePath = canonicalBrowserStatePath;
+
+export function configuredBrowserWriteScopes(profile) {
+  const configured = profile.browserAutomation?.dataSafety?.browserWrites ?? {};
+  if (!configured || typeof configured !== "object" || Array.isArray(configured) ||
+      Object.keys(configured).length > 3 ||
+      (Object.keys(configured).length > 0 && profile.browserAutomation.dataSafety.productionAllowed !== false)) {
+    throw new Error("Browser update settings must map DEV, SIT or UAT to explicit API scopes.");
+  }
+  const environments = configuredValidationEnvironments(profile).map((value) => value.toLowerCase());
+  const result = {};
+  const prefixes = [];
+  for (const [environment, scope] of Object.entries(configured)) {
+    if (!["dev", "sit", "uat"].includes(environment) || !environments.includes(environment) ||
+        !scope || typeof scope !== "object" || Array.isArray(scope) ||
+        Object.keys(scope).some((key) => !["enabled", "baseUrls", "methods"].includes(key)) ||
+        typeof scope.enabled !== "boolean" ||
+        !Array.isArray(scope.baseUrls) || scope.baseUrls.length > 8 ||
+        (scope.enabled && !scope.baseUrls.length) ||
+        !Array.isArray(scope.methods) || !scope.methods.length || scope.methods.length > 3 ||
+        scope.methods.some((method) => !["POST", "PUT", "PATCH"].includes(method)) ||
+        new Set(scope.methods).size !== scope.methods.length) {
+      throw new Error("Browser updates require an approved DEV/SIT/UAT environment, an enabled flag, API bases and POST/PUT/PATCH methods.");
+    }
+    const baseUrls = scope.baseUrls.map((value) => {
+      if (typeof value !== "string" || !value || value.length > 2000 ||
+          /\\|%(?:2f|5c|2e)|\/\.\.?(?:\/|$)/iu.test(value)) {
+        throw new Error("Browser update API bases must be bounded, unambiguous HTTPS URLs.");
+      }
+      const url = new URL(value);
+      const labels = `${url.hostname}${url.pathname}`.toLowerCase().split(/[./_-]/u)
+        .map((label) => label === "development" ? "dev" : label);
+      if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
+          ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) {
+        throw new Error("Browser update API bases require credential-free HTTPS URLs without queries.");
+      }
+      if (!/^\/[A-Za-z0-9._~/-]*$/u.test(url.pathname) ||
+          ["prod", "prd", "production"].some((label) => labels.includes(label)) ||
+          !labels.includes(environment) ||
+          ["dev", "ppe", "sit", "uat", "stage", "staging"]
+            .some((label) => labels.includes(label) && label !== environment)) {
+        throw new Error("Browser update API bases must identify only their selected non-production environment.");
+      }
+      const base = `${url.href.replace(/\/+$/u, "")}/`;
+      if (prefixes.some((existing) => existing.environment !== environment &&
+          (existing.url.startsWith(base) || base.startsWith(existing.url)))) {
+        throw new Error("Browser update API scopes must not overlap between environments.");
+      }
+      prefixes.push({ environment, url: base });
+      return base;
+    });
+    result[environment] = { enabled: scope.enabled, baseUrls: [...new Set(baseUrls)], methods: [...scope.methods] };
+  }
+  return result;
+}
+
+export function browserTargetWriteMode(target) {
+  return target?.writeScope?.enabled ? "approved-write" : "none";
+}
+
+export function updateBrowserSettings(profile, rows, repository) {
+  if (!Array.isArray(rows) || rows.length > 3) {
+    throw new Error("Live-test settings require at most three DEV/SIT/UAT environment rows.");
+  }
+  const next = structuredClone(profile);
+  if (!next.browserAutomation || next.browserAutomation.enabled === false ||
+      next.browserAutomation.dataSafety?.productionAllowed !== false) {
+    throw new Error("Configure a non-production browser profile before saving live-test access.");
+  }
+  next.browserAutomation.targets ??= {};
+  next.browserAutomation.dataSafety.browserWrites ??= {};
+  const seen = new Set();
+  for (const row of rows) {
+    if (!row || !["dev", "sit", "uat"].includes(row.environment) || seen.has(row.environment) ||
+        typeof row.allowUpdates !== "boolean" || typeof row.url !== "string") {
+      throw new Error("Each live-test environment must be a unique DEV, SIT or UAT row with explicit update access.");
+    }
+    const environment = row.environment;
+    seen.add(environment);
+    if (!row.url.trim() && !row.allowUpdates && !row.targetId) { continue; }
+    const id = row.targetId || `hosted-${environment}`;
+    if (!/^[a-z][a-z0-9-]{0,31}$/u.test(id) || id === "local") {
+      throw new Error("Live-test target IDs must be bounded lowercase identifiers.");
+    }
+    const previous = Object.hasOwn(next.browserAutomation.targets, id) ? next.browserAutomation.targets[id] : null;
+    if (previous && previous.environment.toLowerCase() !== environment) {
+      throw new Error("An existing live target cannot be reassigned to another environment.");
+    }
+    if (!configuredValidationEnvironments(next).some((value) => value.toLowerCase() === environment)) {
+      if (Array.isArray(next.environments)) { next.environments.push(environment); }
+      else { next.environments = { ...next.environments, [environment]: {} }; }
+    }
+    next.browserAutomation.targets[id] = {
+      environment,
+      url: row.url.trim(),
+      statusPaths: previous?.statusPaths ?? [
+        `.auth/${environment}/${id}/state.json`,
+        `.auth/${environment}/${id}/session.json`,
+        `.auth/${environment}/${id}/edge-profile`
+      ]
+    };
+    next.browserAutomation.dataSafety.browserWrites[environment] = {
+      enabled: row.allowUpdates,
+      baseUrls: row.baseUrls,
+      methods: row.methods ?? ["POST", "PUT", "PATCH"]
+    };
+  }
+  configuredBrowserTargets(next, repository);
+  return next;
+}
+
 export function browserAuthenticationProtectedPaths(profile, repository) {
   const browser = profile.browserAutomation ?? {};
-  const local = browser.authentication?.statusPaths ?? [];
-  if (!Array.isArray(local) || local.some(path => typeof path !== "string")) {
+  const local = [browser.authentication, browser.apiAuthentication]
+    .flatMap(authentication => authentication?.statusPaths ?? []);
+  if (local.some(path => typeof path !== "string")) {
     throw new Error("Authentication status paths must be an array of strings.");
   }
   const workingDirectory = resolve(repository, browser.workingDirectory ??
@@ -42,10 +156,12 @@ function overlaps(a, b) {
 }
 
 export function configuredBrowserTargets(profile, repository = process.cwd()) {
+  const writeScopes = configuredBrowserWriteScopes(profile);
   const targets = profile.browserAutomation?.targets;
   if (targets === undefined) { return {}; }
   if (!targets || typeof targets !== "object" || Array.isArray(targets) ||
       Object.keys(targets).length > 8 || profile.browserAutomation.mode === "api" ||
+      profile.browserAutomation.enabled === false ||
       profile.browserAutomation.dataSafety?.productionAllowed !== false) {
     throw new Error("Hosted browser targets require at most eight explicitly non-production UI targets.");
   }
@@ -94,7 +210,9 @@ export function configuredBrowserTargets(profile, repository = process.cwd()) {
       }
       statePaths.push(path);
     }
-    normalizedTargets[id] = { ...target, environment: validateTargetEnvironment(target.environment, environments) };
+    normalizedTargets[id] = { ...target, url: url.origin,
+      environment: validateTargetEnvironment(target.environment, environments),
+      writeScope: writeScopes[target.environment.trim().toLowerCase()] ?? null };
   }
   return normalizedTargets;
 }
@@ -110,5 +228,32 @@ export function selectedBrowserTarget(profile, id = "", environment, mode, repos
       validateTargetEnvironment(environment, configuredValidationEnvironments(profile)) !== target.environment) {
     throw new Error("Hosted browser targets require a browser-only job in their explicitly selected environment.");
   }
-  return { id, ...target, url: new URL(target.url).origin };
+  return { id, ...target };
+}
+
+export function suppliedBrowserOrigins(texts) {
+  const origins = new Set();
+  for (const text of texts) {
+    for (const match of text.matchAll(/https?:\/\/[^\s<>"'`\\]+/giu)) {
+      let url;
+      try { url = new URL(match[0].replace(/[),.;]+$/u, "")); }
+      catch (error) {
+        if (!(error instanceof TypeError)) { throw error; }
+        continue;
+      }
+      assertSafeUrl(url.href);
+      origins.add(url.origin);
+    }
+  }
+  return origins;
+}
+
+export function matchSuppliedBrowserTarget(profile, texts, repository) {
+  const targets = configuredBrowserTargets(profile, repository);
+  const origins = suppliedBrowserOrigins(texts);
+  const matches = Object.entries(targets).filter(([, target]) => origins.has(target.url));
+  if (matches.length > 1) {
+    throw new Error("Supplied tests name multiple live sites. Select an explicit application target.");
+  }
+  return matches.length ? { id: matches[0][0], ...matches[0][1] } : null;
 }

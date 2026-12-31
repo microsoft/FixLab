@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import {
+  copyFileSync,
   createReadStream,
   existsSync,
   lstatSync,
@@ -10,6 +11,8 @@ import {
   realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync
 } from "node:fs";
 import { createServer } from "node:http";
@@ -27,15 +30,41 @@ import {
 import {
   createAzureDevOpsLoader,
   loadRepositoryProfile,
+  MAX_ADO_TEST_CASES,
   MAX_SCREENSHOT_BYTES,
   MAX_SCREENSHOT_TOTAL_BYTES,
   MAX_SCREENSHOTS,
   pruneArtifactDirectories,
   removeArtifactDirectory,
+  resolveArtifactRoot,
   storeScreenshots
 } from "./intake.js";
+import {
+  configuredTestRunners,
+  normalizeTestingInput,
+  storeTestingInput,
+  testingStageGuidance
+} from "./testing.js";
+import { buildAdoTestFile } from "./public/test-specifications.js";
+import { branchSyncInstructions, validateBaseBranch } from "./branch-sync.js";
+import { configuredBaseBranch, inspectSameFolderSource, prepareSameFolderBranch } from "./same-folder-branch.js";
+import { staleDependencies, staleDependencyNotice } from "./dependency-drift.js";
+import { createExecutionAttempt, createNextAttempt } from "../core/attempt-manager.js";
+import { discardReviewedWorkspace, reviewDiscardWorkspace } from "./discard-worktree.js";
+import { discoverLiveTests } from "./live-discovery.js";
+import { liveConfigurationView, updateLiveConfiguration } from "./live-configuration.js";
+import { safeJobLink } from "./public/office-documents.js";
+import {
+  browserTargetWriteMode,
+  configuredBrowserTargets,
+  configuredBrowserWriteScopes,
+  matchSuppliedBrowserTarget,
+  selectedBrowserTarget,
+  suppliedBrowserOrigins,
+  updateBrowserSettings
+} from "./browser-targets.js";
 import { formatPreflightFailure } from "./preflight.js";
-import { browserAuthenticationProtectedPaths, configuredBrowserTargets, selectedBrowserTarget } from "./browser-targets.js";
+import { browserAuthenticationProtectedPaths } from "./browser-targets.js";
 import { appendAuditEvent, AUDIT_NOTICE, retainedExecutionAudit, validateAuditEvent } from "./execution-audit.js";
 import { buildDiagnosticBundle, createDiagnosticCapture, validateDiagnosticEvent } from "./diagnostic-bundle.js";
 import { createSessionRegistry } from "./sessions.js";
@@ -64,7 +93,13 @@ import { ValidationSession, validationGates, stagedLiveValidationGates, selected
 import { repositoryState } from "../bin/structured-command.js";
 import { readTicketAutomationHistory, readTicketAutomationTitles, reviewInterruptedTicket, reconcileInterruptedTicket, reviewTicketHandoff } from "./ticket-automation.js";
 import { sanitizeCommandOutput } from "../bin/structured-command.js";
-import { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
+import { configuredValidationEnvironments, issuePlanEnvironment, validateTargetEnvironment } from "./validation-environments.js";
+import { discoverLiveTestSuggestions, inspectSapAdtPrerequisites, scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
+import { discoverSapLogonSystems } from "../integrations/sap-logon-discovery.js";
+import { createCopilotClient } from "./copilot-session.js";
+import { resolveJobModelPreference, safeModelText } from "./model-preferences.js";
+import { normalizeSapContext, publicProviderMetadata, publicSapContext } from "./provider-settings.js";
+import { safeWorkspacePath, safeWorkspaceText } from "./workspace-registry.js";
 export { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
 import {
   newPermissionRequest,
@@ -84,7 +119,123 @@ export const MAX_CACHE_BYTES = 64 * 1024;
 export const MAX_METRICS_ENTRIES = 500;
 export const MAX_DASHBOARD_HISTORY_ENTRIES = 20;
 export const MAX_QUEUED_JOBS = 20;
+export const MAX_HELD_JOBS = 20;
+const MAX_SAVED_JOBS = MAX_DASHBOARD_HISTORY_ENTRIES + MAX_QUEUED_JOBS + MAX_HELD_JOBS + 1;
 export const MAX_PLAYWRIGHT_ARTIFACTS = 20;
+
+function setupExecutableAvailable(command) {
+  const result = spawnSync(process.platform === "win32" ? "where.exe" : "which", [command], {
+    encoding: "utf8", windowsHide: true, timeout: 5000
+  });
+  return result.status === 0;
+}
+
+function setupNodeStatus() {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  return { available: true, version: process.version,
+    compatible: (major === 20 && minor >= 19) || major >= 22 };
+}
+
+function branchReviewFingerprint(body) {
+  const reviewed = { ...body };
+  delete reviewed.branchPlanId;
+  delete reviewed.branchPlanConfirmed;
+  delete reviewed.branchPlanInstanceId;
+  return hash(JSON.stringify(reviewed));
+}
+
+export function classifySameFolderIntent(body) {
+  if (body.branchAction === "reuse") { return "reuse"; }
+  if (body.branchAction === "new") { return "review-new"; }
+  if (body.branchAction !== undefined) { return "invalid"; }
+  const context = JSON.stringify([body.request, body.workItem, body.workItems, body.watcherHandoff]);
+  return body.watcherHandoff || /\b(?:pull[\s-]*request|merge[\s-]*request|pr|resume|reopen)\b|(?:\b(?:existing|current|same|published|feature|working|checkout|switch|reuse)\s+(?:git\s+)?branch\b|\bbranch\s+(?:name|named|ref|for\s+(?:the\s+)?(?:pr|pull\s+request))\b)|\/(?:pull|pullrequest|pullrequests)\/\d+/iu.test(context)
+    ? "ambiguous" : "new";
+}
+
+function remoteDefaultBranch(repository) {
+  const result = spawnSync("git", ["ls-remote", "--symref", "origin", "HEAD"], {
+    cwd: repository, encoding: "utf8", windowsHide: true, timeout: 30000, maxBuffer: 65536,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" }
+  });
+  const match = result.status === 0 && /^ref:\s+refs\/heads\/([^\s]+)\s+HEAD$/mu.exec(result.stdout);
+  if (!match) { throw new Error("Could not identify origin's default branch. Select a base branch explicitly."); }
+  return validateBaseBranch(match[1]);
+}
+
+function verifySameFolderReceipt(repository, receipt) {
+  if (!receipt || receipt.status !== "confirmed" ||
+      typeof receipt.branch !== "string" ||
+      !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(receipt.tip ?? "")) {
+    throw Object.assign(new Error("The same-folder branch receipt is missing or uncertain. Review the checkout before resuming."), {
+      code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
+    });
+  }
+  const options = { cwd: repository, encoding: "utf8", windowsHide: true, timeout: 10000 };
+  const branch = spawnSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], options);
+  const ancestor = spawnSync("git", ["merge-base", "--is-ancestor", receipt.tip, "HEAD"], options);
+  if (branch.status !== 0 || branch.stdout.trim() !== receipt.branch || ancestor.status !== 0) {
+    throw Object.assign(new Error("The assigned branch or its base changed. Review the checkout before continuing."), {
+      code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
+    });
+  }
+}
+
+export async function prepareSameFolderAdmission({
+  job, profile, repository, resume, assignedWorkspace, ownerId, resourcesRunning,
+  inspectOwners, reserveTesting, releaseTesting, persistState,
+  prepareBranch = prepareSameFolderBranch, verifyReceipt = verifySameFolderReceipt,
+  resolveDefaultBranch = remoteDefaultBranch
+}) {
+  if (job.mode !== "fix-and-validate" || assignedWorkspace || profile.worktreeSetup?.mode) {
+    return false;
+  }
+  if (job.sameFolderBranch) {
+    verifyReceipt(repository, job.sameFolderBranch);
+    return true;
+  }
+  if (!["reviewed-new", "automatic-new"].includes(job.branchAction) ||
+      (resume && !job.sameFolderPreparationPending)) {
+    throw Object.assign(new Error("Review whether this job should create a new branch or reuse an existing PR before changing the working folder."), {
+      code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
+    });
+  }
+  // Marked before the resource checks so a retry after they fail can prepare the branch.
+  job.sameFolderPreparationPending = true;
+  persistState();
+  const owners = await inspectOwners();
+  if (owners.some((owner) => !owner.available || (owner.id !== ownerId &&
+      (owner.frontend?.running || owner.authentication?.running))) || resourcesRunning()) {
+    throw Object.assign(new Error("Stop or review active or unavailable dashboard testing and authentication owners before switching branches."), {
+      code: "FIXLAB_BRANCH_RESOURCES_RUNNING"
+    });
+  }
+  await reserveTesting(job);
+  try {
+    if (job.reviewedRemoteDefault && resolveDefaultBranch(repository) !== job.baseBranch) {
+      throw Object.assign(new Error("Origin's default branch changed since review. Review a new branch plan."), {
+        code: "FIXLAB_BRANCH_REVIEW_REQUIRED"
+      });
+    }
+    const receipt = prepareBranch({ repository, jobId: job.id, baseBranch: job.baseBranch || "",
+      profile, resourcesRunning: false, reviewedNewBranch: job.branchAction === "reviewed-new",
+      reviewedSource: job.reviewedSource,
+      unambiguousNewWork: job.branchAction === "automatic-new" });
+    job.sameFolderBranch = { ...receipt, status: "confirmed" };
+    job.sameFolderPreparationPending = false;
+    persistState();
+    return true;
+  } catch (error) {
+    if (error.workspace) {
+      job.sameFolderBranch = { ...error.workspace, status: "uncertain" };
+      job.recoveryError = "Branch preparation may have changed the checkout. Review its current state manually and start a newly reviewed job.";
+      persistState();
+    }
+    throw error;
+  } finally {
+    releaseTesting();
+  }
+}
 
 function sameExistingRepository(value, root) {
   try {
@@ -93,6 +244,19 @@ function sameExistingRepository(value, root) {
     if (error.code === "ENOENT") { return false; }
     throw error;
   }
+}
+
+async function verifiedRepositoryWorkspaceOwners(root) {
+  const common = canonicalExecutionRepository(root).repository;
+  const registry = createSessionRegistry(root);
+  const catalog = await registry.repositories({ timeoutMs: 10000, scopeIds: [
+    registry.scopeId,
+    createSessionRegistry(hash(common)).scopeId
+  ] });
+  if (catalog.unavailableCount) {
+    throw new Error("Cannot verify every registered owner of this repository. Reconnect to its owner and verify its resources are idle before changing settings or opening another workspace. Run fixlab recover-sessions for this repository to review obsolete registrations; execution/testing reservations remain protected.");
+  }
+  return catalog.repositories.filter((entry) => sameExistingRepository(entry.repository, root));
 }
 
 function validatedManualLocalhostUrl(value) {
@@ -165,6 +329,44 @@ export function validateCopilotModel(value, runtime = "copilot") {
   return model.toLowerCase() === HYDRAFUSION_MODEL ? HYDRAFUSION_MODEL : model;
 }
 
+export async function discoverCopilotModels({ repository, packageRoot, clientFactory = createCopilotClient, timeoutMs = 20000 }) {
+  const client = await clientFactory({ repository, packageRoot, model: "" });
+  let timer;
+  try {
+    const models = await Promise.race([
+      (async () => {
+        await client.start();
+        const auth = await client.getAuthStatus();
+        if (auth?.isAuthenticated !== true) {
+          const error = new Error("Copilot authentication is required.");
+          error.code = "AUTH_REQUIRED";
+          throw error;
+        }
+        return client.listModels();
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Copilot model discovery timed out.")), timeoutMs);
+      })
+    ]);
+    if (!Array.isArray(models)) { throw new Error("Copilot returned an invalid model list."); }
+    const seen = new Set(["default"]);
+    return models.flatMap((entry) => {
+      const id = typeof entry === "string" ? entry : entry?.id;
+      try {
+        const validated = validateCopilotModel(id);
+        if (!validated || !safeModelText(validated) || seen.has(validated)) { return []; }
+        seen.add(validated);
+        const name = typeof entry?.name === "string" && safeModelText(entry.name)
+          ? entry.name : validated;
+        return [{ id: validated, name }];
+      } catch { return []; }
+    }).slice(0, 100);
+  } finally {
+    clearTimeout(timer);
+    await client.stop();
+  }
+}
+
 export function copilotModelArguments(model) {
   const selectedModel = validateCopilotModel(model);
   return selectedModel
@@ -208,7 +410,34 @@ const mutationModes = new Set([
   "approved-write",
   "profile-defined"
 ]);
+const browserRecoveryGuidance = "- Never swap a required live site for localhost or an unapproved target. Renew expired sign-in in a separate subprocess with FIXLAB_BROWSER_WRITE_MODE=none, allow its full bounded sign-in window, keep browser/frontend open and never close user browsers; timeout is blocked.";
+function browserWriteGuidance(target, evidence) {
+  return target && evidence?.mutationMode === "approved-write"
+    ? `Updates are approved only within dataSafety.browserWrites.${target.environment.toLowerCase()} API bases and methods. Use FIXLAB_BROWSER_WRITE_MODE=approved-write. Do not write to another environment, production, an undeclared API, or use DELETE. The repository helper must enforce this scope; FixLab does not enforce network requests.`
+    : "Keep business operations read-only (FIXLAB_BROWSER_WRITE_MODE=none). No record creation, updates, submission or deletion is approved.";
+}
 
+function hostedTestEvidence(profile, target, environment, readOnlySelected) {
+  const evidence = configuredTestSynthesis(profile, "", undefined, environment);
+  delete evidence.persistentDevApi;
+  delete evidence.allowPostRequests;
+  const writable = !readOnlySelected && !evidence.unitTestsOnly && !evidence.apiOnly &&
+    !evidence.productionDatabaseReadOnly && !evidence.devReadOnly && !evidence.ppeReadOnly &&
+    browserTargetWriteMode(target) === "approved-write";
+  if (!evidence.unitTestsOnly && !evidence.productionDatabaseReadOnly) {
+    evidence.source = writable ? "non-production-approved" : "non-production-read-only";
+  }
+  evidence.mutationMode = writable ? "approved-write" : "none";
+  if (!writable) { evidence.selectedMutationMode = "none"; }
+  return evidence;
+}
+
+function isSapWorkspace(profile) {
+  const provider = publicProviderMetadata(profile.provider);
+  return [undefined, "repository", "connected-system", "hybrid"].includes(profile.workspaceType) &&
+    profile.sapDevelopmentEnabled === true && provider?.type === "approved-connection" &&
+    Boolean(profile.provider.connectionRef || profile.provider.system);
+}
 const profileRelativePath = join(
   ".github",
   "fixlab",
@@ -218,6 +447,9 @@ const staticFiles = new Map([
   ["/", "index.html"],
   ["/index.html", "index.html"],
   ["/app.js", "app.js"],
+  ["/job-summary.js", "job-summary.js"],
+  ["/office-documents.js", "office-documents.js"],
+  ["/test-specifications.js", "test-specifications.js"],
   ["/work-item-intake.js", "work-item-intake.js"],
   ["/repository-workspace.js", "repository-workspace.js"],
   ["/styles.css", "styles.css"]
@@ -227,7 +459,6 @@ const contentTypes = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8"
 };
-
 export function validatePort(value) {
   const text = String(value);
   if (!/^\d+$/.test(text)) {
@@ -519,7 +750,7 @@ export function configuredTestSynthesis(profile, selectedMutationMode = "", allo
     ...(profile?.browserAutomation?.mode === "api" &&
       profile.browserAutomation.apiAuthentication?.productionDatabaseReadOnly === true
       ? { productionDatabaseReadOnly: true } : {}),
-    enabled: configuration?.enabled !== false,
+    enabled: profile?.browserAutomation?.enabled !== false && configuration?.enabled !== false,
     source,
     mutationMode: persistentDevWrites ? "approved-write" : configuredMutationMode,
     requireScenarioEvidence:
@@ -572,8 +803,12 @@ function publicQueue(jobs) {
     runtime: job.runtime,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "",
+    jobTarget: job.jobTarget ?? "repository",
+    sapContext: job.jobTarget === "sap" ? publicSapContext(job.sapContext) : null,
     sharedWorkspace: job.sharedWorkspace ?? null,
     workspace: job.workspace ?? null,
     workspaceReview: job.workspaceReview ?? null,
@@ -678,19 +913,39 @@ export function normalizeEngineeringSummary(value) {
 const ENGINEERING_SUMMARY_GUIDANCE =
   '- At reviewed fix checkpoint and finish emit FIXLAB_SUMMARY|one-line JSON: problem, expectedBehavior, actualBehavior, rootCause, codeFix (change/why), changedFiles[], regression[], risks[], workarounds[], commit (hex/empty). Require problem/rootCause/codeFix; bounded strings, relative paths, no secrets/private URLs. Preserve the original bug-to-fix explanation across retries; update only for new evidence. Separate historical/skipped/unverified from passed checks; report no-change honestly.';
 
-function dashboardSnapshot(job) {
+function dashboardSnapshot(job, placement = "history") {
   return {
     id: job.id,
+    placement,
+    restartedFrom: job.restartedFrom ?? null,
+    intakeRetained: job.intakeRetained !== false && job.intakeSource === "manual" &&
+      safePersistedSummary(job.request) === job.request,
+    screenshotCount: job.screenshotCount ?? job.screenshots?.length ?? 0,
+    executionWindows: job.executionWindows ?? [],
+    attempts: job.attempts ?? [],
+    browserEvidenceSince: job.browserEvidenceSince ?? null,
+    browserAttempt: job.browserAttempt ?? 0,
+    browserPolicyHash: job.browserPolicyHash ?? null,
+    heldOutcome: job.heldOutcome ?? null,
+    heldFinishedAt: job.heldFinishedAt ?? null,
     executionAudit: job.executionAudit ?? { events: [], dropped: 0 },
     diagnosticsCaptured: job.diagnosticsCaptured === true,
     request: safePersistedSummary(job.request),
     requestType: job.requestType,
     model: job.model,
+    useModelPreference: job.useModelPreference === true,
+    modelTaskType: job.modelTaskType ?? "",
     runtime: job.runtime,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
     targetEnvironment: job.targetEnvironment,
     browserTarget: job.browserTarget ?? "",
+    jobTarget: job.jobTarget ?? "repository",
+    sapContext: job.jobTarget === "sap" ? publicSapContext(job.sapContext) : null,
+    hostedReadOnlySelected: job.hostedReadOnlySelected === true,
+    browserSettingsChanged: job.browserSettingsChanged === true,
     prestartFrontend: job.prestartFrontend ?? false,
     deferValidation: job.deferValidation === true,
     skipLiveTests: job.skipLiveTests === true,
@@ -724,7 +979,21 @@ function dashboardSnapshot(job) {
       reported: job.testEvidence.reported,
       scenario: safePersistedSummary(job.testEvidence.scenario)
     },
+    testingSummary: {
+      ...(job.testingSummary ?? { fileCount: 0, runnerId: "" }),
+      hasPrivateInputs: Boolean(job.testingSummary?.hasPrivateInputs || job.pendingInputs?.length || job.pendingPrivatePrompt)
+    },
+    promptBytes: job.promptBytes ?? null,
+    usage: job.usage,
     branchNaming: job.branchNaming ?? null,
+    baseBranch: job.baseBranch ?? "",
+    branchSyncIssue: job.branchSyncIssue ?? null,
+    branchAction: job.branchAction ?? null,
+    reviewedRemoteDefault: job.reviewedRemoteDefault === true,
+    reviewedSource: job.reviewedSource ?? null,
+    sameFolderBranch: job.sameFolderBranch ?? null,
+    sameFolderPreparationPending: job.sameFolderPreparationPending === true,
+    pullRequestLinks: (job.pullRequestLinks ?? []).map((url) => safeJobLink(url, "pr")).filter(Boolean),
     sharedWorkspace: job.sharedWorkspace ?? null,
     workspace: job.workspace ?? null,
     workspaceReview: job.workspaceReview ?? null,
@@ -746,7 +1015,6 @@ function dashboardSnapshot(job) {
     heldAt: job.heldAt ?? null,
     finishedAt: job.finishedAt,
     lastActivityAt: job.lastActivityAt,
-    usage: job.usage,
     inputTokenLimit: job.inputTokenLimit ?? 0,
     budgetExceeded: job.budgetExceeded === true,
     toolApprovalMode: "ask",
@@ -756,6 +1024,7 @@ function dashboardSnapshot(job) {
     browserSessionNotStarted: job.browserSessionNotStarted === true,
     browserBlocker: job.browserBlocker ?? null,
     error: job.error ? safePersistedSummary(job.error) : null,
+    recoveryError: job.recoveryError ? safePersistedSummary(job.recoveryError) : null,
     permissionBlocked: Boolean(job.permissionRequest),
     permissionPreflight: job.permissionPreflight === true,
     permissionPreflightReviewed: job.permissionPreflightReviewed === true,
@@ -771,6 +1040,7 @@ function dashboardSnapshot(job) {
     ),
     bugs: job.bugs.map((bug) => ({
       id: bug.id,
+      url: safeJobLink(bug.url, "ado"),
       outcome: bug.outcome,
       owner: safePersistedSummary(bug.owner),
       summary: safePersistedSummary(bug.summary)
@@ -817,7 +1087,7 @@ function reviewedJobProfile(job, repository) {
       job.validationProfileRevision !== hash(JSON.stringify(profile))) {
     throw new Error("The repository profile changed since job admission; start a newly reviewed job.");
   }
-  if (stagedLiveValidationGates(profile).length && !job.skipLiveTests && !job.deferValidation &&
+  if (stagedLiveValidationGates(profile).length && !job.skipLiveTest && !job.skipLiveTests && !job.deferValidation &&
       (job.explicitTargetEnvironment !== true || !/^dev$/iu.test(job.targetEnvironment ?? ""))) {
     throw new Error("Staged validation requires a newly reviewed job with explicitly selected DEV.");
   }
@@ -832,6 +1102,7 @@ function initializeJobValidation(job, repository) {
     job.mode,
     {
       validationIntent: job.validationIntent,
+      skipLiveTest: job.skipLiveTest === true || profile.browserAutomation?.enabled === false,
       advisory: job.mode === "fix-and-validate" && job.workflow?.mode === "efficient",
       baseCommit: job.validationBaseline ?? job.sharedWorkspace?.baseCommit ??
         (job.validationRecovered ? null : undefined),
@@ -843,7 +1114,7 @@ function initializeJobValidation(job, repository) {
   job.validationBaseline = job.validationSession.baseCommit;
 }
 
-function restoreDashboardJob(snapshot, repository) {
+function restoreDashboardJob(snapshot, repository, stateNamespace = "") {
   const profile = loadRepositoryProfile(repository);
   let manualLocalhostUrl = "";
   let manualLocalhostProfileError = false;
@@ -859,6 +1130,10 @@ function restoreDashboardJob(snapshot, repository) {
   }
   const restored = {
     ...snapshot,
+    browserEnabled: snapshot.browserEnabled ??
+      (!snapshot.skipLiveTest && profile.browserAutomation?.enabled !== false),
+    placement: snapshot.placement ?? "active",
+    intakeRetained: snapshot.intakeRetained === true,
     workspace: null,
     sourceEditReview: recordedSourceEditReview(snapshot.sourceEditReview),
     ...(profile.browserAutomation?.mode === "api"
@@ -898,15 +1173,44 @@ function restoreDashboardJob(snapshot, repository) {
     artifactDirectory: null,
     inputs: [],
     pendingInputs: [],
+    testingInputsMissing: Boolean(snapshot.testingSummary?.hasPrivateInputs),
     usage: retainedUsage(snapshot.usage),
     executionAudit: retainedExecutionAudit(snapshot.executionAudit, repository),
     activity: [],
     logs: [],
     droppedLogs: 0,
     nextLogIndex: 0,
-    cacheContext: createCacheContext(repository),
+    cacheContext: createCacheContext(repository, stateNamespace),
     partial: { stdout: "", stderr: "" }
   };
+  try {
+    restored.jobTarget = snapshot.jobTarget ?? "repository";
+    if (!["repository", "sap"].includes(restored.jobTarget) ||
+        (restored.jobTarget !== "sap" && snapshot.sapContext !== null && snapshot.sapContext !== undefined)) {
+      throw new Error("Invalid saved target.");
+    }
+    restored.sapContext = restored.jobTarget === "sap" ? normalizeSapContext(snapshot.sapContext) : null;
+    if (restored.jobTarget === "sap" && !isSapWorkspace(profile)) { throw new Error("SAP metadata unavailable."); }
+  } catch {
+    restored.sapContext = null;
+    restored.status = "failed";
+    restored.recoveryError = "Saved SAP context or provider metadata is invalid or unavailable. Submit a newly reviewed job.";
+    restored.error = restored.recoveryError;
+  }
+  if (!restored.startedAt && (!restored.intakeRetained || snapshot.screenshotCount > 0)) {
+    restored.status = "failed";
+    restored.recoveryError = "Complete original intake is unavailable for this never-started job. Submit the request and screenshots again as a new job.";
+    restored.error = restored.recoveryError;
+  }
+  let browserTarget;
+  try {
+    browserTarget = selectedBrowserTarget(profile, restored.browserTarget, restored.targetEnvironment, restored.mode, repository);
+  } catch (error) {
+    restored.recoveryError = `Saved application target is no longer available: ${safePersistedSummary(error.message)}. Start a new job with the current configuration.`;
+    restored.error = restored.recoveryError;
+    if (!["passed", "failed", "cancelled"].includes(restored.status)) { restored.status = "failed"; }
+    return restored;
+  }
   if (restored.permissionRequest && restored.status !== "held") {
     restored.status = "blocked";
     restored.error = PERMISSION_BLOCKED_MESSAGE;
@@ -925,15 +1229,17 @@ function restoreDashboardJob(snapshot, repository) {
       restored.stages["live-test"] = { status: "failed", message };
     }
   }
-  restored.initialPrompt = buildJobPrompt({
+  const promptOptions = {
     request: restored.request,
+    jobTarget: restored.jobTarget,
+    sapContext: restored.sapContext,
     workflow: restored.workflow,
     mode: restored.mode,
     requestType: restored.requestType,
     pullRequestStrategy: restored.pullRequestStrategy,
     runAllUiScenarios: restored.runAllUiScenarios,
     targetEnvironment: restored.targetEnvironment,
-    browserTarget: restored.browserTarget ?? "",
+    browserTarget,
     recordPlaywrightVideo: restored.recordPlaywrightVideo,
     manualLocalhostTest: restored.manualLocalhostTest,
     deferValidation: restored.deferValidation === true,
@@ -943,11 +1249,41 @@ function restoreDashboardJob(snapshot, repository) {
     manualLocalhostUrl: restored.manualLocalhostUrl,
     testEvidence: restored.testEvidence,
     branchNaming: restored.branchNaming,
+    baseBranch: restored.baseBranch ?? "",
     intakeSource: restored.intakeSource,
     workItem: restored.workItem,
     workItems: restored.workItems,
     screenshotPaths: [],
-    cacheSummary: loadCacheSummary(restored.cacheContext)
+    cacheSummary: loadCacheSummary(restored.cacheContext, restored),
+    browserEnabled: !restored.skipLiveTest && profile.browserAutomation?.enabled !== false
+  };
+  if (restored.testingInputsMissing && ["blocked", "held", "queued"].includes(restored.status)) {
+    restored.status = "failed";
+    restored.error = "Required private review/testing inputs expired during restart. Dismiss this failed job, then submit a new job with those inputs again. Previous gate evidence is preserved.";
+  }
+  if (!restored.testingInputsMissing) {
+    const stored = storeScreenshots({
+      repository, jobId: randomUUID(), createDirectory: true
+    });
+    try {
+      const testingInput = normalizeTestingInput({}, repository, profile);
+      if (restored.skipLiveTest || profile.browserAutomation?.enabled === false) {
+        testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
+      }
+      restored.stageInputs = storeJobStageInputs(
+        stored.directory,
+        testingInput,
+        promptOptions
+      );
+      restored.artifactDirectory = stored.directory;
+      restored.stageInputsRefreshed = true;
+    } catch (error) {
+      removeArtifactDirectory(stored.directory);
+      throw error;
+    }
+  }
+  restored.initialPrompt = buildJobPrompt({
+    ...promptOptions, stageInputs: restored.stageInputs
   });
   if (restored.status === "queued") {
     restored.pendingPrompt = restored.initialPrompt;
@@ -959,16 +1295,15 @@ export function recoverInterruptedDashboardJob(
   snapshot,
   recoveredAt = new Date().toISOString()
 ) {
-  if (snapshot?.status === "holding") {
-    return {
+  if (snapshot?.executionWindows?.some((window) => !window.end)) {
+    snapshot = {
       ...snapshot,
-      status: "held",
-      heldAt: snapshot.heldAt ?? recoveredAt,
-      finishedAt: null,
-      error: null
+      executionWindows: snapshot.executionWindows.map((window) => ({
+        ...window, end: window.end ?? snapshot.finishedAt ?? snapshot.lastActivityAt ?? recoveredAt
+      }))
     };
   }
-  if (snapshot?.status !== "running") {
+  if (!["running", "holding", "stopping"].includes(snapshot?.status)) {
     return snapshot;
   }
 
@@ -991,6 +1326,7 @@ export function recoverInterruptedDashboardJob(
     (bug) => bug.outcome === "pending"
   );
   if (
+    snapshot.status === "running" &&
     failedStages.length === 0 &&
     blockedStages.length > 0 &&
     incompleteStages.length === 0 &&
@@ -1133,7 +1469,7 @@ function repositoryReadyForJob(readiness, job) {
       (readiness.configurationReady && allowsDraftIntegrationDeferral(job))));
 }
 
-export function inspectRepository(repository, { browserTarget = "", targetEnvironment = "", mode = "" } = {}) {
+export function inspectRepository(repository, { browserTarget = "", targetEnvironment = "", mode = "", skipLiveTest = false } = {}) {
   const resolvedRepository = resolve(repository);
   pruneArtifactDirectories(resolvedRepository);
   if (
@@ -1169,8 +1505,19 @@ export function inspectRepository(repository, { browserTarget = "", targetEnviro
     if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
       throw new Error("profile root must be a JSON object");
     }
+    const runners = configuredTestRunners(profile, resolvedRepository);
     const target = selectedBrowserTarget(profile, browserTarget, targetEnvironment, mode, resolvedRepository);
-    const liveTestProfile = validateProfile(profile, resolvedRepository, true, target?.statusPaths);
+    let liveTestProfile;
+    if (skipLiveTest || profile.browserAutomation?.enabled === false) {
+      validationGates(profile, "validate-only");
+      configuredLinkedApplications(profile);
+      if (!skipLiveTest && runners.length === 0) {
+        throw new Error("at least one testing runner is required when browser automation is disabled");
+      }
+      liveTestProfile = { ok: true, detail: "live validation explicitly skipped; applicable configured gates remain required" };
+    } else {
+      liveTestProfile = validateProfile(profile, resolvedRepository, true, target?.statusPaths);
+    }
     const configuration = liveTestProfile.ok
       ? liveTestProfile
       : validateLiveTestConfiguration(profile, resolvedRepository);
@@ -1190,7 +1537,7 @@ export function inspectRepository(repository, { browserTarget = "", targetEnviro
         devApiSetupError: devApi.error,
         environments: configuredValidationEnvironments(profile),
         browserTargets: Object.entries(configuredBrowserTargets(profile, resolvedRepository))
-          .map(([id, target]) => ({ id, environment: target.environment })),
+          .map(([id, target]) => ({ id, environment: target.environment, url: target.url, writeMode: browserTargetWriteMode(target) })),
         liveValidationPhases: stagedLiveValidationGates(profile).map(gate => ({
           id: gate.id, command: `${gate.command} ${gate.args.join(" ")}`,
           workingDirectory: gate.workingDirectory
@@ -1227,6 +1574,7 @@ export function inspectRepository(repository, { browserTarget = "", targetEnviro
       configurationReady: true,
       playwrightMode: profile.browserAutomation?.mode ?? "browser",
       profilePath,
+      testRunners: runners.map(({ id, framework }) => ({ id, framework })),
       profileName:
         typeof profile.name === "string" && profile.name.trim()
           ? profile.name.trim()
@@ -1253,6 +1601,7 @@ export function buildJobPrompt({
   pullRequestStrategy = "common",
   runAllUiScenarios = false,
   targetEnvironment = "",
+  browserTarget = null,
   recordPlaywrightVideo = false,
   manualLocalhostTest = false,
   deferValidation = false,
@@ -1267,24 +1616,35 @@ export function buildJobPrompt({
     requireScenarioEvidence: true
   },
   branchNaming = null,
+  baseBranch = "",
   cacheSummary = null,
   intakeSource = "manual",
   workItem = null,
   workItems = [],
   screenshotPaths = [],
-  workflow = null
+  stage = "",
+  stageInputs = null,
+  browserEnabled = true,
+  workflow = null,
+  jobTarget = "repository",
+  sapContext = null
 }) {
   const validateOnly = mode === "validate-only";
   const playwrightOnly = mode === "playwright-only";
-  const readOnly = validateOnly || playwrightOnly;
+  const readOnly = validateOnly || playwrightOnly || jobTarget === "sap";
+  const sapGuidance = jobTarget === "sap"
+    ? `\nSAP connected-system context: ${JSON.stringify(sapContext)}\nThese references are descriptive only and grant no access or execution authority. No SAP provider execution is available. Do not modify repository source, branches, commits or pull requests. Report missing access and unsupported operations as blocked, never passed.`
+    : "";
+  if (stage && sapGuidance) { return sapGuidance.trim(); }
   const apiOnly = testEvidence.apiOnly === true;
   const persistentDevApi = testEvidence.persistentDevApi === true && testEvidence.mutationMode === "approved-write";
   let browserDataGuidance = "";
   if (!apiOnly && !testEvidence.unitTestsOnly) {
-    browserDataGuidance = persistentDevApi ? PERSISTENT_DEV_API_GUIDANCE : READ_ONLY_POST_GUIDANCE;
+    browserDataGuidance = persistentDevApi ? PERSISTENT_DEV_API_GUIDANCE
+      : browserTarget && testEvidence.mutationMode === "approved-write" ? "" : READ_ONLY_POST_GUIDANCE;
   }
   const efficient = !readOnly && workflow?.mode === "efficient";
-  const postPrLiveReview = allowsPostPrLiveReview({
+  const postPrLiveReview = browserEnabled && allowsPostPrLiveReview({
     mode, workflow, manualLocalhostTest, runAllUiScenarios, testEvidence, skipLiveTests, deferValidation
   });
   const unverifiedDraft = allowsUnverifiedDraft({
@@ -1337,7 +1697,8 @@ export function buildJobPrompt({
     : pullRequestStrategy === "per-bug"
       ? "- Process each selected bug as an isolated delivery unit: separate code, focused tests, browser evidence, commit and authorized draft PR. Apply the delivery policy below per bug; never combine unrelated changes."
       : "- One common-PR batch: every selected fix, combined focused regression, one authorized PR under the delivery policy.";
-  const uiScenarioGuidance = postPrLiveReview
+  const disabledBrowserGuidance = "Live application validation is explicitly skipped. Do not generate or execute live-test/browser scripts, start applications for live validation, sign in, discover live test data, or capture new live screenshots. Run focused local unit and regression checks and mark local-stack and live-test skipped, never passed.";
+  const uiScenarioGuidance = !browserEnabled ? disabledBrowserGuidance : postPrLiveReview
     ? "- Live application startup and the focused Playwright journey wait until the draft PR is published and the user explicitly accepts live testing."
     : apiOnly
     ? "- Run the smallest repository-defined Playwright API journey that proves the selected behavior."
@@ -1349,6 +1710,9 @@ export function buildJobPrompt({
     ? `- Selected environment: ${targetEnvironment}. Use exactly that repository-approved environment for startup/live tests. Do not silently fall back to local or another environment; unavailable/unauthenticated/unsafe targets block with exact prerequisites.
 - Tests, type-checks and builds stay local unless profile-approved otherwise.`
     : "- No environment override was selected. Use the repository profile's safe default and never select production.";
+  const applicationGuidance = browserTarget && typeof browserTarget === "object"
+    ? `- Application target: ${browserTarget.url} (${browserTarget.id}). Validate only this deployed site using FIXLAB_BROWSER_TARGET=${browserTarget.id} and FIXLAB_TARGET_ENVIRONMENT=${browserTarget.environment}. Do not start local applications, use localhost, copy local authentication, or claim unpublished changes were tested. ${browserWriteGuidance(browserTarget, testEvidence)}`
+    : "";
   const scenarioGuidance = !apiOnly && !testEvidence.unitTestsOnly && !skipLiveTests && !unverifiedDraft
     ? SCENARIO_VALIDATION_GUIDANCE : "";
   const syntheticFallbackAllowed = testEvidence.enabled !== false &&
@@ -1357,6 +1721,8 @@ export function buildJobPrompt({
     ? "- This local API reads a PRODUCTION database under an explicit read-only exception. Run the required portal-backed API gate and its assertReadOnlyDatabase permission check before business reads. Require a database-enforced read-only identity; GET alone does not prove safety. Use only the approved loopback HTTPS API, never a deployed production URL or a different database. Do not write, change database settings or permissions, bypass guards, or fall back to synthetic data. Label evidence FIXLAB_TEST|production-read-only|none|...; never describe these reads as non-production."
     : apiOnly
     ? "- Use only allowlisted read-only API operations and real approved data for live validation. No synthetic fallback, redirected request outside the allowlist, or business-data write is authorized."
+    : browserTarget && testEvidence.mutationMode === "approved-write"
+    ? `- Use only the approved ${browserTarget.environment} browser update scope. The repository helper must enforce its API bases and methods; FixLab does not enforce network requests.`
     : testEvidence.allowPostRequests === true
     ? `- Use the selected ${targetEnvironment} backend for real business reads and explicitly approved write scenarios. A POST method alone does not distinguish a read-only query from a mutation.
 - Use only the current mediated tool/private browser relay within its reviewed endpoint/API-base/origin scope and existing authentication. Job-scoped consent avoids repeat confirmation only for that scope; without it, each write still requires exact individual confirmation.
@@ -1395,9 +1761,59 @@ ${process.platform === "win32" ? "- Windows executor children are job-contained 
 - Check the affected surface and bound the file scope before editing.
 - Do not manufacture a failing defect reproduction. Use the smallest existing focused test that proves the acceptance contract.
 - Skip broad test suites and full builds unless the repository profile requires them or user-visible/risk evidence makes them necessary.
-- Preserve review, live-test, and pull-request evidence, and make no unrelated changes.
-${requestType === "feature" ? "- Implement the user-approved feature scope rather than returning a plan solely because it crosses layers. Confirm unclear contracts and other teams' dependencies; keep them as explicit blockers in this same resumable job. Another repository requires its own reviewed job and permissions." : ""}`
+- Preserve review, live-test, and pull-request evidence, and make no unrelated changes.`
     : "- Fix contract: reported/expected behavior; smallest evidence-backed reproduction. Never claim unproven cause or reproduction.";
+  if (stage === "testing") {
+    return browserEnabled
+      ? `Record Playwright video evidence: ${recordPlaywrightVideo ? "yes" : "no"}
+Manual localhost testing: ${manualLocalhostTest ? "yes" : "no"}
+Configured test data source: ${testEvidence.source}
+${uiScenarioGuidance}\n${environmentGuidance}\n${applicationGuidance}\n${browserRecoveryGuidance}\n${videoGuidance}\n${manualLocalhostGuidance}\n${testDataGuidance}
+- Reuse an equivalent existing or supplied scenario before synthesizing missing Playwright coverage. Generated browser scripts and validation-only configuration remain transient unless permanent coverage is explicitly requested.
+- ${browserTarget ? "Use the selected deployed target without starting a local application" : "Start only applications defined by the repository profile"}, then run the repository-defined live test. Do not invent or hardcode environment choices.
+- Do not skip Playwright merely because an unrelated non-browser test, build or backend startup failed when browser prerequisites are independently ready. Use local-stack only for profile-defined application startup and health. Do not mark local-stack failed because a separate test, type-check, lint, or production build fails.
+- Save a non-sensitive screenshot for every browser journey and preserve exact results and blockers.
+- Do not modify unrelated or stale browser journeys to make a broad suite pass.
+- Emit FIXLAB_TEST|source|mutation-mode|scenario when selected and whenever actual data behavior changes. source: ${[...testDataSources].join(", ")}; mutation-mode: ${[...mutationModes].join(", ")}.`
+      : `Browser automation is explicitly disabled. Use the selected repository testing runner and relevant testPatterns. Do not start a frontend, install Playwright, or invent browser checks. ${disabledBrowserGuidance} Record runner results in reproduce/fix as applicable.`;
+  }
+  if (stage === "review") {
+    return "Self-review the effective diff for correctness, acceptance criteria, bounded scope and sensitive content. Preserve unrelated edits. Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation unless permanent coverage is explicitly requested. Do not add a newly generated authenticated test such as `*.auth.spec.ts` without that authorization. Do not delete supplied or existing tests.";
+  }
+  if (stage === "pr") {
+    if (readOnly) {
+      return "Read-only validation: do not create or update pull requests, push branches, or create commits. Report the outcome without publication; mark pr skipped.";
+    }
+    return `${pullRequestGuidance}
+- After focused regression checks pass and the diff is reviewed, create or update an authorized draft PR while independent validation continues. Keep it draft until every required gate passes or has an explicitly accepted outcome.
+- Start long-running independent validation commands in parallel when supported. Keep the pull request draft and clearly marked validation-in-progress; never mark it ready for review or report the pr stage passed until all required gates pass or have an explicitly accepted outcome.
+- Do not create an empty pull request or duplicate PR. External/no-change/expected/duplicate/already-fixed outcomes do not justify source edits or an empty PR. Use external with owner upstream-system when the application correctly surfaces an upstream error.
+- Preserve validation evidence, skipped gates, blockers and risks. Publication remains subject to repository approval policy.`;
+  }
+  // The short prompt keeps user-supplied testing material out of intake.
+  if (stageInputs?.hasPrivateInputs && !playwrightOnly) {
+    return `${outputProtocol}
+
+Run a FixLab ${mode} job. Request type: ${requestType}; target: ${browserTarget?.id ?? "local"}; environment: ${targetEnvironment || "profile-defined"}.
+Workflow: ${JSON.stringify(workflow ?? {})}; deferred validation: ${deferValidation}; skip live tests: ${skipLiveTests}; deployed backend: ${useDeployedBackend}.
+Data source: ${testEvidence.source}; mutation mode: ${testEvidence.mutationMode}. Do not broaden the selected data policy or infer write permission.
+${readOnly ? "Do not edit files other than job-owned transient Playwright journeys and runner evidence. Do not commit, push, create or update pull requests, or change repository configuration." : "Make the smallest complete change; preserve unrelated work and follow the reviewed repository workflow."}
+Read repository instructions and the profile. Respect authentication, process ownership, scoped permissions and human approvals; never collect credentials or infer consent. Do not select production, bypass safety controls, or repeat denied requests. Do not reinstall available dependencies. Run independent authorized work and report actual skipped, blocked and failed outcomes.
+${!browserEnabled ? disabledBrowserGuidance
+  : [environmentGuidance, applicationGuidance, testDataGuidance, browserDataGuidance, uiScenarioGuidance].filter(Boolean).join("\n")}
+${testEvidence.unitTestsOnly ? `Repository unit-test-only override: ${UNIT_TEST_ONLY_GUIDANCE}` : ""}
+${apiOnly ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
+${securityGuidance}
+${unverifiedDraft ? UNVERIFIED_DRAFT_GUIDANCE : ""}
+${setupRecovery.length && !readOnly && !unverifiedDraft ? `${AUTONOMOUS_RECOVERY_GUIDANCE}
+Offline setup diagnostics to repair when needed for this task:
+${JSON.stringify(setupRecovery)}` : ""}
+${intakeSummary.length ? `Loaded work items: ${JSON.stringify(intakeSummary)}\n` : ""}${screenshotPaths.length ? `User-provided screenshots stored locally for this job:\n${screenshotPaths.map((path) => `- ${path}`).join("\n")}\nInspect only these local files.\n` : ""}${cacheSummary ? `Verified same-repository cache metadata: ${JSON.stringify(cacheSummary)}. Verify task-specific facts.\n` : ""}
+${testingStageGuidance(stageInputs)}
+
+Request:
+${request}${sapGuidance}`;
+  }
   if (playwrightOnly) {
     return `FixLab output protocol (follow before any tool call):
 - First emit FIXLAB_STAGE|intake|running|Accepted the request and starting intake.
@@ -1438,8 +1854,11 @@ ${apiOnly && useDeployedBackend ? "useDeployedBackend=true: use the configured d
 ${uiScenarioGuidance}
 ${scenarioGuidance}
 ${environmentGuidance}
+${applicationGuidance}
+${browserRecoveryGuidance}
+${stageInputs ? testingStageGuidance(stageInputs) : ""}
 ${testDataGuidance}
-${persistentDevApi ? "- Repository-configured DEV access permits real Save, Submit and other writes through the guarded context, without authorizing product source edits." : testEvidence.allowPostRequests === true
+${browserTarget && testEvidence.mutationMode === "approved-write" ? `- ${browserWriteGuidance(browserTarget, testEvidence)}` : persistentDevApi ? "- Repository-configured DEV access permits real Save, Submit and other writes through the guarded context, without authorizing product source edits." : testEvidence.allowPostRequests === true
   ? "- Save, Submit, Approve, autosave and other writes require the current mediated native approval and its exact scope. Use the private browser relay only when available; do not intercept an authorized write or bypass other guards."
   : "- No Save, Submit, Approve, autosave or external write is authorized by this request or interception selector. Profile safety remains authoritative; writes require separate native approval."}
 ${videoGuidance}
@@ -1450,7 +1869,7 @@ ${manualLocalhostGuidance}
 - Finish with assertion results, skipped gates, blockers and risks before task_complete.
 
 Request:
-${request}`;
+${request}${sapGuidance}`;
   }
   return `${outputProtocol}
 
@@ -1459,6 +1878,7 @@ Request type: ${requestType}
 Pull request strategy: ${pullRequestStrategy}
 Run all UI scenarios at end: ${runAllUiScenarios ? "yes" : "no"}
 Selected validation environment: ${targetEnvironment || "profile-defined"}
+Selected application target: ${browserTarget?.id ?? "local"}
 Record Playwright video evidence: ${recordPlaywrightVideo ? "yes" : "no"}
 Open React localhost for manual validation: ${manualLocalhostTest ? "yes" : "no"}
 Test synthesis: ${testEvidence.enabled ? "enabled" : "disabled"}
@@ -1484,13 +1904,13 @@ Repository requirements:
 ${COPILOT_EXECUTION_GUIDANCE}
 ${securityGuidance}
 ${RUNTIME_RECOVERY_GUIDANCE}
-${browserDataGuidance}
-${apiOnly ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
+${browserEnabled ? browserDataGuidance : ""}
+${apiOnly && browserEnabled ? API_ONLY_PLAYWRIGHT_GUIDANCE : ""}
 ${!unverifiedDraft && allowsDraftIntegrationDeferral({ mode, workflow, manualLocalhostTest, runAllUiScenarios, testEvidence }) ? DRAFT_INTEGRATION_GUIDANCE : ""}
 ${skipLiveTests || useDeployedBackend ? `${OPTIONAL_INTEGRATION_GUIDANCE}\nSelected job choices: skipLiveTests=${skipLiveTests}; useDeployedBackend=${useDeployedBackend}; deferValidation=${deferValidation}.` : ""}
 ${!readOnly && !unverifiedDraft ? AUTONOMOUS_RECOVERY_GUIDANCE : ""}
 ${setupRecovery.length ? `Offline setup diagnostics to repair when needed for this task:\n${JSON.stringify(setupRecovery)}` : ""}
-- Reproduce on approved apps; start stacks only for changed code. Deployed baselines never prove unpublished fixes.
+- ${browserEnabled ? "Reproduce on approved apps; start stacks only for changed code. Deployed baselines never prove unpublished fixes." : "Reproduce with focused local tests only."}
 - New worktree: review \`fixlab onboard WORKTREE --from SOURCE --runtime RUNTIME\`; add \`--yes\` after scoped setup approval. Copy only non-sensitive \`worktreeSetup.files\`. Never copy credentials or browser state. Missing setup/auth/access blocks dependents; do not retry unchanged approvals or grant blanket path access. Sign-in and MFA remain human-controlled. In read-only modes, do not provision or alter configuration.
 - Inspect git status and effective diff; search task-relevant symbols and files only.
 - Reuse this job/session context. Do not reread unchanged files, repeat diagnosis, reinstall available dependencies or repeat broad checks without new evidence.
@@ -1498,12 +1918,12 @@ ${setupRecovery.length ? `Offline setup diagnostics to repair when needed for th
 ${readOnly ? "" : requestGuidance}
 ${readOnly ? "" : pullRequestGuidance}
 ${uiScenarioGuidance}
-${scenarioGuidance}
-${environmentGuidance}
-${videoGuidance}
-${manualLocalhostGuidance}
+${browserEnabled ? [scenarioGuidance, environmentGuidance, applicationGuidance, browserRecoveryGuidance, videoGuidance].join("\n") : ""}
+${stageInputs ? testingStageGuidance(stageInputs) : ""}
+${!readOnly && baseBranch ? branchSyncInstructions(baseBranch) : ""}
+${browserEnabled ? manualLocalhostGuidance : ""}
 ${readOnly ? "" : branchNamingGuidance}
-- ${readOnly ? "Do not edit files other than job-owned transient Playwright journeys and runner evidence. Do not create commits, push branches, create pull requests, or update pull requests." : "Make the smallest complete change. Make no code change when none is needed."}
+- ${readOnly ? "Do not edit files other than job-owned transient Playwright journeys and runner evidence. Do not create commits, push branches, create pull requests, or update pull requests. Report the pull-request outcome without creating or updating a pull request." : "Make the smallest complete change. Make no code change when none is needed."}
 ${readOnly ? "" : ENGINEERING_SUMMARY_GUIDANCE}
 ${readOnly ? TRANSIENT_PLAYWRIGHT_GUIDANCE : ""}
 ${readOnly ? "" : `- Saved delivery workflow: ${unverifiedDraft ? "explicit unverified draft; local and live checks are deferred, not passed" : efficient ? `efficient; focused checks before the ${workflow.publication === "ready" ? "ready-for-review" : "draft"} PR, broader checks only by saved preference or explicit selection` : "strict; all applicable configured gates remain required for full validation and ready publication"}. Saved job policy overrides product defaults.`}
@@ -1515,13 +1935,13 @@ ${readOnly ? "" : `- Saved delivery workflow: ${unverifiedDraft ? "explicit unve
 - ${unverifiedDraft ? "Do not run local checks or live tests for this explicitly unverified draft. Preserve every gate as not run or its actual previous outcome." : playwrightOnly ? "Run only setup commands strictly required to launch the profile-defined applications and focused Playwright journey. Do not reinstall dependencies that are already available." : "Run the focused repository-owned tests, type-checks, and builds needed for the affected surface and risk. Preserve exact results."}
 - Run verbose tests/builds/lint/type/package checks via \`fixlab exec --stage <stage> -- <command> [args...]\`. PowerShell drops unquoted \`--\`: use \`'--'\`; never wrap \`fixlab exec\` in \`cmd /c\`. Keep compact results; private evidence for exact diagnostics only.
 - \`--reuse\`: deterministic local validation only; unchanged command/args, Git state, cwd, profile/stage. Never reuse startup, health, authentication, Playwright/live/external-data checks, installs, deployments or mutations.
-- ${postPrLiveReview ? "After the user accepts post-PR live testing, run the independently ready focused live gate and preserve unrelated blockers separately." : "Do not skip Playwright merely because an unrelated non-browser test, build, or backend startup is failed or blocked. Run the live gate when frontend, authentication, safe data and journey are independently ready; retain the other blocker."}
+${browserEnabled ? `- ${postPrLiveReview ? "After the user accepts post-PR live testing, run the independently ready focused live gate and preserve unrelated blockers separately." : "Do not skip Playwright merely because an unrelated non-browser test, build, or backend startup is failed or blocked. Run the live gate when frontend, authentication, safe data and journey are independently ready; retain the other blocker."}
 - Use local-stack only for profile-defined application startup and health. Do not mark local-stack failed because a separate test, type-check, lint, or production build failed; preserve those diagnostics separately.
 - Reuse an equivalent repository Playwright journey; otherwise synthesize the smallest scenario with measurable assertions for expected behavior before execution.
-- Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation.
+- Treat a synthesized Playwright scenario as a transient validation artifact. Remove its source file and any validation-only configuration edits before diff review, commit, push or PR creation.` : disabledBrowserGuidance}
 - Do not add a newly generated authenticated test such as \`*.auth.spec.ts\` to the product change unless the user explicitly requests permanent browser-test coverage or repository instructions require that exact persisted test.
 - Existing repository-owned Playwright tests may be changed only when the reported product behavior directly requires that regression update; do not broaden the pull request to repair unrelated or stale browser journeys.
-${testDataGuidance}
+${browserEnabled ? testDataGuidance : ""}
 ${readOnly ? "" : unverifiedDraft ? UNVERIFIED_DRAFT_GUIDANCE : efficient ? efficientWorkflowGuidance(workflow, { postPrLiveReview }) : `- After focused regression, transient cleanup and diff review, commit/push the authorized checkpoint; create or update a draft pull request before remaining independent validation completes.
 - Start long-running independent validation commands in parallel when supported; update the same PR with actual results/risks/checkpoints, never duplicate.
 - Keep the pull request draft and clearly marked validation-in-progress for pending/blocked/failed/unaccepted skipped gates or approvals. Mark ready/pr passed only after required gates pass or repository policy explicitly accepts the outcome.`}
@@ -1532,8 +1952,8 @@ ${readOnly ? "" : USER_FRIENDLY_UPDATE_GUIDANCE}
 ${readOnly ? "" : PR_LEARNING_GUIDANCE}
 ${!readOnly && workflow?.reviewTeams?.length ? `${PR_TEAM_REVIEW_GUIDANCE}\nReviewed team identities: ${JSON.stringify(workflow.reviewTeams)}. Profile changes require a fresh review.` : ""}
 ${workItemValidationEvidenceGuidance({ mode, testEvidence, skipLiveTests, deferValidation })}
-- ${PORTAL_SCREENSHOT_GUIDANCE}
-- ${postPrLiveReview ? "Only after live-test acceptance, start profile-defined apps and validate the matching PR checkout; deployed baselines never prove unpublished changes." : "Start only applications defined by the repository profile; execute its repository-defined live test in the approved environment. Do not invent or hardcode environment choices."}
+${browserEnabled ? `- ${PORTAL_SCREENSHOT_GUIDANCE}
+- ${postPrLiveReview ? "Only after live-test acceptance, start profile-defined apps and validate the matching PR checkout; deployed baselines never prove unpublished changes." : "Start only applications defined by the repository profile; execute its repository-defined live test in the approved environment. Do not invent or hardcode environment choices."}` : ""}
 - ${playwrightOnly ? "Record setup/auth/startup, Playwright results, skips, blockers and risks." : "Record diagnosis/surface, diff, review, local/startup/live results, skips, blockers and risks."}
 - Human interaction: only ${postPrLiveReview ? "post-PR live-test choice/PR review, " : ""}authentication, unsafe-data approval, deployment/PR approval or irreducible blockers.
 - Human blockers: emit FIXLAB_STAGE|stage|blocked|exact action and affected bugs; skip dependents, exit; dashboard input resumes.
@@ -1546,7 +1966,7 @@ ${playwrightOnly ? "- The diagnosis, reproduce, fix, review, and pr stages must 
 ${testEvidence.unitTestsOnly ? `\nRepository unit-test-only override:\n${UNIT_TEST_ONLY_GUIDANCE}\nRecorded reason: ${testEvidence.liveTestsDeferredReason}` : ""}
 
 Request:
-${request}`;
+${request}${sapGuidance}`;
 }
 
 function extractBugResults(request, workItems = []) {
@@ -1583,8 +2003,32 @@ function extractBugResults(request, workItems = []) {
   return [...bugs.values()];
 }
 
+export function storeJobStageInputs(directory, input, promptOptions) {
+  const legacy = buildJobPrompt({ ...promptOptions, stage: "", stageInputs: null });
+  const policy = legacy.replace(/^[\s\S]*?\nRun a FixLab /u, "Run a FixLab ");
+  return storeTestingInput(directory, input, Object.fromEntries(
+    ["review", "testing", "pr"].map((stage) => [
+      stage, buildJobPrompt({ ...promptOptions, stage }) + (promptOptions.browserEnabled === false ? "" : `\n\nRetained workflow policy (follow current stage; do not repeat earlier stages):\n${policy}`)
+    ])
+  ));
+}
+
 function hash(value) {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// server.close() waits indefinitely on a browser connection that never completes a request.
+async function closeServer(server, graceMs = 3_000) {
+  if (!server.listening) { return; }
+  const force = setTimeout(() => server.closeAllConnections(), graceMs);
+  try {
+    await new Promise((resolveClose, reject) => {
+      server.close(error => error ? reject(error) : resolveClose());
+      server.closeIdleConnections();
+    });
+  } finally {
+    clearTimeout(force);
+  }
 }
 
 function runGit(repository, args) {
@@ -1626,22 +2070,23 @@ function parseTokenCount(value) {
 
 function parseUsageLine(line) {
   const match = line.match(
-    /^\s*Tokens\s+↑\s*([\d.]+\s*[kmb]?)\s+\(([\d.]+\s*[kmb]?)\s+cached,\s*([\d.]+\s*[kmb]?)\s+written\)\s+•\s+↓\s*([\d.]+\s*[kmb]?)\s*$/i
+    /^\s*Tokens\s+↑\s*([\d.]+\s*[kmb]?)\s+\(([\d.]+\s*[kmb]?)\s+cached(?:,\s*([\d.]+\s*[kmb]?)\s+written)?\)\s+•\s+↓\s*([\d.]+\s*[kmb]?)(?:\s*\([\d.]+\s*[kmb]?\s+reasoning\))?\s*$/i
   );
   if (!match) {
     return null;
   }
-  const values = match.slice(1).map(parseTokenCount);
-  if (values.some((value) => value === null)) {
+  const values = [match[1], match[2], match[4]].map(parseTokenCount);
+  const cacheWriteTokens = match[3] ? parseTokenCount(match[3]) : null;
+  if (values.some((value) => value === null) || (match[3] && cacheWriteTokens === null)) {
     return null;
   }
-  const [inputTokens, cachedInputTokens, cacheWriteTokens, outputTokens] =
-    values;
+  const [inputTokens, cachedInputTokens, outputTokens] = values;
   return {
     inputTokens,
     cachedInputTokens,
     cacheWriteTokens,
     outputTokens,
+    reported: true,
     cacheReusePercent:
       inputTokens > 0
         ? Math.round((cachedInputTokens / inputTokens) * 1000) / 10
@@ -1711,16 +2156,18 @@ function writeMetrics(path, records) {
   renameSync(temporaryPath, path);
 }
 
-function retainedUsage(value) {
+export function retainedUsage(value) {
   const counters = Object.fromEntries(
     ["inputTokens", "cachedInputTokens", "cacheWriteTokens", "outputTokens"]
-      .map((key) => [key, value?.[key] ?? 0])
+      .map((key) => [key, key === "cacheWriteTokens" ? value?.[key] ?? null : value?.[key] ?? 0])
   );
-  if (Object.values(counters).some((count) => !Number.isSafeInteger(count) || count < 0)) {
+  if (Object.values(counters).some((count) => count !== null && (!Number.isSafeInteger(count) || count < 0))) {
     throw new Error("Saved dashboard token usage contains invalid counters.");
   }
   return {
     ...counters,
+    reported: value?.reported === true ||
+      (value?.reported === undefined && Object.values(counters).some((count) => count > 0)),
     cacheReusePercent: counters.inputTokens > 0
       ? Math.round(counters.cachedInputTokens / counters.inputTokens * 1000) / 10
       : 0
@@ -1745,7 +2192,7 @@ function readDashboardHistory(path, metricsRecords) {
             typeof job.request === "string" &&
             typeof job.status === "string"
         )
-        .slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+        .slice(0, MAX_SAVED_JOBS)
         .map((job) => ({
           ...job,
           usage: retainedUsage(job.usage ?? metricsRecords.find((record) => record.id === job.id)),
@@ -1773,7 +2220,7 @@ function writeDashboardHistory(path, jobs) {
     temporaryPath,
     JSON.stringify({
       version: 1,
-      jobs: jobs.slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+      jobs: jobs.slice(0, MAX_SAVED_JOBS)
     }),
     { mode: 0o600 }
   );
@@ -1858,10 +2305,10 @@ function summarizeMetrics(records, period) {
     usageJobs: usageJobs.length,
     totalInputTokens,
     totalCachedInputTokens,
-    totalCacheWriteTokens: usageJobs.reduce(
+    totalCacheWriteTokens: usageJobs.every((record) => Number.isFinite(record.cacheWriteTokens)) ? usageJobs.reduce(
       (total, record) => total + record.cacheWriteTokens,
       0
-    ),
+    ) : null,
     totalOutputTokens: usageJobs.reduce(
       (total, record) => total + record.outputTokens,
       0
@@ -1873,7 +2320,16 @@ function summarizeMetrics(records, period) {
   };
 }
 
-export function createCacheContext(repository) {
+export function validateStateNamespace(value = "") {
+  if (typeof value !== "string" ||
+      (value !== "" && !/^[a-z][a-z0-9-]{0,39}$/u.test(value))) {
+    throw new Error("state namespace must be a lowercase identifier of at most 40 characters");
+  }
+  return value;
+}
+
+export function createCacheContext(repository, stateNamespace = "") {
+  validateStateNamespace(stateNamespace);
   try {
     const profilePath = join(repository, profileRelativePath);
     if (!existsSync(profilePath)) {
@@ -1916,7 +2372,10 @@ export function createCacheContext(repository) {
       instructionHash,
       stateHash,
       profileSummary,
-      cachePath: join(checkoutGitDirectory, "fixlab", "dashboard-cache.json")
+      stateNamespace,
+      cachePath: stateNamespace
+        ? join(checkoutGitDirectory, "fixlab", "namespaces", stateNamespace, "dashboard-cache.json")
+        : join(checkoutGitDirectory, "fixlab", "dashboard-cache.json")
     };
   } catch {
     return null;
@@ -1942,12 +2401,16 @@ function readCache(cachePath) {
   }
 }
 
-export function loadCacheSummary(context) {
+export function loadCacheSummary(context, selection) {
   if (!context) {
     return null;
   }
   const cache = readCache(context.cachePath);
-  const entry = cache.entries.find((candidate) => candidate.key === context.key);
+  const entry = cache.entries.find((candidate) => candidate.key === context.key &&
+    (!selection || (
+      (candidate.priorJob?.browserTarget ?? "local") === (selection.browserTarget ?? "local") &&
+      (candidate.priorJob?.targetEnvironment ?? "") === (selection.targetEnvironment ?? "")
+    )));
   if (!entry || Date.now() - Date.parse(entry.updatedAt) > 7 * 24 * 60 * 60 * 1000 ||
       !Number.isFinite(Date.parse(entry.updatedAt))) {
     return null;
@@ -1963,7 +2426,7 @@ function writeCacheSummary(context, job) {
     return;
   }
   try {
-    context = createCacheContext(job.validationSession?.target ?? context.repository);
+    context = createCacheContext(job.validationSession?.target ?? context.repository, context.stateNamespace);
     if (!context) {
       throw new Error("Current repository inputs could not be fingerprinted.");
     }
@@ -1980,6 +2443,8 @@ function writeCacheSummary(context, job) {
       priorJob: {
         result: job.status,
         mode: job.mode,
+        browserTarget: job.browserTarget ?? "local",
+        targetEnvironment: job.targetEnvironment ?? "",
         requestType: job.requestType,
         stages: Object.fromEntries(
           FIXLAB_STAGES.map((stage) => [
@@ -2215,6 +2680,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
     allowPostRequests,
     postWriteApproval,
     protectedPaths,
+    environment = {},
     onOutput,
     onUsage = () => {},
     onRuntimeRequests = () => {},
@@ -2266,7 +2732,7 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
         }) + "\n"
       };
     }
-    const executorEnvironment = { BROWSER: "none", FIXLAB_HELPER_ROOT: packageRoot,
+    const executorEnvironment = { ...environment, BROWSER: "none", FIXLAB_HELPER_ROOT: packageRoot,
       FIXLAB_REPOSITORY: repository, FIXLAB_DEV_API_ENVIRONMENT: targetEnvironment ?? "",
       FIXLAB_DEV_API_MUTATION_MODE: testMutationMode ?? "",
       FIXLAB_DEV_API_SELECTED_MUTATION_MODE: selectedTestMutationMode ?? "",
@@ -2292,7 +2758,10 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
         if (containment) {
           containment.terminate();
         } else {
-          stopProcessTree(child);
+          void terminateOwnedExecutor(child, { onError(error) {
+            terminationError = error;
+            onOutput("stderr", `Owned executor termination is unverified; retaining its lease: ${error.message}\n`);
+          } });
         }
       } catch (error) {
         terminationError = error;
@@ -2438,6 +2907,50 @@ function createExecutor({ command, packageRoot, buildInvocation, defaultModel = 
   return Object.assign(execute, { supportsToolFreeReporting: Boolean(native) });
 }
 
+export function terminateOwnedExecutor(child, {
+  graceMs = 5000,
+  platform = process.platform,
+  kill = process.kill,
+  pollMs = 100,
+  onError = (error) => process.stderr.write(`Could not force-stop the owned executor: ${error.message}\n`)
+} = {}) {
+  if (!child.pid) { throw new Error("The owned executor has no process ID to stop."); }
+  if (platform === "win32") {
+    if (child.exitCode !== null || child.signalCode !== null) { return Promise.resolve(); }
+    const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+      windowsHide: true, stdio: "ignore"
+    });
+    if (result.error || result.status !== 0) {
+      throw result.error ?? new Error(`Could not stop the owned executor tree (exit ${result.status}).`);
+    }
+    return Promise.resolve();
+  }
+  try { kill(-child.pid, "SIGTERM"); }
+  catch (error) { if (error.code !== "ESRCH") { throw error; } return Promise.resolve(); }
+  return new Promise((resolveTermination) => {
+    const deadline = Date.now() + graceMs;
+    let escalated = false;
+    const inspect = () => {
+      try { kill(-child.pid, 0); }
+      catch (error) {
+        if (error.code === "ESRCH") { resolveTermination(); return; }
+        onError(error);
+        setTimeout(inspect, pollMs);
+        return;
+      }
+      if (!escalated && Date.now() >= deadline) {
+        try { kill(-child.pid, "SIGKILL"); escalated = true; }
+        catch (error) {
+          if (error.code === "ESRCH") { resolveTermination(); return; }
+          onError(error);
+        }
+      }
+      setTimeout(inspect, pollMs);
+    };
+    inspect();
+  });
+}
+
 export function createProcessCompletion(
   child,
   onOutput,
@@ -2516,7 +3029,12 @@ function sendJson(response, statusCode, body) {
 
 function canResumeJob(job) {
   return !job.resumeDisabled && !job.executorStopping && !job.budgetExceeded && !job.permissionRequest &&
+    !job.testingInputsMissing && !job.recoveryError &&
     ["blocked", "failed", "passed", "held"].includes(job.status);
+}
+
+function needsExplicitJobWorktree(repository, profile, mode) {
+  return profile.worktreeSetup?.mode === "isolated" && needsJobWorktree(repository, profile, mode);
 }
 
 function publicJob(job) {
@@ -2534,12 +3052,24 @@ function publicJob(job) {
     skipLiveTests: job.skipLiveTests === true,
     useDeployedBackend: job.useDeployedBackend === true,
     setupRecovery: job.setupRecovery ?? [],
+    attempts: job.attempts ?? [],
     model: job.model,
+    useModelPreference: job.useModelPreference === true,
+    modelTaskType: job.modelTaskType ?? "",
     runtime: job.runtime,
     pullRequestStrategy: job.pullRequestStrategy,
     runAllUiScenarios: job.runAllUiScenarios,
+    skipLiveTest: job.skipLiveTest ?? false,
+    browserEnabled: job.browserEnabled ?? !job.skipLiveTest,
+    browserAttempt: job.browserAttempt ?? 0,
     targetEnvironment: job.targetEnvironment,
+    baseBranch: job.baseBranch ?? "",
+    branchSyncIssue: job.branchSyncIssue ?? null,
+    sameFolderBranch: job.sameFolderBranch ?? null,
+    pullRequestLinks: (job.pullRequestLinks ?? []).map((url) => safeJobLink(url, "pr")).filter(Boolean),
     browserTarget: job.browserTarget ?? "",
+    jobTarget: job.jobTarget ?? "repository",
+    sapContext: job.jobTarget === "sap" ? publicSapContext(job.sapContext) : null,
     sharedWorkspace: job.sharedWorkspace ?? null,
     workspace: job.workspace ?? null,
     workspaceReview: job.workspaceReview ?? null,
@@ -2609,6 +3139,8 @@ function publicJob(job) {
         : 0
     ),
     usage: job.usage,
+    promptBytes: job.promptBytes ?? null,
+    testingSummary: job.testingSummary ?? null,
     stages: job.stages,
     validation: job.validationSession?.summary() ?? null,
     memoryWarning: job.memoryWarning ?? null,
@@ -2657,7 +3189,7 @@ function persistedWorkItem(workItem) {
   return {
     ...summary,
     title: safePersistedSummary(summary.title),
-    webUrl: "",
+    webUrl: safeJobLink(summary.webUrl, "ado"),
     commentsWarning: safePersistedSummary(summary.commentsWarning)
   };
 }
@@ -2902,6 +3434,18 @@ function appendLine(job, stream, line) {
   if (job.permissionRequest) {
     return;
   }
+  if (line.trim() === "FIXLAB_BRANCH|uncommitted") {
+    job.branchSyncIssue = "uncommitted";
+  }
+  for (const candidate of line.match(/https:\/\/[^\s<>"']+/giu) ?? []) {
+    const url = safeJobLink(candidate.replace(/[).,;]+$/u, ""), "pr");
+    if (url) {
+      job.pullRequestLinks ??= [];
+      if (!job.pullRequestLinks.includes(url) && job.pullRequestLinks.length < 10) {
+        job.pullRequestLinks.push(url);
+      }
+    }
+  }
   const activityMarker = line.match(/^FIXLAB_ACTIVITY\|([^|]+)\|(.*)$/);
   if (activityMarker) {
     const [, stage, message] = activityMarker;
@@ -2947,6 +3491,13 @@ function appendLine(job, stream, line) {
     /^FIXLAB_TEST\|([^|]+)\|([^|]+)\|(.*)$/
   );
   if (testMarker) {
+    if (job.skipLiveTest || job.browserEnabled === false) {
+      pushLog(job, {
+        index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+        message: "Ignored browser evidence while live validation is explicitly skipped."
+      });
+      return;
+    }
     const [, source, mutationMode, scenario] = testMarker;
     if (!testDataSources.has(source) || !mutationModes.has(mutationMode)) {
       pushLog(job, {
@@ -3028,6 +3579,15 @@ function appendLine(job, stream, line) {
     });
     return;
   }
+  if ((job.skipLiveTest || job.browserEnabled === false) && ["local-stack", "live-test"].includes(stage)) {
+    pushLog(job, {
+      index: job.nextLogIndex,
+      timestamp: new Date().toISOString(),
+      stream: "dashboard",
+      message: `Retained ${stage} as skipped by the dashboard live-validation setting; ignored runtime status ${status}.`
+    });
+    return;
+  }
   job.stages[stage] = { status, message: message.trim() };
   if (status === "failed" && !job.error) {
     job.error = message.trim() || `${stage} failed`;
@@ -3051,9 +3611,20 @@ function pushActivity(job, entry) {
 }
 
 function finishJob(job, result) {
+  const window = job.executionWindows?.at(-1);
+  if (window && !window.end) { window.end = new Date().toISOString(); }
   job.toolApprovalMode = "ask";
   job.postWriteApproval = null;
   flushPartialOutput(job);
+
+  if (typeof result.error?.code === "string" && result.error.code.startsWith("FIXLAB_BRANCH_")) {
+    job.branchSyncIssue = result.error.code === "FIXLAB_BRANCH_UNCOMMITTED" ? "uncommitted" : null;
+    job.stages.intake = { status: "blocked", message: result.error.message };
+    job.status = "blocked";
+    job.error = result.error.message;
+    job.finishedAt = new Date().toISOString();
+    return;
+  }
 
   if (result.error?.workspaceReview) {
     job.workspaceReview = result.error.workspaceReview;
@@ -3248,7 +3819,10 @@ function holdJob(job) {
 }
 
 function buildResumePrompt(job, { action, details }) {
-  const transientGuidance = ["validate-only", "playwright-only"].includes(job.mode)
+  const transientGuidance = job.browserTarget && job.browserTarget !== "local" &&
+      job.testEvidence.mutationMode === "approved-write"
+    ? "Protect source and configuration; use only job-owned transient journeys. Approved business updates are limited to the current hosted scope and require a repository helper that enforces it."
+    : ["validate-only", "playwright-only"].includes(job.mode)
     ? TRANSIENT_PLAYWRIGHT_GUIDANCE : "";
   if (job.mode === "playwright-only") {
     return `${job.initialPrompt}
@@ -3278,6 +3852,13 @@ Browser-only continuation:
 User action: ${action}
 User input:
 ${details}
+${job.jobTarget === "sap" ? `SAP connected-system context: ${JSON.stringify(publicSapContext(job.sapContext))}\nReferences grant no access or execution authority. No SAP provider execution is available. Do not modify repository source, branches, commits or pull requests.` : ""}
+${job.skipLiveTest || job.browserEnabled === false
+  ? "Live validation remains explicitly skipped. Do not generate or run live-test/browser scripts, start live applications, sign in, or discover live test data. Continue focused local unit/regression checks and required type-checks/builds. Preserve local-stack and live-test as skipped with the unverified live-app risk."
+  : job.browserTarget && job.browserTarget !== "local"
+  ? `Application target: ${job.browserTarget}. Use only its profile-approved deployed origin with FIXLAB_BROWSER_TARGET=${job.browserTarget} and FIXLAB_TARGET_ENVIRONMENT=${job.targetEnvironment}. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Use the current profile's explicit update scope, not stale mutation guidance.`
+  : "Application target: the profile-defined local frontend (FIXLAB_BROWSER_TARGET=local)."}
+${job.stageInputsRefreshed ? `Previous stage input paths expired. Use these regenerated policy references instead:\n${testingStageGuidance(job.stageInputs)}` : ""}
 ${manualResult}
 ${transientGuidance}
 ${job.mode === "fix-and-validate" && job.engineeringSummary
@@ -3287,9 +3868,11 @@ ${job.mode === "fix-and-validate" && job.engineeringSummary
 Resume requirements:
 ${job.mode === "fix-and-validate" ? ENGINEERING_SUMMARY_GUIDANCE : ""}
 - Reuse the completed diagnosis, current worktree, validation evidence, branch, and pull request from this session.
+${job.mode === "fix-and-validate" && job.jobTarget !== "sap" ? `- ${branchSyncInstructions(job.baseBranch ?? "", true)}` : ""}
 - Re-read repository instructions and the effective diff only when the new input changes them.
 - Continue from the blocked or failed stage, or treat this as a focused addition to the completed job.
 - Do not repeat completed investigation, dependency installation, broad tests, or builds without new risk evidence.
+${job.skipLiveTest || job.browserEnabled === false ? "" : browserRecoveryGuidance}
 - If the user selected skip, mark only the affected gate skipped, preserve the risk, and continue safe remaining work.
 - Emit one updated FIXLAB_BUG line for every expected bug before finishing. Expected IDs: ${expectedBugs || "none"}.
 - Emit terminal FIXLAB_STAGE lines for every stage before finishing.
@@ -3308,23 +3891,31 @@ User input:
 ${details}`;
 }
 
-function requiresFreshRetry(job, action) {
+export function requiresFreshRetry(job, action) {
   const dashboardOnlyReview = (stage) => stage === "review" &&
     job.stages[stage].status === "blocked" && [
       "Required executor-backed validation is missing, failed, or stale.",
       "Full regression is explicitly deferred during scoped iteration, not passed."
     ].includes(job.stages[stage].message);
   const noRuntimeProgress = FIXLAB_STAGES.every((stage) =>
-    job.stages[stage].status === "pending" || dashboardOnlyReview(stage)
+    job.stages[stage].status === "pending" || dashboardOnlyReview(stage) ||
+    ((job.skipLiveTest || job.browserEnabled === false) &&
+      ["local-stack", "live-test"].includes(stage) && job.stages[stage].status === "skipped")
   );
   const admissionOnly = job.workspaceReview &&
     job.stages.intake.status === "blocked" &&
     FIXLAB_STAGES.slice(1).every((stage) =>
       job.stages[stage].status === "skipped" || dashboardOnlyReview(stage)
     );
+  const sameFolderAdmissionOnly = job.sameFolderPreparationPending === true &&
+    !job.sameFolderBranch &&
+    job.stages.intake.status === "blocked" &&
+    FIXLAB_STAGES.slice(1).every((stage) =>
+      ["pending", "skipped"].includes(job.stages[stage].status) || dashboardOnlyReview(stage)
+    );
   return (
     action === "retry" &&
-    (noRuntimeProgress || admissionOnly || job.browserSessionNotStarted === true) &&
+    (noRuntimeProgress || admissionOnly || sameFolderAdmissionOnly || job.browserSessionNotStarted === true) &&
     job.usage.inputTokens === 0 &&
     job.usage.outputTokens === 0
   );
@@ -3340,24 +3931,24 @@ function isContainedPath(root, candidate) {
   );
 }
 
-function resolveContainedPath(root, candidate, label, { mustExist = false } = {}) {
+export function resolveContainedPath(root, candidate, label, { mustExist = false } = {}) {
   const resolvedRoot = resolve(root);
   const resolvedCandidate = resolve(resolvedRoot, candidate);
   if (!isContainedPath(resolvedRoot, resolvedCandidate)) {
     throw new Error(`${label} must stay within ${resolvedRoot}`);
   }
-  if (!existsSync(resolvedCandidate)) {
-    if (mustExist) {
-      throw new Error(`${label} does not exist`);
-    }
-    return resolvedCandidate;
-  }
-  const realRoot = realpathSync(resolvedRoot);
-  const realCandidate = realpathSync(resolvedCandidate);
-  if (!isContainedPath(realRoot, realCandidate)) {
+  let existingRoot = resolvedRoot;
+  while (!existsSync(existingRoot) && dirname(existingRoot) !== existingRoot) { existingRoot = dirname(existingRoot); }
+  const realRoot = resolve(realpathSync(existingRoot), relative(existingRoot, resolvedRoot));
+  let existing = resolvedCandidate;
+  while (!existsSync(existing) && dirname(existing) !== existing) { existing = dirname(existing); }
+  if (mustExist && existing !== resolvedCandidate) { throw new Error(`${label} does not exist`); }
+  const realExisting = realpathSync(existing);
+  const rootAncestor = isContainedPath(existing, resolvedRoot);
+  if (!(rootAncestor ? isContainedPath(realExisting, realRoot) : isContainedPath(realRoot, realExisting))) {
     throw new Error(`${label} resolves outside ${realRoot}`);
   }
-  return realCandidate;
+  return existing === resolvedCandidate ? realExisting : resolvedCandidate;
 }
 
 function playwrightAuthenticationConfig(repository, { apiProof = false, job } = {}) {
@@ -3371,6 +3962,7 @@ function playwrightAuthenticationConfig(repository, { apiProof = false, job } = 
     ...browserAuthentication, ...browserAutomation.apiAuthentication
   } : browserAuthentication;
   const target = selectedBrowserTarget(profile, job?.browserTarget, job?.targetEnvironment, job?.mode, repository);
+  const selectedEnvironment = validateTargetEnvironment(job?.targetEnvironment, configuredValidationEnvironments(profile));
   const workingDirectory = resolveContainedPath(
     repository,
     browserAutomation.workingDirectory ??
@@ -3396,9 +3988,11 @@ function playwrightAuthenticationConfig(repository, { apiProof = false, job } = 
         typeof value === "string"
     )
   );
-  if (browserAutomation.targets !== undefined) { environment.FIXLAB_BROWSER_TARGET = target?.id ?? "local"; }
-  if (target) {
-    environment.FIXLAB_TARGET_ENVIRONMENT = target.environment;
+  environment.FIXLAB_BROWSER_TARGET = target?.id ?? "local";
+  environment.FIXLAB_BROWSER_WRITE_MODE = "none";
+  environment.FIXLAB_ISSUE_DEV_WRITES = "0";
+  if (target || selectedEnvironment) {
+    environment.FIXLAB_TARGET_ENVIRONMENT = target?.environment ?? selectedEnvironment;
   }
   return {
     command,
@@ -3709,17 +4303,53 @@ function playwrightAuthenticationStatus(repository, connection, job, selection =
   };
 }
 
-function playwrightArtifactRoots(repository) {
+function ownedJobArtifactDirectory(repository, jobId, evidence = false) {
+  if (typeof jobId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(jobId) || jobId === "evidence") {
+    throw new Error("Invalid job identifier for browser evidence");
+  }
+  const root = resolveArtifactRoot(repository);
+  const parents = [dirname(root), root];
+  if (evidence) { parents.push(join(root, "evidence")); }
+  const directory = join(parents.at(-1), jobId);
+  for (const path of [...parents, directory]) {
+    if (existsSync(path) && lstatSync(path).isSymbolicLink()) {
+      throw new Error("Job browser evidence cannot use symbolic links");
+    }
+  }
+  return resolveContainedPath(root, relative(root, directory), "Job browser evidence");
+}
+
+function jobEvidenceDirectory(repository, jobId) {
+  return ownedJobArtifactDirectory(repository, jobId, true);
+}
+
+function playwrightArtifactRoots(repository, jobId, legacyOnly = false, artifactDirectory = null) {
+  const legacyRoot = { root: ownedJobArtifactDirectory(repository, jobId), label: "job-output", legacy: true };
+  const actualRoot = artifactDirectory
+    ? ownedJobArtifactDirectory(repository, basename(artifactDirectory)) : null;
+  if (actualRoot && resolve(actualRoot) !== resolve(artifactDirectory)) {
+    throw new Error("Job browser evidence must use owned artifact storage");
+  }
+  const privateRoots = actualRoot && actualRoot !== legacyRoot.root
+    ? [legacyRoot, { root: actualRoot, label: "recovered-output", legacy: true }]
+    : [legacyRoot];
+  if (legacyOnly) {
+    return privateRoots.filter(({ root }) => existsSync(root));
+  }
   const configuration = playwrightAuthenticationConfig(repository);
-  return ["test-results", "playwright-report", "artifacts"]
+  const roots = ["test-results", "playwright-report", "artifacts"]
     .map((directory) =>
-      resolveContainedPath(
+      ({ root: resolveContainedPath(
         configuration.workingDirectory,
         directory,
         `Playwright artifact root ${directory}`
-      )
+      ), label: directory })
     )
-    .filter((directory) => existsSync(directory));
+    .concat([
+      { root: jobEvidenceDirectory(repository, jobId), label: "job-evidence" },
+      ...privateRoots
+    ]);
+  return roots.filter(({ root }) => existsSync(root));
 }
 
 function collectPlaywrightArtifacts(root, directory = root, depth = 0) {
@@ -3783,15 +4413,32 @@ function collectPlaywrightArtifacts(root, directory = root, depth = 0) {
   return files;
 }
 
-function listPlaywrightArtifacts(repository, { since = null } = {}) {
-  const artifacts = playwrightArtifactRoots(repository)
-    .flatMap((root) =>
+function artifactCaptureWindows(job, active = false) {
+  return (job.executionWindows?.length ? job.executionWindows : [
+    { start: job.startedAt, end: job.finishedAt }
+  ]).map((window) => ({
+    start: window.start,
+    end: window.end ?? (active ? null : job.finishedAt ?? job.lastActivityAt ?? job.createdAt)
+  }));
+}
+
+function listPlaywrightArtifacts(repository, { jobId, artifactDirectory = null, since = null, windows = [], legacyOnly = false, temporaryOnly = false } = {}) {
+  const artifacts = playwrightArtifactRoots(repository, jobId, legacyOnly, artifactDirectory)
+    .filter(({ label }) => !temporaryOnly || label !== "job-evidence")
+    .flatMap(({ root, label, legacy }) =>
       collectPlaywrightArtifacts(root)
+        .filter((artifact) => !legacy || !/^\d{2}-[a-f0-9]{16}\.(png|jpe?g|webp)$/i.test(artifact.relativePath))
         .map((artifact) => ({
           ...artifact,
-          relativePath: join(basename(root), artifact.relativePath)
+          legacy,
+          retained: label === "job-evidence",
+          relativePath: join(label, artifact.relativePath)
         }))
-    )
+    );
+  const existingPaths = new Set(artifacts.filter((artifact) => artifact.retained).map((artifact) => artifact.path));
+  const evidenceDirectory = jobEvidenceDirectory(repository, jobId);
+  const selected = artifacts
+    .filter((artifact) => artifact.retained || !existingPaths.has(join(evidenceDirectory, artifact.id, artifact.name)))
     .sort(
       (left, right) =>
         Date.parse(right.updatedAt) - Date.parse(left.updatedAt)
@@ -3800,12 +4447,16 @@ function listPlaywrightArtifacts(repository, { since = null } = {}) {
       (artifact) =>
         !since || Date.parse(artifact.updatedAt) >= Date.parse(since)
     )
+    .filter((artifact) => windows.some((window) => {
+      const time = Date.parse(artifact.updatedAt);
+      return time >= Date.parse(window.start) && (!window.end || time <= Date.parse(window.end));
+    }))
     .slice(0, MAX_PLAYWRIGHT_ARTIFACTS);
-  if (!artifacts.some((artifact) => /^\d{2,3}[-_]/u.test(artifact.name))) {
-    return artifacts;
+  if (!selected.some((artifact) => /^\d{2,3}[-_]/u.test(artifact.name))) {
+    return selected;
   }
   const journeys = new Map();
-  for (const artifact of artifacts) {
+  for (const artifact of selected) {
     const directory = dirname(artifact.path);
     if (!journeys.has(directory)) {journeys.set(directory, []);}
     journeys.get(directory).push(artifact);
@@ -3829,12 +4480,16 @@ function isPostPrLiveReviewPending(job) {
 }
 
 function resetJobForResume(job) {
+  const held = job.status === "held";
+  const unfinished = held
+    ? FIXLAB_STAGES.findIndex((stage) => !["passed", "skipped"].includes(job.stages[stage].status))
+    : -1;
   delete job.localTestingAbort;
   const preserveDraftPublication = isPostPrLiveReviewPending(job);
   job.toolApprovalMode = "ask";
   job.postWriteApproval = null;
   const restartIndex =
-    job.status === "passed"
+    held ? (unfinished < 0 ? FIXLAB_STAGES.length : unfinished) : job.status === "passed"
       ? FIXLAB_STAGES.indexOf("diagnosis")
       : job.status === "held"
         ? Math.max(
@@ -3857,9 +4512,18 @@ function resetJobForResume(job) {
     if (stage === "pr" && preserveDraftPublication) {
       continue;
     }
-    job.stages[stage] = { status: "pending", message: "" };
+    if (!held || !["passed", "skipped"].includes(job.stages[stage].status)) {
+      job.stages[stage] = { status: "pending", message: "" };
+    }
   }
-  for (const bug of job.bugs) {
+  if (job.skipLiveTest || job.browserEnabled === false) {
+    for (const stage of ["local-stack", "live-test"]) {
+      job.stages[stage] = { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." };
+    }
+  }
+  delete job.heldOutcome;
+  delete job.heldFinishedAt;
+  for (const bug of held ? [] : job.bugs) {
     bug.outcome = "pending";
     bug.owner = "";
     bug.summary = "";
@@ -3872,8 +4536,154 @@ function resetJobForResume(job) {
   delete job.testEvidence.modeViolation;
 }
 
+export function createSetupOnlyDashboardServer({
+  packageRoot,
+  runtime = "agency",
+  model = "",
+  publicDirectory = join(packageRoot, "dashboard", "public"),
+  workspaceFactory = createDashboardServer,
+  inspectOwners = verifiedRepositoryWorkspaceOwners,
+  inspectSettings = inspectRepositorySettings,
+  workspaceRegistry = null
+}) {
+  validateCopilotModel(model, runtime);
+  const instanceId = randomUUID();
+  const workspaceServers = new Map();
+  const workspaceHostState = { closing: false };
+  const pending = new Set();
+  let closing = false;
+  const server = createServer(async (request, response) => {
+    const address = server.address();
+    const origin = address && `http://${DASHBOARD_HOST}:${address.port}`;
+    if (!origin || request.headers.host !== new URL(origin).host ||
+        (request.method === "POST" ? request.headers.origin !== origin :
+          Boolean(request.headers.origin && request.headers.origin !== origin)) ||
+        request.headers["sec-fetch-site"] === "cross-site") {
+      sendJson(response, 403, { error: "Local same-origin dashboard request required." });
+      return;
+    }
+    const url = new URL(request.url, origin);
+    response.setHeader("Cache-Control", "no-store");
+    if (request.method === "GET" && url.pathname === "/api/status") {
+      sendJson(response, 200, { setupOnly: true, workspaceSelected: false, instanceId,
+        capabilities: { repositorySelection: true, repositoryConfiguration: false, models: false } });
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/setup/readiness") {
+      sendJson(response, 200, {
+        fixlab: { installed: true, detail: "FixLab is running" },
+        node: setupNodeStatus(),
+        npm: setupExecutableAvailable(process.platform === "win32" ? "npm.cmd" : "npm"),
+        git: setupExecutableAvailable("git"),
+        powershell: setupExecutableAvailable("pwsh"),
+        runtime: { name: runtime, available: setupExecutableAvailable(runtime), authenticated: null },
+        workspace: { repository: "", repositoryReady: false },
+        profile: { exists: false, path: "" }
+      });
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/api/workspaces") {
+      const saved = workspaceRegistry?.list() ?? { workspaces: [], warning: null };
+      sendJson(response, 200, { available: true, workspaces: saved.workspaces.map((path) => ({
+        path, name: basename(path), current: false, url: null
+      })), warning: saved.warning });
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/api/setup/workspace") {
+      const operation = (async () => {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json.");
+        }
+        const body = await readJsonBody(request, 4096);
+        if (closing || !body || body.instanceId !== instanceId || body.confirmed !== true ||
+            typeof body.repository !== "string" || !isAbsolute(body.repository)) {
+          throw new Error("Select and confirm an absolute repository path in this setup session.");
+        }
+        if (!safeWorkspacePath(body.repository)) { throw new Error("Choose a non-sensitive repository path."); }
+        const root = localRepository(body.repository);
+        if (!safeWorkspacePath(root)) { throw new Error("Choose a non-sensitive repository path."); }
+        if (!inspectSettings(root).exists) {
+          throw new Error("This repository needs reviewed FixLab setup before it can be opened.");
+        }
+        const existing = (await inspectOwners(root))[0];
+        if (closing) { throw new Error("The setup host is shutting down."); }
+        if (existing) {
+          workspaceRegistry?.remember(root);
+          return { status: "switch", url: existing.url, repository: root, startedJob: false };
+        }
+        let workspace = workspaceServers.get(root);
+        if (!workspace) {
+          if (workspaceServers.size >= 8) { throw new Error("This host already owns eight repository workspaces."); }
+          const dashboard = workspaceFactory({
+            repository: root, packageRoot, runtime, model, workspaceServers,
+            ownsWorkspaceServers: false, workspaceHostState, workspaceRegistry
+          });
+          workspace = { dashboard, ready: dashboard.listen({ port: 0 }) };
+          workspaceServers.set(root, workspace);
+        }
+        let selected;
+        try { selected = await workspace.ready; }
+        catch (error) {
+          if (workspaceServers.get(root) === workspace) { workspaceServers.delete(root); }
+          await workspace.dashboard.close();
+          throw error;
+        }
+        if (closing) { throw new Error("The setup host is shutting down."); }
+        workspaceRegistry?.remember(root);
+        return { status: "switch", url: selected.url, repository: root, startedJob: false };
+      })();
+      pending.add(operation);
+      try { sendJson(response, 200, await operation); }
+      catch (error) {
+        sendJson(response, 409, { error: safeWorkspaceText(error.message)
+          ? error.message : "The repository could not be opened safely." });
+      } finally { pending.delete(operation); }
+      return;
+    }
+    if (request.method === "GET" && staticFiles.has(url.pathname)) {
+      const filePath = join(publicDirectory, staticFiles.get(url.pathname));
+      if (!existsSync(filePath)) { sendJson(response, 404, { error: "dashboard asset not found" }); return; }
+      response.writeHead(200, {
+        "Content-Type": contentTypes[extname(filePath)] ?? "application/octet-stream",
+        "Cache-Control": "no-cache",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer"
+      });
+      createReadStream(filePath).pipe(response);
+      return;
+    }
+    sendJson(response, 404, { error: "not found" });
+  });
+  return {
+    server,
+    async listen({ port = DEFAULT_DASHBOARD_PORT } = {}) {
+      const validatedPort = port === 0 ? 0 : validatePort(port);
+      await new Promise((resolveListen, reject) => {
+        server.once("error", reject);
+        server.listen(validatedPort, DASHBOARD_HOST, resolveListen);
+      });
+      const address = server.address();
+      return { host: DASHBOARD_HOST, port: address.port, url: `http://${DASHBOARD_HOST}:${address.port}` };
+    },
+    async close() {
+      closing = true;
+      workspaceHostState.closing = true;
+      await Promise.allSettled([...pending]);
+      const results = await Promise.allSettled([...workspaceServers.values()].map(async (workspace) => {
+        try { await workspace.ready; } finally { await workspace.dashboard.close(); }
+      }));
+      workspaceServers.clear();
+      await closeServer(server);
+      const failures = results.filter(result => result.status === "rejected").map(result => result.reason);
+      if (failures.length) { throw new AggregateError(failures, "One or more owned workspaces could not be closed."); }
+    }
+  };
+}
+
 export function createDashboardServer({
   repository,
+  stateNamespace = "",
+  skipLiveTest = false,
   packageRoot,
   runtime = "agency",
   model = "",
@@ -3884,16 +4694,22 @@ export function createDashboardServer({
   ticketClient,
   browserOpener = openLocalUrl,
   browserOwnership = inspectBrowserProfileOwnership,
+  sapAdtInspector = inspectSapAdtPrerequisites,
+  sapLogonDiscovery = discoverSapLogonSystems,
+  modelDiscovery = discoverCopilotModels,
   preflight = null,
   executionIdleTimeoutMs,
   executionHeartbeatMs = DEFAULT_EXECUTION_HEARTBEAT_MS,
   workspaceServers = new Map(),
   ownsWorkspaceServers = true,
   workspaceHostState = { closing: false },
+  workspaceRegistry = null,
+  rememberWorkspaceOnListen = false,
   shutdownToken = "",
   onShutdown,
   assignedWorkspace = null,
-  workspaceSetup = restoreJobWorktree
+  workspaceSetup = restoreJobWorktree,
+  discardWorkspace = discardReviewedWorkspace
 }) {
   const resolvedRepository = resolve(repository);
   if (typeof diagnostics !== "boolean" || (diagnostics && runtime !== "copilot")) {
@@ -3902,6 +4718,7 @@ export function createDashboardServer({
   const defaultModel = validateCopilotModel(model, runtime);
   let currentJob = null;
   let activeHandle = null;
+  let shuttingDown = false;
   let activeTermination = null;
   const queuedJobs = [];
   const heldJobs = [];
@@ -3911,7 +4728,7 @@ export function createDashboardServer({
   const frontendConnection = { handle: null, lastResult: null, starting: false };
   let frontendStartGeneration = 0;
   const playwrightArtifacts = new Map();
-  const cacheContext = createCacheContext(resolvedRepository);
+  const cacheContext = createCacheContext(resolvedRepository, stateNamespace);
   const sessions = createSessionRegistry(
     cacheContext?.repositoryIdentityHash ?? resolvedRepository
   );
@@ -3928,7 +4745,21 @@ export function createDashboardServer({
   let watcherTitleCache = { key: "", checkedAt: 0, titles: {}, warning: "" };
   let watcherTitleLoad;
   const setupPlans = new Map();
+  const branchPlans = new Map();
+  const dirtyPlans = new Map();
+  const setupWorkspaceContext = { workspaceType: "local-repository", sapDevelopmentEnabled: false };
   const isForwardedJob = job => Boolean(job?.workspace && job.workspace.url !== dashboardUrl);
+
+  async function authenticatedModelCatalog(repository = resolvedRepository) {
+    if (runtime !== "copilot") { throw new Error("Model preferences require the Copilot runtime."); }
+    try {
+      const catalog = await modelDiscovery({ repository, packageRoot });
+      if (!Array.isArray(catalog)) { throw new Error("Invalid catalog"); }
+      return catalog;
+    } catch {
+      throw new Error("An authenticated Copilot model catalog is unavailable. Sign in and try again.");
+    }
+  }
 
   function checkpointSessionResources() {
     const reservationAbsent = path => {
@@ -3998,8 +4829,8 @@ export function createDashboardServer({
       }
       if (workspaceServers.size >= 8) { throw new Error("Eight owned workspaces are already open; no existing work was interrupted."); }
       const dashboard = createDashboardServer({
-        repository: receipt.repository, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership,
-        workspaceServers, ownsWorkspaceServers: false, workspaceHostState, assignedWorkspace: receipt, workspaceSetup
+        repository: receipt.repository, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership, skipLiveTest,
+        workspaceServers, ownsWorkspaceServers: false, workspaceHostState, workspaceRegistry, stateNamespace, assignedWorkspace: receipt, workspaceSetup
       });
       workspace = { dashboard, ready: dashboard.listen({ port: 0 }) };
       workspaceServers.set(receipt.repository, workspace);
@@ -4014,24 +4845,27 @@ export function createDashboardServer({
   }
 
   async function repositoryWorkspaceOwners(root) {
-    const common = canonicalExecutionRepository(root).repository;
-    const catalog = await sessions.repositories({ timeoutMs: 10000, scopeIds: [
-      createSessionRegistry(root).scopeId,
-      createSessionRegistry(hash(common)).scopeId
-    ] });
-    if (catalog.unavailableCount) {
-      throw new Error("Cannot verify every registered owner of this repository. Reconnect to its owner and verify its resources are idle before changing settings or opening another workspace. Run fixlab recover-sessions for this repository to review obsolete registrations; execution/testing reservations remain protected.");
-    }
-    return catalog.repositories.filter((entry) => sameExistingRepository(entry.repository, root));
+    return verifiedRepositoryWorkspaceOwners(root);
   }
 
   async function openRepositoryWorkspace(root, verify = () => {}) {
     if (!inspectRepositorySettings(root).exists) {
       throw new Error("Apply the reviewed repository setup before opening its workspace.");
     }
-    const existing = (await repositoryWorkspaceOwners(root))[0];
+    const owners = await repositoryWorkspaceOwners(root);
+    let existing;
+    for (const owner of owners) {
+      const checked = await fetch(`${owner.url}/api/session`, { redirect: "error", signal: AbortSignal.timeout(1500) });
+      if (!checked.ok) { throw new Error("Cannot verify the repository workspace namespace."); }
+      const state = await checked.json();
+      if (state.id !== owner.id || !sameExistingRepository(state.repository, root)) {
+        throw new Error("Repository workspace ownership changed; try again.");
+      }
+      if ((state.stateNamespace ?? "") === stateNamespace) { existing = owner; break; }
+    }
     verify();
     if (existing) {
+      workspaceRegistry?.remember(root);
       return { url: existing.url, repository: root, startedJob: false };
     }
     if (closing || workspaceHostState.closing) {
@@ -4043,8 +4877,8 @@ export function createDashboardServer({
         throw new Error("This host already owns eight additional repository workspaces.");
       }
       const dashboard = createDashboardServer({
-        repository: root, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership,
-        workspaceServers, ownsWorkspaceServers: false, workspaceHostState
+        repository: root, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership, skipLiveTest,
+        workspaceServers, ownsWorkspaceServers: false, workspaceHostState, workspaceRegistry, stateNamespace
       });
       workspace = { dashboard, ready: dashboard.listen({ port: 0 }) };
       workspaceServers.set(root, workspace);
@@ -4061,6 +4895,7 @@ export function createDashboardServer({
       throw new Error("The dashboard is shutting down.");
     }
     verify();
+    workspaceRegistry?.remember(root);
     return { url: address.url, repository: root, startedJob: false };
   }
 
@@ -4178,42 +5013,81 @@ export function createDashboardServer({
     ? runGit(resolvedRepository, ["rev-parse", "--absolute-git-dir"])
     : null;
   const dashboardHistoryPath = historyGitDirectory
-    ? join(historyGitDirectory, "fixlab", "dashboard-jobs.json")
+    ? stateNamespace
+      ? join(historyGitDirectory, "fixlab", "namespaces", stateNamespace, "dashboard-jobs.json")
+      : join(historyGitDirectory, "fixlab", "dashboard-jobs.json")
     : null;
   const loadedMetrics = readMetrics(metricsPath);
   let metricsRecords = loadedMetrics.records;
   let metricsWarning = loadedMetrics.warning;
   const loadedDashboardHistory = readDashboardHistory(dashboardHistoryPath, metricsRecords);
-  let persistedJobs = loadedDashboardHistory.jobs.map((job) =>
-    recoverInterruptedDashboardJob(job)
-  );
+  let persistedJobs = loadedDashboardHistory.jobs.map((job) => {
+    const recovered = recoverInterruptedDashboardJob(job);
+    return recovered.placement === "queued" && recovered.watcherHandoff
+      ? { ...recovered, placement: "history", status: "blocked",
+        error: "The queued watcher handoff was not restarted. Review the retained job before continuing." }
+      : recovered;
+  });
   let dashboardHistoryWarning = loadedDashboardHistory.warning;
-  for (const snapshot of persistedJobs.filter((job) => job.status === "held")) {
-    heldJobs.push(restoreDashboardJob(snapshot, resolvedRepository));
+  for (const snapshot of persistedJobs.filter((job) =>
+    job.placement === "held" || job.status === "held"
+  ).slice(0, MAX_HELD_JOBS)) {
+    const restored = restoreDashboardJob({ ...snapshot, status: "held" }, resolvedRepository, stateNamespace);
+    if (restored.status !== "failed") {
+      restored.status = "held";
+      restored.error = "Recovered without executing. Review retained prerequisites before resuming.";
+    }
+    if (restored.runtime !== runtime) { restored.resumeDisabled = true; }
+    if (restored.artifactDirectory) { artifactDirectories.add(restored.artifactDirectory); }
+    heldJobs.push(restored);
   }
-  persistedJobs = persistedJobs.filter((job) => job.status !== "held");
+  for (const snapshot of persistedJobs.filter((job) => job.placement === "queued" && !job.watcherHandoff &&
+    (job.runtime ?? (job.model ? "copilot" : "")) === runtime).slice(0, MAX_QUEUED_JOBS)) {
+    const restored = restoreDashboardJob(snapshot, resolvedRepository, stateNamespace);
+    if (restored.status === "failed") {
+      completedJobs.push(restored);
+      continue;
+    }
+    restored.status = "queued";
+    restored.resumeSession = Boolean(restored.startedAt);
+    restored.pendingPrompt = restored.resumeSession
+      ? buildResumePrompt(restored, {
+        action: "continue",
+        details: "Resume unfinished held work. Reconcile uncertain in-flight requests before retrying; do not replay completed updates."
+      })
+      : restored.initialPrompt;
+    if (!snapshot.intakeRetained && !restored.resumeSession) {
+      restored.recoveryError = "The complete queued intake expired during restart. End this job and submit it again.";
+    }
+    if (restored.artifactDirectory) { artifactDirectories.add(restored.artifactDirectory); }
+    queuedJobs.push(restored);
+  }
+  persistedJobs = persistedJobs.filter((job) => ![...heldJobs, ...queuedJobs, ...completedJobs].some((live) => live.id === job.id));
   const resumableSnapshot = persistedJobs.find((job) =>
-    ["blocked", "failed", "passed"].includes(job.status) &&
+    job.placement !== "history" && ["blocked", "failed", "passed"].includes(job.status) &&
     (job.runtime ?? (job.model ? "copilot" : "")) === runtime
   );
   if (resumableSnapshot) {
     currentJob = restoreDashboardJob(
       resumableSnapshot,
-      resolvedRepository
+      resolvedRepository,
+      stateNamespace
     );
-    if (currentJob.runtime !== runtime) {
-      currentJob.resumeDisabled = true;
+    if (currentJob.artifactDirectory) {
+      artifactDirectories.add(currentJob.artifactDirectory);
     }
     persistedJobs = persistedJobs.filter(
       (job) => job.id !== resumableSnapshot.id
     );
   }
   const queuedSnapshots = persistedJobs
-    .filter((job) => job.status === "queued" && !job.watcherHandoff &&
+    .filter((job) => job.placement === undefined && job.status === "queued" && !job.watcherHandoff &&
       (job.runtime ?? (job.model ? "copilot" : "")) === runtime)
     .slice(0, MAX_QUEUED_JOBS);
   for (const snapshot of queuedSnapshots) {
-    queuedJobs.push(restoreDashboardJob(snapshot, resolvedRepository));
+    const restored = restoreDashboardJob(snapshot, resolvedRepository, stateNamespace);
+    if (restored.status === "failed") { completedJobs.push(restored); }
+    else { queuedJobs.push(restored); }
   }
   if (queuedSnapshots.length > 0) {
     const queuedIds = new Set(queuedSnapshots.map((job) => job.id));
@@ -4237,13 +5111,22 @@ export function createDashboardServer({
     ].slice(0, MAX_DASHBOARD_HISTORY_ENTRIES);
   }
 
+  function isForeignLiveJob(job) {
+    const owner = job.runtime ?? (job.model ? "copilot" : "");
+    // Pre-upgrade snapshots have no placement; keep those with a known owner.
+    const live = job.placement === undefined ? Boolean(owner) : ["active", "queued"].includes(job.placement);
+    return live && owner !== runtime;
+  }
+
   function persistDashboardState() {
     const snapshots = [
-      ...(currentJob ? [dashboardSnapshot(currentJob)] : []),
-      ...queuedJobs.map(dashboardSnapshot),
-      ...heldJobs.map(dashboardSnapshot),
-      ...completedJobs.map(dashboardSnapshot),
-      ...persistedJobs
+      ...(currentJob ? [dashboardSnapshot(currentJob, "active")] : []),
+      ...queuedJobs.map((job) => dashboardSnapshot(job, "queued")),
+      ...heldJobs.map((job) => dashboardSnapshot(job, "held")),
+      ...completedJobs.map((job) => dashboardSnapshot(job, "history")),
+      // Keep another runtime's saved active/queued jobs, so reopening with that runtime restores them.
+      ...persistedJobs.filter((job) => !["held", "queued"].includes(job.placement) || isForeignLiveJob(job))
+        .map((job) => isForeignLiveJob(job) ? job : { ...job, placement: "history" })
     ];
     const unique = [];
     const ids = new Set();
@@ -4254,7 +5137,10 @@ export function createDashboardServer({
       ids.add(job.id);
       unique.push(job);
     }
-    persistedJobs = unique.slice(0, MAX_DASHBOARD_HISTORY_ENTRIES);
+    persistedJobs = [
+      ...unique.filter((job) => job.placement !== "history"),
+      ...unique.filter((job) => job.placement === "history").slice(0, MAX_DASHBOARD_HISTORY_ENTRIES)
+    ].slice(0, MAX_SAVED_JOBS);
     try {
       writeDashboardHistory(dashboardHistoryPath, persistedJobs);
       dashboardHistoryWarning = null;
@@ -4289,6 +5175,114 @@ export function createDashboardServer({
     }
     completedJobs.unshift(job);
     completedJobs.splice(20);
+    delete job.restartInput;
+  }
+
+  function retireJob(job) {
+    preserveJobEvidence(job);
+    if (job.artifactDirectory) {
+      removeArtifactDirectory(job.artifactDirectory);
+      artifactDirectories.delete(job.artifactDirectory);
+      job.artifactDirectory = null;
+    }
+    archiveJob(job);
+  }
+
+  function tryRetireJob(job) {
+    try { retireJob(job); return true; }
+    catch (error) { recordLifecycleFailure(job, error); return false; }
+  }
+
+  function preserveJobEvidence(job) {
+    if (job.skipLiveTest || job.browserEnabled === false) { return; }
+    const artifacts = listPlaywrightArtifacts(resolvedRepository, {
+      jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+      windows: artifactCaptureWindows(job), temporaryOnly: true
+    });
+    const root = jobEvidenceDirectory(resolvedRepository, job.id);
+    for (const artifact of artifacts) {
+      const directory = resolveContainedPath(root, artifact.id, "Retained browser evidence");
+      if (existsSync(directory) && lstatSync(directory).isSymbolicLink()) {
+        throw new Error("Retained browser evidence cannot use symbolic links");
+      }
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const destination = resolveContainedPath(directory, artifact.name, "Retained browser evidence");
+      if (existsSync(destination) && lstatSync(destination).isSymbolicLink()) {
+        throw new Error("Retained browser evidence cannot use symbolic links");
+      }
+      copyFileSync(artifact.path, destination);
+      utimesSync(destination, new Date(artifact.updatedAt), new Date(artifact.updatedAt));
+    }
+  }
+
+  function lifecycleReply() {
+    return {
+      job: publicJob(currentJob), queue: publicQueue(queuedJobs),
+      held: heldJobs.map(publicJob), history: dashboardHistory()
+    };
+  }
+
+  function settleLifecycle(job, action) {
+    const window = job.executionWindows?.at(-1);
+    if (window && !window.end) { window.end = new Date().toISOString(); }
+    for (const stream of ["stdout", "stderr"]) {
+      if (job.partial[stream]) {
+        for (const segment of splitRenderedMarkers(job.partial[stream])) {
+          appendLine(job, stream, segment);
+        }
+        job.partial[stream] = "";
+      }
+    }
+    delete job.lifecycleAction;
+    if (action === "hold") {
+      job.toolApprovalMode = "ask";
+      job.postWriteApproval = null;
+    }
+    job.pendingInputs = action === "hold" ? job.pendingInputs : [];
+    for (const stage of FIXLAB_STAGES) {
+      if (job.stages[stage].status === "running") {
+        job.stages[stage] = { status: "blocked", message: "Execution stopped before this stage was verified." };
+      }
+    }
+    const failed = job.heldOutcome === "failed" || job.status === "failed" ||
+      Object.values(job.stages).some((stage) => stage.status === "failed");
+    if (action === "hold" && failed) {
+      job.heldOutcome = "failed";
+      job.heldFinishedAt = job.finishedAt;
+    }
+    job.status = action === "hold" ? "held" : (failed ? "failed" : "cancelled");
+    job.finishedAt = action === "hold" ? null : job.heldFinishedAt ?? job.finishedAt ?? new Date().toISOString();
+    if (action !== "hold") {
+      retireJob(job);
+      delete job.recoveryError;
+    }
+    const queuedIndex = queuedJobs.indexOf(job);
+    if (queuedIndex >= 0) { queuedJobs.splice(queuedIndex, 1); }
+    const heldIndex = heldJobs.indexOf(job);
+    if (heldIndex >= 0) { heldJobs.splice(heldIndex, 1); }
+    if (action === "hold") { heldJobs.push(job); }
+    if (currentJob === job && (action === "hold" || !assignedWorkspace || queuedJobs.length)) {
+      currentJob = null;
+    }
+    pushLog(job, {
+      index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+      message: action === "hold"
+        ? "Held by the user after executor exit. Completed findings are retained; unfinished work remains unverified."
+        : "Ended by the user. Prior results remain in history; stopping does not roll back completed requests."
+    });
+    recordJobMetric(job);
+  }
+
+  function recordLifecycleFailure(job, error) {
+    job.status = "failed";
+    job.testingInputsMissing = true;
+    job.recoveryError = "End could not release this job's private files. Retry End after the file lock or permissions issue is resolved; this job must not execute.";
+    job.error = [job.error, `Job cleanup failed: ${error.message}`].filter(Boolean).join("; ");
+    pushLog(job, {
+      index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+      message: job.error
+    });
+    recordJobMetric(job);
   }
 
   function retireCurrentJob() {
@@ -4319,6 +5313,8 @@ export function createDashboardServer({
       : restoreDashboardJob(source, resolvedRepository);
     const createdAt = new Date().toISOString();
     const profile = loadRepositoryProfile(resolvedRepository);
+    const target = selectedBrowserTarget(profile, sourceJob.browserTarget, sourceJob.targetEnvironment,
+      sourceJob.mode, resolvedRepository);
     const snapshot = {
       ...dashboardSnapshot(sourceJob),
       validationProfileRevision: hash(JSON.stringify(profile)),
@@ -4334,6 +5330,8 @@ export function createDashboardServer({
       startedAt: status === "running" ? createdAt : null,
       heldAt: null,
       sharedWorkspace: null,
+      sameFolderBranch: null,
+      sameFolderPreparationPending: false,
       workspaceReview: null,
       workspaceStash: null,
       validationBaseline: null,
@@ -4349,12 +5347,9 @@ export function createDashboardServer({
       manualLocalhostOpenedAt: null,
       manualLocalhostPending: false,
       manualLocalhostResult: null,
-      testEvidence: configuredTestSynthesis(
-        profile,
-        sourceJob.testEvidence.selectedMutationMode ?? "",
-        sourceJob.testEvidence.allowPostRequests,
-        sourceJob.targetEnvironment
-      ),
+      testEvidence: target ? hostedTestEvidence(profile, target, sourceJob.targetEnvironment, sourceJob.hostedReadOnlySelected)
+        : configuredTestSynthesis(profile, sourceJob.testEvidence.selectedMutationMode ?? "",
+          sourceJob.testEvidence.allowPostRequests, sourceJob.targetEnvironment),
       stages: Object.fromEntries(
         FIXLAB_STAGES.map((stage) => [
           stage,
@@ -4368,7 +5363,7 @@ export function createDashboardServer({
         summary: ""
       }))
     };
-    const restarted = restoreDashboardJob(snapshot, resolvedRepository);
+    const restarted = restoreDashboardJob(snapshot, resolvedRepository, stateNamespace);
     restarted.validationRecovered = false;
     restarted.pendingPrompt = restarted.initialPrompt;
     return restarted;
@@ -4409,6 +5404,68 @@ export function createDashboardServer({
     });
   }
 
+  function invalidateBrowserEvidence(job) {
+    job.browserEvidenceSince = new Date().toISOString();
+    job.browserAttempt = (job.browserAttempt ?? 0) + 1;
+    for (const [id, artifact] of playwrightArtifacts) {
+      if (artifact.jobId === job.id) { playwrightArtifacts.delete(id); }
+    }
+  }
+
+  function refreshedStagePolicies(job, profile, target) {
+    if (job.testingSummary?.hasPrivateInputs && !job.restartInput?.testing) {
+      throw new Error("Cannot refresh expired private testing inputs. Submit a new job with the original material.");
+    }
+    const input = normalizeTestingInput(job.restartInput?.testing ?? {}, resolvedRepository, profile);
+    if (job.skipLiveTest || profile.browserAutomation?.enabled === false) {
+      input.runners = input.runners.filter((runner) => runner.framework !== "playwright");
+    }
+    if (!job.artifactDirectory || lstatSync(job.artifactDirectory).isSymbolicLink() ||
+        resolve(ownedJobArtifactDirectory(resolvedRepository, basename(job.artifactDirectory))) !== resolve(job.artifactDirectory)) {
+      throw new Error("Refreshed stage policies require owned artifact storage.");
+    }
+    const root = join(job.artifactDirectory, "policies");
+    if (existsSync(root) && lstatSync(root).isSymbolicLink()) {
+      throw new Error("Refreshed stage policies cannot use symbolic links.");
+    }
+    const directory = resolveContainedPath(job.artifactDirectory, join("policies", randomUUID()), "Refreshed stage policies");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const options = { ...job, browserTarget: target,
+      screenshotPaths: job.screenshots.map((file) => file.path),
+      cacheSummary: loadCacheSummary(job.cacheContext, job),
+      browserEnabled: !job.skipLiveTest && profile.browserAutomation?.enabled !== false };
+    const stageInputs = storeJobStageInputs(directory, input, options);
+    return { stageInputs, stageInputsRefreshed: true, initialPrompt: buildJobPrompt({ ...options, stageInputs }) };
+  }
+
+  async function dirtyPlanJob(body, { allowTestingReservation = false } = {}) {
+    const job = currentJob;
+    if (!body || body.instanceId !== sessions.id || !job || body.jobId !== job.id ||
+        job.status !== "blocked" || job.branchSyncIssue !== "uncommitted" ||
+        job.sameFolderPreparationPending !== true || job.sameFolderBranch || job.recoveryError ||
+        assignedWorkspace || activeHandle || job.executorStopping || job.postValidation ||
+        job.permissionRequest || job.runtimeRequests?.length || closing || workspaceHostState.closing ||
+        frontendConnection.handle || frontendConnection.starting || playwrightConnection.handle ||
+        (!allowTestingReservation && testingReservation)) {
+      throw new Error("Review requires this exact blocked default same-folder job with no active executor, testing, authentication, or unresolved recovery.");
+    }
+    const profile = reviewedJobProfile(job, resolvedRepository);
+    if (profile.worktreeSetup?.mode) {
+      throw new Error("This job uses a separate reviewed workspace workflow.");
+    }
+    const owners = await sessions.list();
+    if (owners.some((owner) => !owner.available || (owner.id !== sessions.id &&
+        (owner.job?.running || owner.frontend?.running || owner.authentication?.running)))) {
+      throw new Error("Review or stop other active or unavailable dashboard owners before handling uncommitted changes.");
+    }
+    if (currentJob !== job || job.status !== "blocked" || job.branchSyncIssue !== "uncommitted" ||
+        activeHandle || job.executorStopping || frontendConnection.handle || frontendConnection.starting ||
+        playwrightConnection.handle || (!allowTestingReservation && testingReservation) || closing) {
+      throw new Error("The job or workspace changed; review its current state again.");
+    }
+    return { job, profile };
+  }
+
   function authenticationContext(values = {}) {
     if (values.browserTarget === undefined && values.targetEnvironment === undefined) {
       return currentJob ?? playwrightConnection.selection;
@@ -4431,19 +5488,28 @@ export function createDashboardServer({
 
   async function startJob(job, prompt, resume = false) {
     const currentProfile = reviewedJobProfile(job, resolvedRepository);
+    if (!job.skipLiveTest) { job.targetEnvironment = issuePlanEnvironment(currentProfile, job.targetEnvironment); }
+    if (job.testingInputsMissing || job.recoveryError) {
+      throw new Error("Required original job inputs or recovery state are unavailable; submit a newly reviewed job.");
+    }
+    if (job.browserEnabled !== undefined &&
+        job.browserEnabled !== (!job.skipLiveTest && currentProfile.browserAutomation?.enabled !== false)) {
+      throw new Error("Browser policy changed since this job started; start a newly reviewed job.");
+    }
+    if (!resume) { job.promptBytes = Buffer.byteLength(prompt); }
     sessions.checkpoint(false);
-    if (!assignedWorkspace) {
+    if (job.jobTarget !== "sap" && !assignedWorkspace) {
       assignedWorkspace = assignedJobWorktree({ repository: resolvedRepository, jobId: job.id,
         branchPrefix: job.branchNaming?.prefix ?? "fixlab" });
       if (assignedWorkspace) {
         executorLease = createExecutorLease(resolvedRepository, sessions.id, { worktree: true });
       }
     }
-    if (needsJobWorktree(resolvedRepository, currentProfile, job.mode) &&
+    if (job.jobTarget !== "sap" && needsExplicitJobWorktree(resolvedRepository, currentProfile, job.mode) &&
         assignedWorkspace?.jobId !== job.id) {
       return assignJobWorkspace(job, prompt);
     }
-    if (assignedWorkspace?.jobId === job.id) {
+    if (job.jobTarget !== "sap" && assignedWorkspace?.jobId === job.id) {
       prepareJobWorktree({ repository: assignedWorkspace.source, jobId: job.id,
         branchPrefix: job.branchNaming?.prefix ?? "fixlab" });
     }
@@ -4454,6 +5520,11 @@ export function createDashboardServer({
     }
     if (job.browserSessionNotStarted) {
       resume = false;
+    }
+    // Branch setup never finished, so no runtime session was created to resume.
+    if (resume && job.sameFolderPreparationPending && !job.sameFolderBranch) {
+      resume = false;
+      prompt = buildFreshRetryPrompt(job, prompt);
     }
     if (job.permissionPreflight && !job.permissionPreflightReviewed && !job.permissionRequest) {
       job.permissionRequest = newPermissionRequest({ preflight: true });
@@ -4486,7 +5557,9 @@ export function createDashboardServer({
     const evidenceContext = analysisEvidenceContext(analysisSources);
     if (evidenceContext) { prompt += `\n\n${evidenceContext}`; }
     const hostedTarget = selectedBrowserTarget(currentProfile, job.browserTarget, job.targetEnvironment, job.mode, resolvedRepository);
-    const issueConfiguration = issuePlanConfiguration(resolvedRepository, currentProfile, job.targetEnvironment, false, job.browserTarget);
+    const issueProfile = job.skipLiveTest ? structuredClone(currentProfile) : currentProfile;
+    if (job.skipLiveTest) { delete issueProfile.browserAutomation?.testSynthesis?.issuePlans; }
+    const issueConfiguration = issuePlanConfiguration(resolvedRepository, issueProfile, job.targetEnvironment, false, job.browserTarget);
     const issuePlans = issuePlanContext(issueConfiguration);
     if (issuePlans) { prompt += `\n\n${issuePlans}`; }
     if (job.mode !== "playwright-only" && (analysisSources.length || issueConfiguration.traces.length)) {
@@ -4503,7 +5576,34 @@ export function createDashboardServer({
     }
     validateCopilotModel(job.model, runtime);
     if (hostedTarget) {
-      prompt += `\nHosted browser-only target: ${hostedTarget.url} (${hostedTarget.id}, ${hostedTarget.environment}). Use only this deployed application and its approved hosted authentication. Do not start local applications or fall back to localhost. Keep all operations read-only; this deployment cannot prove unpublished code. Run repository helpers with FIXLAB_BROWSER_TARGET=${hostedTarget.id} and FIXLAB_TARGET_ENVIRONMENT=${hostedTarget.environment}.`;
+      const policyHash = hash(JSON.stringify(hostedTarget));
+      const evidence = hostedTestEvidence(currentProfile, hostedTarget, job.targetEnvironment, job.hostedReadOnlySelected);
+      const refreshedCache = createCacheContext(resolvedRepository, stateNamespace);
+      const cacheChanged = job.cacheContext?.profileHash !== refreshedCache?.profileHash;
+      if (cacheChanged) { job.cacheContext = refreshedCache; }
+      if (job.testEvidence.mutationMode !== evidence.mutationMode || job.browserPolicyHash !== policyHash) {
+        const previousPrompt = job.initialPrompt;
+        const previousInputs = job.stageInputs;
+        const refreshed = refreshedStagePolicies({ ...job, testEvidence: evidence }, currentProfile, hostedTarget);
+        job.testEvidence = evidence;
+        invalidateBrowserEvidence(job);
+        Object.assign(job, refreshed);
+        if (!job.skipLiveTest) {
+          job.stages["live-test"] = { status: "pending", message: "Live-test access changed; earlier evidence is invalid." };
+        }
+        if (previousInputs) {
+          prompt = prompt.replaceAll(testingStageGuidance(previousInputs), () => testingStageGuidance(job.stageInputs));
+        }
+        prompt = previousPrompt && prompt.includes(previousPrompt)
+          ? prompt.replace(previousPrompt, () => job.initialPrompt)
+          : `${prompt}\nUse these refreshed policy references:\n${testingStageGuidance(job.stageInputs)}`;
+      }
+      job.browserPolicyHash = policyHash;
+      if (job.browserSettingsChanged || cacheChanged) {
+        prompt += "\nThe repository profile changed. Re-read its current target and validation contract; do not reuse evidence whose scope changed.";
+        job.browserSettingsChanged = false;
+      }
+      prompt += `\nHosted browser-only target: ${hostedTarget.url} (${hostedTarget.id}, ${hostedTarget.environment}). Current application target: ${hostedTarget.url} (${hostedTarget.id}, ${hostedTarget.environment}); it supersedes earlier target and mutation guidance. Use only this deployed application and its approved hosted authentication. Do not start local applications or fall back to localhost. Earlier local browser evidence is not proof of this deployed site. Do not edit files, create commits, push branches, create or update pull requests (job-owned transient test artifacts excepted). ${browserWriteGuidance(hostedTarget, evidence)} This deployment cannot prove unpublished code. Run repository helpers with FIXLAB_BROWSER_TARGET=${hostedTarget.id} and FIXLAB_TARGET_ENVIRONMENT=${hostedTarget.environment}.`;
     }
     const protectedPaths = browserAuthenticationProtectedPaths(currentProfile, resolvedRepository);
     if (job.mode === "playwright-only" && !job.manualLocalhostTest &&
@@ -4534,24 +5634,24 @@ export function createDashboardServer({
       job.browserPreflightBlocked = false;
       job.browserSessionNotStarted = false;
     }
-    const persistentDevApi = /^dev$/iu.test(job.targetEnvironment ?? "") &&
+    const persistentDevApi = !hostedTarget && /^dev$/iu.test(job.targetEnvironment ?? "") &&
       !job.testEvidence.selectedMutationMode && persistentDevApiConfiguration(resolvedRepository);
     if (persistentDevApi) {
       job.postWriteApproval = createDevWriteApproval(resolvedRepository, "dev", job.id);
       job.testEvidence.allowPostRequests = true;
       prompt += "\nRepository-configured DEV access is active without job permission prompts. Follow createDevBrowserContext and native fixlab_dev_write guidance; normal application authentication and real scenario assertions remain required.";
-    } else if (isOriginWriteApproval(job.postWriteApproval)) {
+    } else if (!hostedTarget && isOriginWriteApproval(job.postWriteApproval)) {
       configuredTestSynthesis(currentProfile, job.testEvidence.selectedMutationMode ?? "", true, job.targetEnvironment);
       const environment = job.postWriteApproval.environment;
       const postOnly = job.postWriteApproval.mode === "post-base";
       const pathScoped = ["dev-base", "ppe-base"].includes(job.postWriteApproval.mode);
       prompt += `\nThe user explicitly authorized all ${environment.toUpperCase()} ${postOnly ? "POST requests, including writes," : "API writes"} for this job within the reviewed ${postOnly ? `dataSafety.post.${environment}.baseUrls HTTPS API bases` : `dataSafety.${environment}Write${pathScoped ? ".baseUrls HTTPS API bases" : " HTTPS origins"}`}. Use ${postOnly ? "fixlab_nonproduction_post for POST only" : `fixlab_${environment}_write for ${environment === "ppe" ? "GET, " : ""}POST, PUT, PATCH and DELETE`} without repeat confirmation or endpoint/test-record enumeration. This can change any record accessible to the signed-in account within that scope. The grant binds this job, ${environment.toUpperCase()} and the profile/helper revision, expires with execution, and stops after unsuccessful or ambiguous attempts. No other ${postOnly ? "methods, " : ""}environments, redirects, retries, shell/browser-write substitutes or browser-guard bypass. Existing authentication is required. Report approved-write evidence; HTTP success alone is not scenario success.`;
-    } else if (typeof job.testEvidence.allowPostRequests === "boolean") {
+    } else if (!hostedTarget && typeof job.testEvidence.allowPostRequests === "boolean") {
       configuredTestSynthesis(currentProfile, job.testEvidence.selectedMutationMode ?? "",
         job.testEvidence.allowPostRequests, job.targetEnvironment);
       prompt += `\n${job.postWriteApproval ? "The user explicitly authorized configured DEV/SIT/UAT POST writes for this job through the POST checkbox. Use fixlab_nonproduction_post without repeat confirmation; its approval is bound to this job, environment and reviewed profile/helper revision and expires when execution ends." : "No current job-scoped POST write approval exists. Every data-changing action still requires separate exact destination/payload confirmation through fixlab_nonproduction_post."} Verified read-only POST searches follow the repository query allowlist independently of this checkbox. Approved per-environment endpoint/test-record configuration and an existing authentication helper are required; if missing, name that prerequisite and block only the action. Explicit read-only/intercepted modes, API-only/unit-only contracts and production remain restricted. Never bypass browser guards or substitute a browser/shell write. Report approved-write evidence honestly after a real action; approval alone is not scenario success.`;
     }
-    if (job.testEvidence.selectedMutationMode) {
+    if (!hostedTarget && job.testEvidence.selectedMutationMode) {
       const effective = configuredTestSynthesis(
         loadRepositoryProfile(resolvedRepository), job.testEvidence.selectedMutationMode, undefined, job.targetEnvironment
       );
@@ -4645,8 +5745,22 @@ export function createDashboardServer({
       }
     };
     try {
-      if (job.mode === "fix-and-validate" || currentProfile.worktreeSetup?.refreshAllJobs === true ||
-          job.sharedWorkspace) {
+      if (job.jobTarget !== "sap" && await prepareSameFolderAdmission({
+        job, profile: currentProfile, repository: resolvedRepository, resume, assignedWorkspace,
+        ownerId: sessions.id, inspectOwners: () => sessions.list(),
+        resourcesRunning: () => Boolean(frontendConnection.handle || frontendConnection.starting ||
+          playwrightConnection.handle || testingReservation),
+        reserveTesting: reserveLocalTesting, releaseTesting: releaseLocalTesting,
+        persistState: persistDashboardState
+      })) {
+        if (job.sameFolderBranch) {
+          prompt = prompt.replace(branchSyncInstructions(job.baseBranch ?? ""), "");
+          prompt = prompt.replace(branchSyncInstructions(job.baseBranch ?? "", true), "");
+          prompt += `\nThe dashboard already prepared and verified this job's working folder on ${job.sameFolderBranch.branch} from ${job.sameFolderBranch.base} at ${job.sameFolderBranch.tip}. Continue on this exact branch; do not fetch, switch, create another branch, reset, or overwrite unrelated work. If uncommitted changes require handling, present the exact plan and wait for approval; never stash or delete changes without it.${job.sameFolderBranch.localSetupPreserved ? " Preserved untracked FixLab setup files are local configuration; do not include them in a commit or pull request unless explicitly requested." : ""}`;
+        }
+      }
+      if (job.jobTarget !== "sap" && (job.mode === "fix-and-validate" || currentProfile.worktreeSetup?.refreshAllJobs === true ||
+          job.sharedWorkspace)) {
         job.sharedWorkspace = prepareJobSharedWorktree(job, {
           repository: resolvedRepository,
           saved: job.sharedWorkspace,
@@ -4694,7 +5808,7 @@ Code work remains parallel in separate owned checkouts. Local-stack/live-test ga
       if (validation.status !== "unconfigured" && validation.gates.length > 0) {
         prompt += `\nDashboard-owned required validation:
 - Required gates and code changes must use this job's assigned dashboard checkout. Do not validate a sibling checkout or move gated changes elsewhere.
-- Isolation is assigned automatically when required. Continue this same job in its owned checkout; do not ask the user to provision a routine workspace.
+- Default to the existing working folder; do not create a new worktree unless the user explicitly selects isolation; coordinate concurrent jobs without overwriting work, preserve unrelated changes, and review safe stash/manual plans instead of silently switching.
 - Run each gate using:
   node "${join(packageRoot, "bin", "fixlab.js")}" gate --port ${server.address().port} --job ${job.id} --gate <id> --repository "${resolvedRepository}"
 - Required gate IDs: ${validation.gates.filter((gate) => gate.required).map((gate) => gate.id).join(", ") || "none"}.
@@ -4726,6 +5840,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         return;
       }
       idleTimer = setTimeout(() => {
+        if (closing || job.lifecycleAction) { return; }
         const error = new Error(
           `FixLab agent produced no output for ${Math.round(
             idleTimeoutMs / 60000
@@ -4753,6 +5868,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           job.validationSession?.cancel();
           handle?.terminate?.();
         } catch (terminationError) {
+          job.error = `Could not stop the idle executor: ${terminationError.message}`;
           pushLog(job, {
             index: job.nextLogIndex,
             timestamp: new Date().toISOString(),
@@ -4791,14 +5907,48 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     };
 
     job.lastActivityAt = new Date().toISOString();
+    job.executionWindows ??= [];
+    job.executionWindows.push({ start: job.lastActivityAt, end: null });
+    job.executionWindows = job.executionWindows.slice(-20);
+    // Each run records what it started from; earlier attempts stay as history.
+    const previousAttempt = job.attempts?.at(-1);
+    const changes = {
+      sourceRevision: runGit(resolvedRepository, ["rev-parse", "HEAD"]) || "unversioned",
+      workingTreeFingerprint: hash(runGit(resolvedRepository, ["status", "--porcelain"]) ?? ""),
+      targetId: hostedTarget?.id ?? null,
+      environment: job.targetEnvironment,
+      mode: job.mode
+    };
+    job.attempts = [...(job.attempts ?? []), previousAttempt?.ownerId === sessions.id
+      ? createNextAttempt(previousAttempt, changes)
+      : createExecutionAttempt({
+        ...changes, jobId: job.id, ownerId: sessions.id, workspaceId: hash(resolvedRepository)
+      })].slice(-20);
+    let executionFinished = false;
+    let lateOutputReported = false;
+    let dependencyNotice = "";
+    try {
+      dependencyNotice = staleDependencyNotice(staleDependencies(resolvedRepository, loadRepositoryProfile(resolvedRepository)));
+    } catch {
+      // An unreadable profile is reported by the job's own setup checks.
+    }
+    if (dependencyNotice) {
+      pushActivity(job, { timestamp: new Date().toISOString(), stage: "intake", message: dependencyNotice });
+    }
+    const executorPrompt = (job.prestartFrontend && job.targetEnvironment.toLowerCase() === "local"
+      ? `${prompt}\nReact warm-up is requested in parallel in the dashboard repository. Before live testing, reuse that server only after its profile health check passes and you verify it serves the checkout containing the changes being validated. If using another isolated worktree, start the correct checkout instead; a healthy baseline server does not prove the fix. Never mark local-stack passed merely because warm-up was requested.`
+      : prompt) + (dependencyNotice ? `\n${dependencyNotice}` : "") + sharedWorktreeGuidance(job.sharedWorkspace);
+    if (!resume) { job.promptBytes = Buffer.byteLength(executorPrompt); }
     try {
       handle = executor({
         repository: resolvedRepository,
+        environment: {
+          FIXLAB_BROWSER_WRITE_MODE: hostedTarget && job.testEvidence.mutationMode === "approved-write" ? "approved-write" : "none",
+          ...(hostedTarget ? { FIXLAB_BROWSER_TARGET: hostedTarget.id, FIXLAB_TARGET_ENVIRONMENT: hostedTarget.environment } : {})
+        },
         artifactDirectories: job.artifactDirectory ? [job.artifactDirectory] : [],
         runtimeDirectories,
-        prompt: (job.prestartFrontend && job.targetEnvironment.toLowerCase() === "local"
-          ? `${prompt}\nReact warm-up is requested in parallel in the dashboard repository. Before live testing, reuse that server only after its profile health check passes and you verify it serves the checkout containing the changes being validated. If using another isolated worktree, start the correct checkout instead; a healthy baseline server does not prove the fix. Never mark local-stack passed merely because warm-up was requested.`
-          : prompt) + sharedWorktreeGuidance(job.sharedWorkspace),
+        prompt: executorPrompt,
         sessionId: job.id,
         resume,
         model: job.model,
@@ -4845,6 +5995,14 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           armIdleWatchdog();
         },
         onOutput(stream, text) {
+          if (executionFinished) {
+            if (!lateOutputReported) {
+              lateOutputReported = true;
+              pushLog(job, { index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+                message: "Late output from a finished executor was ignored; it cannot change recorded results." });
+            }
+            return;
+          }
           job.lastActivityAt = new Date().toISOString();
           armIdleWatchdog();
           const localStackWasReady =
@@ -4902,6 +6060,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       throw new Error("Executor did not provide a termination promise; the repository lease remains reserved.");
     }
     const actualCompletion = Promise.resolve(handle.completion).then(async (result) => {
+      executionFinished = true;
       job.acceptsValidation = false;
       job.localTestingAbort?.abort();
       await job.validationCompletion;
@@ -4914,6 +6073,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       let branchError = null;
       try {
         verifySharedWorktreeBranch(resolvedRepository, job.sharedWorkspace);
+        if (job.sameFolderBranch) { verifySameFolderReceipt(resolvedRepository, job.sameFolderBranch); }
       } catch (error) {
         branchError = error;
       }
@@ -4947,7 +6107,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
       }
     }
-    if (!job.permissionRequest && job.prestartFrontend && job.targetEnvironment.toLowerCase() === "local") {
+    if (!job.permissionRequest && job.prestartFrontend && !job.skipLiveTest && job.browserEnabled !== false && job.targetEnvironment.toLowerCase() === "local") {
       void prewarmFrontend(job);
     }
     armIdleWatchdog();
@@ -4956,7 +6116,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     Promise.race([actualCompletion, idleCompletion])
       .then(async (result) => {
         await job.validationCompletion;
-        if (job.holdRequested) {
+        if (job.lifecycleAction && !result.error) {
+          return;
+        } else if (job.holdRequested) {
           holdJob(job);
         } else if (closing && job.status === "running" && !job.stopRequested) {
           const recovered = recoverInterruptedDashboardJob(dashboardSnapshot(job));
@@ -5008,6 +6170,12 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           activeHandle = null;
           activeTermination = null;
         }
+        let lifecycleHandled = false;
+        if (job.lifecycleAction) {
+          lifecycleHandled = true;
+          try { settleLifecycle(job, job.lifecycleAction); }
+          catch (error) { recordLifecycleFailure(job, error); }
+        }
         recordJobMetric(job);
         if (closing) {
           return;
@@ -5029,7 +6197,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (job.budgetExceeded) {
           return;
         }
-        if (job.pendingInputs.length > 0) {
+        if (shuttingDown) { return; }
+        if (!lifecycleHandled && job.pendingInputs.length > 0) {
           const pendingInputs = job.pendingInputs.splice(0);
           const details = pendingInputs
             .map(
@@ -5058,18 +6227,17 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
 
   async function startNextJob() {
     if (
+      activeHandle ||
+      shuttingDown ||
       closing || workspaceHostState.closing ||
-      activeHandle || currentJob?.postValidation ||
+      currentJob?.postValidation ||
       queuedJobs.length === 0 ||
       (!isForwardedJob(currentJob) && currentJob && currentJob.status !== "passed")
     ) {
       return;
     }
-    if (currentJob?.artifactDirectory && !isForwardedJob(currentJob)) {
-      removeArtifactDirectory(currentJob.artifactDirectory);
-      artifactDirectories.delete(currentJob.artifactDirectory);
-    }
-    archiveJob(currentJob);
+    if (currentJob && !isForwardedJob(currentJob) && !tryRetireJob(currentJob)) { return; }
+    if (isForwardedJob(currentJob)) { archiveJob(currentJob); }
     currentJob = queuedJobs.shift();
     const job = currentJob;
     job.status = "running";
@@ -5081,7 +6249,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       const conflict = owners.find((owner) =>
         owner.id !== sessions.id && owner.available && (
           (owner.job?.running && !assignedWorkspace &&
-            !needsJobWorktree(resolvedRepository, loadRepositoryProfile(resolvedRepository), job.mode)) ||
+            !needsExplicitJobWorktree(resolvedRepository, loadRepositoryProfile(resolvedRepository), job.mode)) ||
           (loadRepositoryProfile(resolvedRepository).worktreeSetup?.mode === "shared" &&
             (owner.frontend?.running || owner.authentication?.running))
         )
@@ -5094,6 +6262,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         job.pendingPrompt,
         Boolean(job.resumeSession)
       );
+      if (activeHandle) { delete job.pendingPrivatePrompt; }
       delete job.pendingPrompt;
       delete job.resumeSession;
     } catch (error) {
@@ -5216,6 +6385,17 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
     }
 
+    if (request.method === "POST" &&
+        ["/api/jobs/hold", "/api/jobs/resume", "/api/job/stop"].includes(requestUrl.pathname) &&
+        !request.verifyConversation) {
+      const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
+      if (request.headers.host !== new URL(expectedOrigin).host ||
+          request.headers.origin !== expectedOrigin || request.headers["sec-fetch-site"] === "cross-site") {
+        sendJson(response, 403, { error: "Local same-origin dashboard request required." });
+        return;
+      }
+    }
+
     if (closing && request.method === "POST") {
       sendJson(response, 503, { error: "the dashboard is shutting down" });
       return;
@@ -5232,6 +6412,343 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
     if (currentJob?.postValidation && request.method === "POST" &&
         !["/api/job/checks", "/api/jobs"].includes(requestUrl.pathname)) {
       sendJson(response, 409, { error: "This job owns optional validation. Complete/cancel those checks and wait for settlement before changing or resuming work." });
+      return;
+    }
+
+    if (requestUrl.pathname.startsWith("/api/setup/") ||
+        ["/api/models", "/api/provider-capabilities", "/api/workspaces", "/api/workspaces/open",
+          "/api/jobs/branch-review", "/api/job/dirty-plan", "/api/job/dirty-apply"].includes(requestUrl.pathname)) {
+      const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
+      if (request.headers.host !== new URL(expectedOrigin).host ||
+          (request.method === "POST" ? request.headers.origin !== expectedOrigin :
+            Boolean(request.headers.origin && request.headers.origin !== expectedOrigin)) ||
+          request.headers["sec-fetch-site"] === "cross-site") {
+        sendJson(response, 403, { error: "Local same-origin dashboard request required." });
+        return;
+      }
+      response.setHeader("Cache-Control", "no-store");
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/job/dirty-plan") {
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        const body = await readJsonBody(request, 4096);
+        const { job, profile } = await dirtyPlanJob(body);
+        const lease = executorLease.acquire(job.id);
+        try {
+          const selectedBase = job.baseBranch || configuredBaseBranch(profile, resolvedRepository);
+          const baseBranch = selectedBase || remoteDefaultBranch(resolvedRepository);
+          const review = reviewDiscardWorkspace(resolvedRepository, profile);
+          const root = realpathSync.native(resolvedRepository);
+          const info = lstatSync(root);
+          for (const [id, plan] of dirtyPlans) {
+            if (Date.now() - plan.createdAt > 10 * 60 * 1000) { dirtyPlans.delete(id); }
+          }
+          if (dirtyPlans.size >= 20) { throw new Error("Too many workspace reviews are pending; retry after they expire."); }
+          const plan = { id: randomUUID(), jobId: job.id, createdAt: Date.now(), root,
+            dev: info.dev, ino: info.ino, profileRevision: hash(JSON.stringify(profile)),
+            baseBranch, remoteDefault: !selectedBase, review };
+          dirtyPlans.set(plan.id, plan);
+          sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: job.id,
+            repository: root, branch: review.branch, head: review.head, baseBranch,
+            files: review.files, available: true, reason: "",
+            expiresAt: new Date(plan.createdAt + 10 * 60 * 1000).toISOString() });
+        } finally { lease.release(); }
+      } catch (error) {
+        sendJson(response, 409, { error: safeRuntimeText(error.message, 1000)
+          ? error.message : "The workspace cannot be reviewed safely; handle the changes manually." });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/job/dirty-apply") {
+      let lease;
+      let reserved = false;
+      let discardStarted = false;
+      let job;
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        const body = await readJsonBody(request, 4096);
+        const context = await dirtyPlanJob(body);
+        job = context.job;
+        const plan = dirtyPlans.get(body.planId);
+        const root = realpathSync.native(resolvedRepository);
+        const info = lstatSync(root);
+        if (!plan || body.confirmed !== true || plan.jobId !== job.id ||
+            Date.now() - plan.createdAt > 10 * 60 * 1000 || plan.root !== root ||
+            plan.dev !== info.dev || plan.ino !== info.ino ||
+            plan.profileRevision !== hash(JSON.stringify(context.profile))) {
+          throw new Error("The reviewed plan is missing, expired, changed, or not approved. Review the current workspace again.");
+        }
+        lease = executorLease.acquire(job.id);
+        await reserveLocalTesting();
+        reserved = true;
+        const checked = await dirtyPlanJob(body, { allowTestingReservation: true });
+        if (checked.job !== job || hash(JSON.stringify(checked.profile)) !== plan.profileRevision ||
+            (plan.remoteDefault && remoteDefaultBranch(resolvedRepository) !== plan.baseBranch)) {
+          throw new Error("The profile or remote default branch changed; review a new plan.");
+        }
+        const currentReview = reviewDiscardWorkspace(resolvedRepository, checked.profile);
+        if (currentReview.fingerprint !== plan.review.fingerprint) {
+          throw new Error("The workspace changed since review. Review the branch and files again.");
+        }
+        prepareSameFolderBranch({ repository: resolvedRepository, jobId: job.id, baseBranch: plan.baseBranch,
+          profile: checked.profile, resourcesRunning: false, reviewedNewBranch: job.branchAction === "reviewed-new",
+          reviewedSource: job.reviewedSource,
+          unambiguousNewWork: job.branchAction === "automatic-new", verifyOnly: true });
+        if (reviewDiscardWorkspace(resolvedRepository, checked.profile).fingerprint !== plan.review.fingerprint) {
+          throw new Error("The workspace changed during branch verification. Review it again.");
+        }
+        dirtyPlans.delete(plan.id);
+        discardStarted = true;
+        job.recoveryError = "Discard may have partly changed the checkout. Inspect it manually before starting another job.";
+        persistDashboardState();
+        if (!dashboardHistoryPath || dashboardHistoryWarning) {
+          discardStarted = false;
+          job.recoveryError = null;
+          throw new Error("Cannot persist the recovery marker; no files were deleted.");
+        }
+        const result = discardWorkspace({ repository: resolvedRepository, review: plan.review, profile: checked.profile });
+        job.baseBranch = plan.baseBranch;
+        job.reviewedRemoteDefault = plan.remoteDefault;
+        job.recoveryError = null;
+        persistDashboardState();
+        if (dashboardHistoryWarning) {
+          throw new Error("Cannot persist the completed deletion.");
+        }
+        sendJson(response, 200, { status: "discarded",
+          files: result.files, job: publicJob(job) });
+      } catch (error) {
+        if (discardStarted && job) {
+          job.recoveryError = "Discard may have partly changed the checkout. Inspect it manually before starting another job.";
+          try { persistDashboardState(); } catch { /* The response still reports uncertain recovery. */ }
+        }
+        sendJson(response, 409, { error: discardStarted
+          ? "Discard may have partly changed the checkout. Inspect it manually; no automatic retry was started."
+          : safeRuntimeText(error.message, 1000) ? error.message : "The plan could not be applied safely; review the workspace again." });
+      } finally {
+        if (reserved) { releaseLocalTesting(); }
+        lease?.release();
+      }
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/jobs/branch-review") {
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        const body = await readJsonBody(request, 12 * 1024 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            body.mode !== "fix-and-validate" || body.branchAction !== "new" ||
+            typeof body.request !== "string" || !body.request.trim() || body.request.length > 10000 ||
+            body.branchPlanId !== undefined || body.branchPlanConfirmed !== undefined ||
+            body.branchPlanInstanceId !== undefined) {
+          throw new Error("Review requires the exact new-branch code-job request.");
+        }
+        const profile = loadRepositoryProfile(resolvedRepository);
+        if (assignedWorkspace || profile.worktreeSetup?.mode) {
+          throw new Error("This repository uses a separate reviewed workspace workflow.");
+        }
+        const selectedBase = body.baseBranch ? validateBaseBranch(body.baseBranch) :
+          configuredBaseBranch(profile, resolvedRepository);
+        const baseBranch = selectedBase || remoteDefaultBranch(resolvedRepository);
+        const root = realpathSync.native(resolvedRepository);
+        const info = lstatSync(root);
+        const source = inspectSameFolderSource(root);
+        for (const [id, plan] of branchPlans) {
+          if (Date.now() - plan.createdAt > 10 * 60 * 1000) { branchPlans.delete(id); }
+        }
+        if (branchPlans.size >= 20) { throw new Error("Too many branch reviews are pending; retry after they expire."); }
+        const plan = { id: randomUUID(), jobId: randomUUID(), createdAt: Date.now(),
+          fingerprint: branchReviewFingerprint(body), profileRevision: hash(JSON.stringify(profile)),
+          root, dev: info.dev, ino: info.ino, baseBranch, source, remoteDefault: !selectedBase };
+        branchPlans.set(plan.id, plan);
+        sendJson(response, 200, { planId: plan.id, instanceId: sessions.id, jobId: plan.jobId,
+          repository: root, baseBranch, sourceBranch: source.branch, sourceTip: source.tip, action: "new",
+          implications: "Create a new job branch from the fetched origin base. The current branch and its commits remain intact. Do not select this to reuse an existing PR or branch. Dirty or conflicting work blocks the switch." });
+      } catch (error) { sendJson(response, 400, { error: error.message }); }
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/workspaces") {
+      const saved = workspaceRegistry?.list() ?? { workspaces: [], warning: null };
+      const workspaces = new Map(saved.workspaces.map((path) => [process.platform === "win32" ? path.toLowerCase() : path, {
+        path, name: basename(path), current: sameExistingRepository(path, realpathSync.native(resolvedRepository)), url: null
+      }]));
+      let ownerWarning = null;
+      try {
+        const catalog = await sessions.repositories();
+        for (const entry of catalog.repositories) {
+          try {
+            if (!safeWorkspacePath(entry.repository)) { continue; }
+            const root = localRepository(entry.repository);
+            if (!safeWorkspacePath(root) || !inspectRepositorySettings(root).exists) { continue; }
+            const url = new URL(entry.url);
+            if (url.protocol !== "http:" || url.hostname !== DASHBOARD_HOST || !url.port ||
+                url.username || url.password || url.pathname !== "/" || url.search || url.hash) { continue; }
+            workspaces.set(process.platform === "win32" ? root.toLowerCase() : root, {
+              path: root, name: basename(root),
+              current: sameExistingRepository(root, realpathSync.native(resolvedRepository)), url: url.origin
+            });
+          } catch { ownerWarning = "Some active workspaces could not be safely inspected."; }
+        }
+        if (catalog.unavailableCount) { ownerWarning = "Some dashboard owners could not be inspected."; }
+      } catch {
+        ownerWarning = "Active dashboard owners could not be inspected.";
+      }
+      sendJson(response, 200, { available: true, workspaces: [...workspaces.values()],
+        warning: [saved.warning, ownerWarning, !workspaceRegistry ? "Only active workspaces are listed; this list is not saved." : null]
+          .filter(Boolean).join(" ") || null });
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/workspaces/open") {
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        const body = await readJsonBody(request, 4096);
+        if (!safeWorkspacePath(body.path)) { throw new Error("Choose a non-sensitive repository path."); }
+        const root = localRepository(body.path);
+        if (!safeWorkspacePath(root)) { throw new Error("Choose a non-sensitive repository path."); }
+        const workspace = sameExistingRepository(root, realpathSync.native(resolvedRepository))
+          ? { url: dashboardUrl, repository: root }
+          : await openRepositoryWorkspace(root);
+        sendJson(response, 200, { path: workspace.repository, name: basename(workspace.repository),
+          current: workspace.repository === resolvedRepository, url: workspace.url });
+      } catch (error) {
+        sendJson(response, 400, { error: safeWorkspaceText(error.message)
+          ? error.message : "The repository could not be opened safely." });
+      }
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/models") {
+      const result = { runtime, defaultAvailable: true, authRequired: false,
+        models: [{ id: "default", name: "Copilot default" }], taskPreferencesSupported: false };
+      if (runtime !== "copilot") {
+        result.warning = "Model discovery requires the Copilot runtime.";
+      } else {
+        try {
+          result.models.push(...await modelDiscovery({ repository: resolvedRepository, packageRoot }));
+          result.taskPreferencesSupported = true;
+        } catch (error) {
+          result.authRequired = error.code === "AUTH_REQUIRED";
+          result.warning = result.authRequired ? "Copilot authentication is required." : "Copilot model discovery is unavailable.";
+        }
+      }
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/provider-capabilities") {
+      // A repository that has not been onboarded has no profile yet.
+      let profile;
+      try {
+        profile = existsSync(join(resolvedRepository, profileRelativePath))
+          ? loadRepositoryProfile(resolvedRepository) : {};
+      } catch (error) {
+        sendJson(response, 409, { error: `The repository profile could not be read: ${error.message}` });
+        return;
+      }
+      const sapAvailable = isSapWorkspace(profile);
+      sendJson(response, 200, {
+        workspaceType: ["repository", "connected-system", "hybrid"].includes(profile.workspaceType)
+          ? profile.workspaceType : "repository", sapAvailable,
+        provider: sapAvailable ? publicProviderMetadata(profile.provider) : null, operations: [],
+        limitations: ["Connection metadata grants no access. Connected-system provider execution is not available on this server."]
+      });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/setup/readiness") {
+      const profilePath = join(resolvedRepository, profileRelativePath);
+      sendJson(response, 200, {
+        fixlab: { installed: true, detail: "FixLab is running" },
+        node: setupNodeStatus(),
+        npm: setupExecutableAvailable(process.platform === "win32" ? "npm.cmd" : "npm"),
+        git: setupExecutableAvailable("git"),
+        powershell: setupExecutableAvailable("pwsh"),
+        runtime: { name: runtime, available: setupExecutableAvailable(runtime), authenticated: null },
+        workspace: inspectRepository(resolvedRepository),
+        profile: { exists: existsSync(profilePath), path: profilePath }
+      });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/setup/sap-adt") {
+      try { sendJson(response, 200, sapAdtInspector()); }
+      catch { sendJson(response, 503, { error: "Could not inspect SAP ADT prerequisites." }); }
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/setup/sap-logon-systems") {
+      if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+        sendJson(response, 400, { error: "Content-Type must be application/json" });
+        return;
+      }
+      try { sendJson(response, 200, await sapLogonDiscovery()); }
+      catch { sendJson(response, 503, { error: "Could not inspect SAP Logon systems." }); }
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/setup/live-test-capabilities") {
+      sendJson(response, 200, { apiConfiguration: false, apiExecution: false });
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/setup/context") {
+      sendJson(response, 200, { workspacePath: resolvedRepository, workspaceContext: setupWorkspaceContext });
+      return;
+    }
+
+    if (request.method === "POST" && requestUrl.pathname === "/api/setup/workspace") {
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        const body = await readJsonBody(request, 4096);
+        if (body.workspaceType !== "local-repository") {
+          throw new Error("Connected-system workspaces are not available on this server.");
+        }
+        if (typeof body.workspacePath !== "string" || !isAbsolute(body.workspacePath) ||
+            !sameExistingRepository(body.workspacePath, realpathSync.native(resolvedRepository))) {
+          throw new Error("Select the current repository or use reviewed repository setup to open another.");
+        }
+        sendJson(response, 200, { status: "selected", workspaceType: "local-repository", workspacePath: resolvedRepository });
+      } catch (error) { sendJson(response, 400, { error: error.message }); }
+      return;
+    }
+
+    if (request.method === "GET" && requestUrl.pathname === "/api/setup/discovery") {
+      try {
+        const proposed = scanRepositoryCapabilities(resolvedRepository);
+        const profilePath = join(resolvedRepository, profileRelativePath);
+        let profile = null;
+        if (existsSync(profilePath)) {
+          const safePath = resolveContainedPath(resolvedRepository, profileRelativePath, "repository profile", { mustExist: true });
+          const info = lstatSync(safePath);
+          if (!info.isFile() || info.isSymbolicLink() || info.size > 65536) {
+            throw new Error("The repository profile must be a regular JSON file no larger than 64 KiB.");
+          }
+          profile = loadRepositoryProfile(resolvedRepository);
+        }
+        const components = Array.isArray(profile?.components)
+          ? profile.components.filter((component) => typeof component?.technology === "string")
+            .map(({ technology }) => ({ technology }))
+          : [];
+        sendJson(response, 200, {
+          proposed, existing: profile ? { components } : null,
+          liveTestSuggestions: discoverLiveTestSuggestions(resolvedRepository, proposed.discoveries, profile),
+          workspaceContext: setupWorkspaceContext,
+          profileDigest: hash(JSON.stringify(proposed))
+        });
+      } catch (error) { sendJson(response, 400, { error: error.message }); }
       return;
     }
 
@@ -5253,6 +6770,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       sendJson(response, 200, {
         id: sessions.id,
         scopeId: sessions.scopeId,
+        stateNamespace,
         repository: resolvedRepository,
         job: currentJob ? {
           id: currentJob.id,
@@ -5295,6 +6813,12 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       ["/api/sessions/control", "/api/session/control"].includes(requestUrl.pathname)
     ) {
       try {
+        const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
+        if (request.headers.host !== new URL(expectedOrigin).host || request.headers.origin !== expectedOrigin ||
+            request.headers["sec-fetch-site"] === "cross-site") {
+          sendJson(response, 403, { error: "Session control requires the dashboard's exact loopback host and origin." });
+          return;
+        }
         if (!request.headers["content-type"]?.startsWith("application/json")) {
           throw new Error("Content-Type must be application/json");
         }
@@ -5341,18 +6865,48 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             cleanupFailures.push(error.message);
           }
         }
+        const stopJob = ["job", "all"].includes(body.resource) && body.action !== "resume";
+        if (stopJob && currentJob?.postValidation) {
+          sendJson(response, 409, { error: "Wait for dashboard-owned validation to finish before stopping this job." });
+          return;
+        }
+        if (stopJob && activeHandle) {
+          if (currentJob.executorStopping || currentJob.lifecycleAction || typeof activeHandle.terminate !== "function") {
+            sendJson(response, 409, { error: "The owned executor is already stopping or cannot be stopped." });
+            return;
+          }
+          currentJob.executorStopping = true;
+          currentJob.stopRequested = true;
+          try {
+            currentJob.validationSession?.cancel();
+            currentJob.localTestingAbort?.abort();
+            activeHandle.terminate();
+            currentJob.pendingInputs = [];
+          } catch (error) {
+            currentJob.executorStopping = false;
+            delete currentJob.stopRequested;
+            sendJson(response, 500, { error: `could not stop the FixLab-owned executor: ${error.message}` });
+            return;
+          }
+        } else if (stopJob && currentJob?.workspaceSetupAbort) {
+          currentJob.stopRequested = true;
+          currentJob.workspaceSetupAbort.abort();
+          try { await currentJob.workspaceSetupCompletion; }
+          catch (error) { if (error.name !== "AbortError") { throw error; } }
+        } else if (stopJob && body.resource === "job") {
+          sendJson(response, 409, { error: "no running FixLab-owned executor is available to stop" });
+          return;
+        }
         const paths = body.resource === "all"
-          ? ["/api/frontend/stop", ...(activeHandle ? ["/api/job/stop"] : [])]
+          ? ["/api/frontend/stop"]
           : body.resource === "frontend"
             ? [body.action === "resume" ? "/api/frontend/start" : "/api/frontend/stop"]
-            : body.action === "resume" && activeHandle
-              ? []
-              : [body.action === "resume" ? "/api/job/input" : "/api/job/stop"];
+            : body.action === "resume" && !activeHandle ? ["/api/job/input"] : [];
         for (const path of paths) {
           try {
             const result = await fetch(`${dashboardUrl}${path}`, {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: { "Content-Type": "application/json", Origin: dashboardUrl },
               body: JSON.stringify({
                 action: "continue",
                 details: "Resume the stopped FixLab session using its saved context and existing evidence."
@@ -5393,7 +6947,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       try {
         const resource = requestUrl.pathname === "/api/frontend/start" ? "frontend" : "job";
         const isolatedCheckout =
-          (Boolean(assignedWorkspace) || needsJobWorktree(resolvedRepository, loadRepositoryProfile(resolvedRepository), "fix-and-validate"));
+          (Boolean(assignedWorkspace) || needsExplicitJobWorktree(resolvedRepository, loadRepositoryProfile(resolvedRepository), "fix-and-validate"));
         const owners = await sessions.list();
         const shared = loadRepositoryProfile(resolvedRepository).worktreeSetup?.mode === "shared";
         const conflict = owners.find((owner) =>
@@ -5502,8 +7056,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
       persistDashboardState();
       sendJson(response, 200, {
+        skipLiveTest,
         instanceId: sessions.id,
-        readiness: inspectRepository(resolvedRepository),
+        readiness: inspectRepository(resolvedRepository, { skipLiveTest }),
         runtime: {
           name: runtime,
           defaultModel,
@@ -5700,6 +7255,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           throw new Error("A validation gate is already running.");
         }
         const gate = validationGates(loadRepositoryProfile(resolvedRepository), job.mode)?.find(entry => entry.id === body.gateId);
+        if (job.skipLiveTest && (resourceOnly || (gate && job.validationSession.skipsLiveGate(gate)))) {
+          throw new Error("Live validation was explicitly skipped for this dashboard job.");
+        }
         if (resourceOnly || gate?.requiresLiveIntegration || ["local-stack", "live-test"].includes(gate?.stage)) {
           await reserveTestingForRequest(job, response);
           if (currentJob !== job || !job.acceptsValidation || response.destroyed) {
@@ -5792,7 +7350,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           throw new Error("Select run or complete; overlapping checks are not allowed.");
         }
         initializeJobValidation(job, resolvedRepository);
-        const gates = selectedValidationGates(job.validationSession.gates, body.selection, body.value);
+        const gates = selectedValidationGates(job.validationSession.gates.filter((gate) => !job.validationSession.skipsLiveGate(gate)), body.selection, body.value);
         const lease = executorLease.acquire(job.id);
         const operation = { cancelled: false };
         job.postValidation = operation;
@@ -5847,6 +7405,151 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       return;
     }
 
+    if (request.method === "GET" && requestUrl.pathname === "/api/live-test-discovery") {
+      try { sendJson(response, 200, discoverLiveTests(resolvedRepository)); }
+      catch (error) { sendJson(response, 400, { error: error.message }); }
+      return;
+    }
+
+    async function acquireLiveSettingsLease() {
+      const lease = executorLease.acquire("live-settings");
+      try {
+        if (closing || workspaceHostState.closing || activeHandle || activeTermination ||
+            frontendConnection.handle || frontendConnection.starting || playwrightConnection.handle ||
+            playwrightConnection.starting) {
+          throw new Error("This repository has an active executor, frontend or sign-in session; nothing was stopped.");
+        }
+        for (const owner of await repositoryWorkspaceOwners(resolvedRepository)) {
+          const checked = await fetch(`${owner.url}/api/session`, { redirect: "error", signal: AbortSignal.timeout(1500) });
+          if (!checked.ok) { throw new Error("Cannot verify the repository's resource owner before saving settings."); }
+          const state = await checked.json();
+          if (state.id !== owner.id || state.repository !== owner.repository) {
+            throw new Error("Repository ownership changed. Review its settings again.");
+          }
+          if (state.job?.running || state.frontend?.running || state.authentication?.running) {
+            throw new Error("This repository has an active executor, frontend or sign-in session; nothing was stopped.");
+          }
+        }
+        return lease;
+      } catch (error) {
+        lease.release();
+        throw error;
+      }
+    }
+
+    if (["GET", "POST"].includes(request.method) && requestUrl.pathname === "/api/live-test-configuration") {
+      try {
+        const profilePath = resolveContainedPath(resolvedRepository, profileRelativePath, "repository profile", { mustExist: true });
+        const current = readFileSync(profilePath, "utf8");
+        let profile = JSON.parse(current);
+        if (request.method === "POST") {
+          const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
+          if (request.headers.host !== new URL(expectedOrigin).host || request.headers.origin !== expectedOrigin) {
+            throw new Error("Live-test settings require the dashboard's exact loopback host and origin.");
+          }
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test settings." });
+            return;
+          }
+          if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+            throw new Error("Content-Type must be application/json");
+          }
+          const body = await readJsonBody(request);
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test settings." });
+            return;
+          }
+          const settingsLease = await acquireLiveSettingsLease();
+          try {
+          if (typeof body.revision !== "string" || body.revision !== hash(current) ||
+              readFileSync(profilePath, "utf8") !== current) {
+            sendJson(response, 409, { error: "Repository settings changed. Reload live-test settings before saving." });
+            return;
+          }
+          if (lstatSync(join(resolvedRepository, profileRelativePath)).isSymbolicLink()) {
+            throw new Error("Live-test settings cannot replace a linked profile.");
+          }
+          profile = updateLiveConfiguration(profile, body.configuration, resolvedRepository, resolveContainedPath);
+          const temporaryPath = `${profilePath}.${randomUUID()}.tmp`;
+          writeFileSync(temporaryPath, `${JSON.stringify(profile, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+          try { renameSync(temporaryPath, profilePath); }
+          finally { if (existsSync(temporaryPath)) { unlinkSync(temporaryPath); } }
+          } finally { settingsLease.release(); }
+        }
+        sendJson(response, 200, {
+          revision: hash(readFileSync(profilePath)), configuration: liveConfigurationView(profile),
+          apiExecution: false, saved: request.method === "POST"
+        });
+      } catch (error) { sendJson(response, 400, { error: error.message }); }
+      return;
+    }
+
+    if (["GET", "POST"].includes(request.method) && requestUrl.pathname === "/api/browser-settings") {
+      try {
+        const profilePath = resolveContainedPath(resolvedRepository, profileRelativePath, "repository profile", { mustExist: true });
+        const current = readFileSync(profilePath, "utf8");
+        let profile = JSON.parse(current);
+        if (request.method === "POST") {
+          const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
+          if (request.headers.host !== new URL(expectedOrigin).host || request.headers.origin !== expectedOrigin) {
+            throw new Error("Live-test access requires the dashboard's exact loopback host and origin.");
+          }
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test access." });
+            return;
+          }
+          if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+            throw new Error("Content-Type must be application/json");
+          }
+          const body = await readJsonBody(request);
+          if (activeHandle || playwrightConnection.handle) {
+            sendJson(response, 409, { error: "Wait for the running test or sign-in to finish before changing live-test access." });
+            return;
+          }
+          const settingsLease = await acquireLiveSettingsLease();
+          try {
+          if (typeof body.revision !== "string" || body.revision !== hash(current) ||
+              readFileSync(profilePath, "utf8") !== current) {
+            sendJson(response, 409, { error: "Repository settings changed. Reload live-test settings before saving." });
+            return;
+          }
+          if (lstatSync(join(resolvedRepository, profileRelativePath)).isSymbolicLink()) { throw new Error("Live-test settings cannot replace a linked profile."); }
+          const previousRevision = hash(JSON.stringify(profile));
+          profile = updateBrowserSettings(profile, body.environments, resolvedRepository);
+          const temporaryPath = `${profilePath}.${randomUUID()}.tmp`;
+          const contents = `${JSON.stringify(profile, null, 2)}\n`;
+          writeFileSync(temporaryPath, contents, { flag: "wx", mode: 0o600 });
+          try { renameSync(temporaryPath, profilePath); }
+          finally { if (existsSync(temporaryPath)) { unlinkSync(temporaryPath); } }
+          const revision = hash(JSON.stringify(loadRepositoryProfile(resolvedRepository)));
+          if (revision !== previousRevision) {
+            for (const job of [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs, ...persistedJobs]) {
+              if (job?.mode === "playwright-only" && job.browserTarget && job.browserTarget !== "local" &&
+                  job.validationProfileRevision === previousRevision) {
+                job.validationProfileRevision = revision;
+                job.browserSettingsChanged = true;
+              }
+            }
+            persistDashboardState();
+          }
+          } finally { settingsLease.release(); }
+        }
+        const targets = Object.entries(configuredBrowserTargets(profile, resolvedRepository)).map(
+          ([id, target]) => ({ id, environment: target.environment, url: target.url })
+        );
+        sendJson(response, 200, {
+          revision: hash(readFileSync(profilePath)),
+          targets,
+          writeScopes: configuredBrowserWriteScopes(profile),
+          saved: request.method === "POST",
+          notice: "Saved DEV/SIT/UAT scopes approve hosted browser-only updates within the listed API bases and methods. Repository helpers must enforce these boundaries; FixLab does not enforce network requests."
+        });
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+      }
+      return;
+    }
+
     if (request.method === "GET" && requestUrl.pathname === "/api/linked-applications") {
       try {
         sendJson(response, 200, {
@@ -5882,10 +7585,21 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         if (body.action === "inspect") {
           sendJson(response, 200, inspectRepositorySettings(body.repository ?? resolvedRepository));
         } else if (body.action === "preview") {
-          const plan = planRepositorySettings({
+          const options = {
             repository: body.repository, revision: body.revision, values: body.values,
-            install: body.install === true, packageRoot, validate: validateLiveTestConfiguration
-          });
+            install: body.install === true, packageRoot, validate: validateLiveTestConfiguration,
+            validateModel: validateCopilotModel, runtime
+          };
+          let plan;
+          try { plan = planRepositorySettings(options); }
+          catch (error) {
+            if (error.code !== "FIXLAB_MODEL_CATALOG_REQUIRED") { throw error; }
+            const modelCatalog = await authenticatedModelCatalog(localRepository(body.repository));
+            if (closing || workspaceHostState.closing || body.instanceId !== sessions.id) {
+              throw new Error("The dashboard changed. Reload before configuring a repository.");
+            }
+            plan = planRepositorySettings({ ...options, modelCatalog });
+          }
           for (const [id, previous] of setupPlans) {
             if (previous.repository === plan.repository) { setupPlans.delete(id); }
           }
@@ -5898,6 +7612,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           if (!plan || body.confirmed !== true) {
             throw new Error("An unexpired reviewed plan and explicit confirmation are required.");
           }
+          const modelCatalog = plan.modelSelections?.length ? await authenticatedModelCatalog(plan.repository) : undefined;
           for (const owner of await repositoryWorkspaceOwners(plan.repository)) {
             const checked = await fetch(`${owner.url}/api/session`, { redirect: "error", signal: AbortSignal.timeout(1500) });
             if (!checked.ok) { throw new Error("Cannot verify the repository's resource owner before saving settings."); }
@@ -5918,7 +7633,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             throw new Error("This repository has an active executor, frontend or sign-in session; nothing was stopped.");
           }
           setupPlans.delete(body.planId);
-          sendJson(response, 200, applyRepositorySettings(plan, sessions.id));
+          sendJson(response, 200, applyRepositorySettings(plan, sessions.id,
+            { modelCatalog, validateModel: validateCopilotModel, runtime }));
         } else if (body.action === "open-linked-application") {
           if (body.confirmed !== true) {
             throw new Error("Confirm opening the linked application's separate repository workspace.");
@@ -6023,7 +7739,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
 
     if (
       request.method === "POST" &&
-      requestUrl.pathname === "/api/azure-devops/load"
+      ["/api/azure-devops/load", "/api/azure-devops/test-cases"].includes(requestUrl.pathname)
     ) {
       let body;
       try {
@@ -6043,6 +7759,24 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
           resolvedRepository,
           loadRepositoryProfile(resolvedRepository)
         );
+        if (requestUrl.pathname === "/api/azure-devops/test-cases") {
+          if (typeof workItemLoader.loadTestCases !== "function") {
+            throw new Error("The configured ADO loader does not support test-case imports");
+          }
+          const loaded = await workItemLoader.loadTestCases({
+            source: body.source,
+            includeChildSuites: body.includeChildSuites ?? true,
+            profile
+          });
+          if (!Array.isArray(loaded.cases) || !loaded.cases.length || loaded.cases.length > MAX_ADO_TEST_CASES) {
+            throw new Error(`ADO imports must contain between 1 and ${MAX_ADO_TEST_CASES} test cases`);
+          }
+          normalizeTestingInput({
+            files: [buildAdoTestFile(loaded.cases, loaded.references)]
+          }, resolvedRepository, profile);
+          sendJson(response, 200, loaded);
+          return;
+        }
         const inputs = Array.isArray(body.workItems)
           ? body.workItems
           : [body.workItem];
@@ -6095,6 +7829,139 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       return;
     }
 
+    if (request.method === "POST" &&
+        ["/api/jobs/hold", "/api/jobs/resume", "/api/job/stop"].includes(requestUrl.pathname)) {
+      let body;
+      try {
+        if (!request.headers["content-type"]?.toLowerCase().startsWith("application/json")) {
+          throw new Error("Content-Type must be application/json");
+        }
+        body = await readJsonBody(request);
+        if (body && typeof body === "object" && !Array.isArray(body) &&
+            body.jobId === undefined && request.verifyConversation) {
+          request.verifyConversation();
+          body.jobId = currentJob?.id;
+        }
+        if (!body || typeof body.jobId !== "string" || !body.jobId || body.jobId.length > 100) {
+          throw new Error("jobId must identify the selected retained job");
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
+      const job = [currentJob, ...queuedJobs, ...heldJobs].find((candidate) => candidate?.id === body.jobId);
+      if (!job) {
+        sendJson(response, 409, { error: "The selected job is no longer active, queued, or held. Refresh before trying again." });
+        return;
+      }
+      const action = requestUrl.pathname === "/api/jobs/hold" ? "hold"
+        : requestUrl.pathname === "/api/jobs/resume" ? "resume" : "stop";
+      if (action === "stop" && job === currentJob && job.workspaceSetupAbort) {
+        job.stopRequested = true;
+        job.workspaceSetupAbort.abort();
+        try { await job.workspaceSetupCompletion; }
+        catch (error) {
+          if (error.name !== "AbortError") {
+            sendJson(response, 500, { error: `Checkout setup termination is unconfirmed: ${error.message}` });
+            return;
+          }
+        }
+        sendJson(response, 202, lifecycleReply());
+        return;
+      }
+      if (job.lifecycleAction) {
+        sendJson(response, 409, { error: "Wait for the requested executor stop to finish." });
+        return;
+      }
+      if (action === "resume") {
+        if (!heldJobs.includes(job)) {
+          sendJson(response, 409, { error: "Only a held job can be resumed here." });
+          return;
+        }
+        if (job.testingInputsMissing || job.recoveryError) {
+          sendJson(response, 409, { error: job.recoveryError ?? "Private review/testing inputs expired. End this job and submit a new one with those inputs again." });
+          return;
+        }
+        if (queuedJobs.length >= MAX_QUEUED_JOBS) {
+          sendJson(response, 409, { error: `the FixLab queue already contains ${MAX_QUEUED_JOBS} jobs` });
+          return;
+        }
+        const resumeSession = Boolean(job.startedAt || job.resumeSession);
+        const details = [
+          "Resume unfinished work after a user hold. Reconcile any uncertain in-flight business request before retrying it; do not replay completed updates.",
+          ...job.pendingInputs.map((input) => input.details)
+        ].join("\n\n");
+        const prompt = resumeSession
+          ? buildResumePrompt(job, { action: "continue", details })
+          : job.pendingPrompt ?? job.initialPrompt;
+        heldJobs.splice(heldJobs.indexOf(job), 1);
+        resetJobForResume(job);
+        job.pendingPrivatePrompt ||= job.pendingInputs.length > 0;
+        job.pendingInputs = [];
+        job.pendingPrompt = prompt;
+        job.resumeSession = resumeSession;
+        job.status = "queued";
+        queuedJobs.push(job);
+        await startNextJob();
+        persistDashboardState();
+        const queued = queuedJobs.includes(job);
+        sendJson(response, 202, { ...lifecycleReply(), resumedJobId: job.id, queued,
+          resumedJob: queued ? publicQueue([job])[0] : publicJob(job) });
+        return;
+      }
+      if (action === "hold" && (heldJobs.includes(job) ||
+          heldJobs.length + (currentJob?.lifecycleAction === "hold" ? 1 : 0) >= MAX_HELD_JOBS)) {
+        sendJson(response, 409, { error: `This job is already held or the ${MAX_HELD_JOBS}-job hold limit was reached.` });
+        return;
+      }
+      if (job === currentJob && activeHandle) {
+        if (typeof activeHandle.terminate !== "function") {
+          sendJson(response, 409, { error: "The current executor does not expose an owned stop operation." });
+          return;
+        }
+        const previousStatus = job.status;
+        job.lifecycleAction = action;
+        job.status = action === "hold" ? "holding" : "stopping";
+        pushLog(job, {
+          index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+          message: `${action === "hold" ? "Hold" : "Stop"} requested for this job's owned executor; waiting for its exit.`
+        });
+        try {
+          activeHandle.terminate();
+        } catch (error) {
+          delete job.lifecycleAction;
+          job.status = previousStatus;
+          pushLog(job, {
+            index: job.nextLogIndex, timestamp: new Date().toISOString(), stream: "dashboard",
+            message: `Could not ${action} the owned executor: ${error.message}`
+          });
+          sendJson(response, 500, { error: `Could not ${action} the owned executor: ${error.message}` });
+          return;
+        }
+        job.executorStopping = true;
+        job.acceptsValidation = false;
+        job.validationSession?.cancel();
+        job.localTestingAbort?.abort();
+      } else {
+        if (job === currentJob && !["blocked", "failed"].includes(job.status)) {
+          sendJson(response, 409, { error: "This job is not waiting for a lifecycle action." });
+          return;
+        }
+        try { settleLifecycle(job, action); }
+        catch (error) {
+          recordLifecycleFailure(job, error);
+          sendJson(response, 500, { error: job.error });
+          return;
+        }
+        startNextJob();
+      }
+      persistDashboardState();
+      sendJson(response, 202, { ...lifecycleReply(),
+        ...(action === "hold" && heldJobs.includes(job) ? { heldJob: publicJob(job) } : {}),
+        ...(action === "stop" && job.status === "stopping" ? { stopping: true } : {}) });
+      return;
+    }
+
     if (
       request.method === "POST" &&
       requestUrl.pathname === "/api/job/dismiss"
@@ -6117,17 +7984,16 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
 
       const dismissedJob = currentJob;
+      if (!tryRetireJob(dismissedJob)) {
+        sendJson(response, 500, { error: dismissedJob.error });
+        return;
+      }
       pushLog(dismissedJob, {
         index: dismissedJob.nextLogIndex,
         timestamp: new Date().toISOString(),
         stream: "dashboard",
         message: `${dismissedJob.status === "blocked" ? "Blocked" : "Failed"} job dismissed by the user; its ${dismissedJob.status} outcome remains in dashboard history.`
       });
-      if (dismissedJob.artifactDirectory) {
-        removeArtifactDirectory(dismissedJob.artifactDirectory);
-        artifactDirectories.delete(dismissedJob.artifactDirectory);
-      }
-      archiveJob(dismissedJob);
       currentJob = null;
       await startNextJob();
       persistDashboardState();
@@ -6512,6 +8378,12 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
         return;
       }
+      if (currentJob.testingInputsMissing || currentJob.recoveryError) {
+        sendJson(response, 409, {
+          error: currentJob.recoveryError ?? "Private review/testing inputs are not restored from history. Dismiss a failed restored job, then start a new job and supply those inputs again before continuing validation."
+        });
+        return;
+      }
 
       let body;
       try {
@@ -6529,6 +8401,11 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
       if (!currentJob || currentJob.id !== inputJobId) {
         sendJson(response, 409, { error: "The current job changed while reading the reply. Read status again." });
+        return;
+      }
+      if (!connectedReply && (body.expectedInstanceId !== undefined || body.expectedJobId !== undefined) &&
+          (body.expectedInstanceId !== sessions.id || body.expectedJobId !== currentJob.id)) {
+        sendJson(response, 409, { error: "The dashboard instance or job changed. Read status again." });
         return;
       }
       if (connectedReply && (body.confirmed !== true ||
@@ -6665,6 +8542,40 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
         return;
       }
+      let retarget = null;
+      const change = !running && ["retry", "continue"].includes(action) && body.browserTarget === undefined &&
+        currentJob.mode === "playwright-only"
+        ? /^(?:use|switch to|change to)\s+(dev|sit|uat)(?:\s+live(?:\s+(?:site|ui))?)?[.!]?$/iu.exec(details) : null;
+      if (body.browserTarget !== undefined || change) {
+        if (running || !["retry", "continue"].includes(action) || currentJob.mode !== "playwright-only") {
+          sendJson(response, 409, { error: "Application targets can change only when resuming an idle browser-only job." });
+          return;
+        }
+        try {
+          const profile = reviewedJobProfile(currentJob, resolvedRepository);
+          let id = body.browserTarget;
+          let requested = body.targetEnvironment ?? currentJob.targetEnvironment;
+          if (change) {
+            const matches = Object.entries(configuredBrowserTargets(profile, resolvedRepository))
+              .filter(([, target]) => target.environment.toLowerCase() === change[1].toLowerCase());
+            if (matches.length !== 1) { throw new Error("Configure one approved live application for that environment."); }
+            id = matches[0][0];
+            requested = matches[0][1].environment;
+          }
+          const environment = validateTargetEnvironment(requested, configuredValidationEnvironments(profile));
+          const target = selectedBrowserTarget(profile, id, environment, currentJob.mode, resolvedRepository);
+          if (target && (currentJob.manualLocalhostTest || currentJob.runAllUiScenarios)) {
+            throw new Error("Live-site validation cannot hold a local frontend or run local-only UI workflows.");
+          }
+          retarget = { id: target?.id ?? "local", environment, target, profile, evidence: target
+            ? hostedTestEvidence(profile, target, environment, currentJob.hostedReadOnlySelected)
+            : configuredTestSynthesis(profile, currentJob.hostedReadOnlySelected
+              ? currentJob.testEvidence.selectedMutationMode || "none" : "", undefined, environment) };
+        } catch (error) {
+          sendJson(response, 400, { error: error.message });
+          return;
+        }
+      }
       if (body.validationIntent !== undefined && !["scoped", "full", "affected"].includes(body.validationIntent)) {
         sendJson(response, 400, { error: "validationIntent must be scoped, full, or affected." });
         return;
@@ -6706,11 +8617,32 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         currentJob.validationIntent = body.validationIntent;
       }
 
+      if (retarget && (retarget.id !== currentJob.browserTarget || retarget.environment !== currentJob.targetEnvironment)) {
+        try {
+          const candidate = { ...currentJob, browserTarget: retarget.id,
+            targetEnvironment: retarget.environment, testEvidence: retarget.evidence };
+          const refreshed = refreshedStagePolicies(candidate, retarget.profile, retarget.target);
+          Object.assign(currentJob, candidate, refreshed, {
+            browserPolicyHash: retarget.target ? hash(JSON.stringify(retarget.target)) : null
+          });
+          if (currentJob.restartInput) {
+            Object.assign(currentJob.restartInput, { browserTarget: retarget.id, targetEnvironment: retarget.environment });
+          }
+          invalidateBrowserEvidence(currentJob);
+          for (const stage of ["local-stack", "live-test"]) {
+            currentJob.stages[stage] = { status: "pending", message: "Application target changed; earlier evidence is invalid." };
+          }
+        } catch (error) {
+          sendJson(response, 409, { error: error.message });
+          return;
+        }
+      }
       const input = {
         action,
         details,
         createdAt: new Date().toISOString()
       };
+      currentJob.branchSyncIssue = null;
       if (body.sourceEditReviewId !== undefined) {
         currentJob.sourceEditReview = null;
       }
@@ -7102,11 +9034,17 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         ) {
           throw new Error("Content-Type must be application/json");
         }
-        body = await readJsonBody(request);
+        body = await readJsonBody(request, 12 * 1024 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new Error("Restart requires a JSON object.");
+        }
       } catch (error) {
         sendJson(response, 400, { error: error.message });
         return;
       }
+      if (!body.workspaceRecovery) {
+        request.restartBody = body;
+      } else {
       const jobId =
         typeof body.jobId === "string" ? body.jobId.trim() : "";
       const source = retainedJob(jobId);
@@ -7114,10 +9052,19 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         sendJson(response, 404, { error: "retained FixLab job not found" });
         return;
       }
+      if (body.workspaceRecovery && source.jobTarget === "sap") {
+        sendJson(response, 409, { error: "SAP context jobs do not use repository workspace recovery." });
+        return;
+      }
       if (!["passed", "failed", "blocked", "cancelled"].includes(source.status)) {
         sendJson(response, 409, {
           error: "only terminal FixLab jobs can be restarted"
         });
+        return;
+      }
+      if (source.testingSummary?.hasPrivateInputs || source.screenshots?.length || source.screenshotCount ||
+          source.intakeSource !== "manual" || safePersistedSummary(source.request) !== source.request) {
+        sendJson(response, 409, { error: "The complete original intake or private inputs cannot be safely reconstructed. Start a newly reviewed job with the required material." });
         return;
       }
       if (queuedJobs.length >= MAX_QUEUED_JOBS) {
@@ -7202,9 +9149,11 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         queue: publicQueue(queuedJobs),
         held: publicHeld(heldJobs),
         history: dashboardHistory(),
-        workspaceStash
+        workspaceStash,
+        restartedJobId: restartedJob.id
       });
       return;
+      }
     }
 
     if (
@@ -7285,7 +9234,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       return;
     }
 
-    if (request.method === "POST" && requestUrl.pathname === "/api/jobs") {
+    if (request.method === "POST" && ["/api/jobs", "/api/jobs/restart"].includes(requestUrl.pathname)) {
       let shouldQueue =
         Boolean(activeHandle || currentJob?.postValidation) ||
         (!isForwardedJob(currentJob) &&
@@ -7307,10 +9256,41 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         ) {
           throw new Error("Content-Type must be application/json");
         }
-        body = await readJsonBody(request, 12 * 1024 * 1024);
+        body = request.restartBody ?? await readJsonBody(request, 12 * 1024 * 1024);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new Error("Job admission requires a JSON object.");
+        }
       } catch (error) {
         sendJson(response, 400, { error: error.message });
         return;
+      }
+
+      let restartSource = null;
+      if (requestUrl.pathname === "/api/jobs/restart") {
+        restartSource = [currentJob, ...completedJobs, ...persistedJobs].find((job) => job?.id === body?.jobId);
+        if (!restartSource || !["passed", "failed", "blocked", "cancelled"].includes(restartSource.status) ||
+            (restartSource === currentJob && activeHandle)) {
+          sendJson(response, 409, { error: "Select a retained, stopped job before restarting it." });
+          return;
+        }
+        if (restartSource.recoveryError) {
+          sendJson(response, 409, { error: restartSource.recoveryError });
+          return;
+        }
+        if (!restartSource.restartInput &&
+            (restartSource.testingSummary?.hasPrivateInputs || restartSource.screenshots?.length ||
+             restartSource.screenshotCount ||
+             ((restartSource.placement || persistedJobs.includes(restartSource)) && !restartSource.intakeRetained))) {
+          sendJson(response, 409, { error: "The complete original intake or private inputs expired. Start a new job and reattach the required material; an incomplete restart will not run." });
+          return;
+        }
+        body = restartSource.restartInput ? structuredClone(restartSource.restartInput) : Object.fromEntries([
+          "request", "mode", "requestType", "pullRequestStrategy", "runAllUiScenarios",
+          "targetEnvironment", "baseBranch", "browserTarget", "recordPlaywrightVideo", "holdForManualLiveTest",
+          "intakeSource", "workItem", "workItems", "jobTarget", "sapContext",
+          "deferValidation", "skipLiveTests", "useDeployedBackend", "permissionPreflight"
+        ].map((key) => [key, restartSource[key]]));
+        body.testMutationMode = restartSource.restartInput?.testMutationMode ?? restartSource.testEvidence?.selectedMutationMode ?? (restartSource.hostedReadOnlySelected ? "none" : undefined);
       }
 
       const requestText =
@@ -7332,6 +9312,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
         return;
       }
+      const submittedBranchFingerprint = branchReviewFingerprint(body);
       let watcherHandoff = null;
       if (body.watcherHandoff !== undefined) {
         const expectedOrigin = `http://${DASHBOARD_HOST}:${server.address().port}`;
@@ -7465,13 +9446,6 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         return;
       }
       const pullRequestStrategy = body.pullRequestStrategy ?? "common";
-      let selectedModel;
-      try {
-        selectedModel = validateCopilotModel(body.model ?? defaultModel, runtime);
-      } catch (error) {
-        sendJson(response, 400, { error: error.message });
-        return;
-      }
       if (!["common", "per-bug"].includes(pullRequestStrategy)) {
         sendJson(response, 400, {
           error: "pullRequestStrategy must be common or per-bug"
@@ -7498,6 +9472,136 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         return;
       }
       const repositoryProfile = loadRepositoryProfile(resolvedRepository);
+      const jobTarget = body.jobTarget ?? "repository";
+      const sapJob = jobTarget === "sap";
+      let sapContext = null;
+      try {
+        if (!["repository", "sap"].includes(jobTarget)) { throw new Error("jobTarget must be repository or sap."); }
+        if (!sapJob && body.sapContext !== null && body.sapContext !== undefined) {
+          throw new Error("sapContext requires jobTarget sap.");
+        }
+        if (sapJob) {
+          if (!isSapWorkspace(repositoryProfile)) { throw new Error("This workspace is not enabled for SAP jobs."); }
+          if (body.baseBranch || body.branchAction || body.branchPlanId || body.watcherHandoff ||
+              (body.browserTarget && body.browserTarget !== "local") || body.mode === "playwright-only" ||
+              body.routineFileAccess === true) {
+            throw new Error("SAP jobs cannot use branch, hosted browser, watcher, source-write or browser-only options.");
+          }
+          sapContext = normalizeSapContext(body.sapContext ?? {});
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
+      let selectedModel;
+      let modelTaskType = "";
+      const useModelPreference = restartSource?.useModelPreference === true ||
+        (!restartSource && body.useModelPreference === true);
+      try {
+        if (body.useModelPreference !== undefined && typeof body.useModelPreference !== "boolean") {
+          throw new Error("useModelPreference must be a boolean.");
+        }
+        if (restartSource?.useModelPreference === true) {
+          selectedModel = validateCopilotModel(restartSource.model, runtime);
+          modelTaskType = restartSource.modelTaskType ?? "";
+        } else if (useModelPreference) {
+          const options = { requestedModel: body.model, taskType: body.taskType,
+            useModelPreference: true, profile: repositoryProfile, defaultModel,
+            runtime, validateModel: validateCopilotModel };
+          let selected;
+          try { selected = resolveJobModelPreference(options); }
+          catch (error) {
+            if (error.code !== "FIXLAB_MODEL_CATALOG_REQUIRED") { throw error; }
+            const catalog = await authenticatedModelCatalog();
+            if (closing || workspaceHostState.closing ||
+                hash(JSON.stringify(loadRepositoryProfile(resolvedRepository))) !== hash(JSON.stringify(repositoryProfile))) {
+              throw new Error("Repository settings changed during model discovery. Review the job again.");
+            }
+            selected = resolveJobModelPreference({ ...options, catalog });
+          }
+          selectedModel = selected.model;
+          modelTaskType = body.taskType ?? "";
+        } else {
+          selectedModel = validateCopilotModel((restartSource ? restartSource.model || undefined : body.model) ?? defaultModel, runtime);
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: safeRuntimeText(error.message, 1000)
+          ? error.message : "The model preference could not be validated." });
+        return;
+      }
+      let reviewedBranchPlan = null;
+      const sameFolderRestart = Boolean(!sapJob && restartSource && body.mode === "fix-and-validate" &&
+        !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode);
+      if (sameFolderRestart && restartSource.sameFolderBranch?.status !== "confirmed") {
+        sendJson(response, 409, { code: "FIXLAB_BRANCH_REVIEW_REQUIRED",
+          error: "The prior job has no verified same-folder branch receipt. Review its existing branch or PR before restarting." });
+        return;
+      }
+      // These checkouts pin a job to one branch, so separate per-bug branches could never complete.
+      if (!sapJob && pullRequestStrategy === "per-bug" && body.mode === "fix-and-validate" && !assignedWorkspace &&
+          [undefined, "shared"].includes(repositoryProfile.worktreeSetup?.mode) &&
+          extractBugResults(requestText, Array.isArray(body.workItems) ? body.workItems : []).length > 1) {
+        sendJson(response, 400, {
+          error: "Separate pull requests per bug are not available because this checkout keeps each job on one branch. Start one job per bug, or choose one common pull request."
+        });
+        return;
+      }
+      const branchIntent = sapJob ? null : classifySameFolderIntent(body);
+      if (branchIntent === "invalid") {
+        sendJson(response, 400, { error: "branchAction must be new or reuse." });
+        return;
+      }
+      if (!sameFolderRestart && branchIntent === "new" && body.mode === "fix-and-validate" &&
+          !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode && typeof body.baseBranch === "string" &&
+          body.baseBranch) {
+        try {
+          const base = validateBaseBranch(body.baseBranch);
+          const source = inspectSameFolderSource(resolvedRepository);
+          if (source.branch && source.branch !== base) {
+            sendJson(response, 409, { code: "FIXLAB_BRANCH_REVIEW_REQUIRED",
+              error: `The current branch '${source.branch}' differs from the selected base '${base}'. Review a new-branch plan.` });
+            return;
+          }
+        } catch (error) {
+          sendJson(response, 400, { error: error.message });
+          return;
+        }
+      }
+      if (!sameFolderRestart && body.mode === "fix-and-validate" && !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode &&
+          ["reuse", "ambiguous"].includes(branchIntent)) {
+        sendJson(response, 409, { code: "FIXLAB_BRANCH_REVIEW_REQUIRED", error: branchIntent === "reuse"
+          ? "Same-folder reuse requires the separately reviewed shared-worktree workflow; this selection cannot authorize it."
+          : "This request may concern an existing branch or PR. Review whether to create a new branch or use the separately reviewed shared-worktree workflow." });
+        return;
+      }
+      if (!sameFolderRestart && body.mode === "fix-and-validate" && !assignedWorkspace && !repositoryProfile.worktreeSetup?.mode &&
+          branchIntent === "review-new") {
+        const plan = branchPlans.get(body.branchPlanId);
+        const root = realpathSync.native(resolvedRepository);
+        const info = lstatSync(root);
+        if (!plan || body.branchPlanConfirmed !== true || body.branchPlanInstanceId !== sessions.id ||
+            Date.now() - plan.createdAt > 10 * 60 * 1000 || plan.root !== root ||
+            plan.dev !== info.dev || plan.ino !== info.ino ||
+            plan.fingerprint !== submittedBranchFingerprint ||
+            plan.profileRevision !== hash(JSON.stringify(repositoryProfile)) ||
+            JSON.stringify(plan.source) !== JSON.stringify(inspectSameFolderSource(root))) {
+          sendJson(response, 409, { error: "Review and explicitly confirm a current branch plan for this exact job and repository." });
+          return;
+        }
+        branchPlans.delete(plan.id);
+        reviewedBranchPlan = plan;
+      }
+      let baseBranch = "";
+      try {
+        if (reviewedBranchPlan) {
+          baseBranch = reviewedBranchPlan.baseBranch;
+        } else if (body.baseBranch !== undefined && body.baseBranch !== "") {
+          baseBranch = validateBaseBranch(body.baseBranch);
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
       for (const key of ["deferValidation", "skipLiveTests", "useDeployedBackend"]) {
         if (body[key] !== undefined && typeof body[key] !== "boolean") {
           sendJson(response, 400, { error: `${key} must be a boolean` });
@@ -7524,9 +9628,27 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         sendJson(response, 400, { error: error.message });
         return;
       }
+      let testingInput;
+      try {
+        testingInput = normalizeTestingInput(body.testing, resolvedRepository, repositoryProfile);
+        if ((skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) &&
+            (body.mode === "playwright-only" || body.recordPlaywrightVideo || body.holdForManualLiveTest || body.manualLocalhostTest || body.runAllUiScenarios)) {
+          throw new Error("browser-only options require browser automation to be enabled; this dashboard may skip live validation");
+        }
+        if (skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) {
+          if (testingInput.runners.some((runner) => runner.id === testingInput.runnerId && runner.framework === "playwright")) {
+            throw new Error("A browser runner cannot be selected while live validation is skipped.");
+          }
+          testingInput.runners = testingInput.runners.filter((runner) => runner.framework !== "playwright");
+        }
+      } catch (error) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
       const preflightIssues = preflight
         ? preflight({ repository: resolvedRepository, profile: repositoryProfile, mode: body.mode,
-          deferValidation, skipLiveTests, useDeployedBackend })
+          deferValidation, skipLiveTests: skipLiveTests || skipLiveTest || repositoryProfile.browserAutomation?.enabled === false,
+          useDeployedBackend })
         : [];
       if (preflightIssues.length > 0 && body.mode !== "fix-and-validate") {
         sendJson(response, 400, {
@@ -7538,11 +9660,35 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       const allowedEnvironments =
         configuredValidationEnvironments(repositoryProfile);
       let targetEnvironment;
+      let hostedTarget;
+      let browserTargetTexts = [];
       try {
         targetEnvironment = validateTargetEnvironment(
           body.targetEnvironment,
           allowedEnvironments
         );
+        let targetId = body.browserTarget;
+        // The form preselects "local"; an approved site named by the supplied tests still wins over that default.
+        const defaultedLocal = targetId === "local" && body.browserTargetDefaulted === true;
+        if (body.mode === "playwright-only") {
+          const texts = [requestText, testingInput.instructions, ...testingInput.files.map((file) =>
+            file.content ?? readFileSync(resolve(resolvedRepository, file.path), "utf8"))];
+          suppliedBrowserOrigins(texts);
+          if (targetId === undefined || targetId === "" || defaultedLocal) {
+            const matched = matchSuppliedBrowserTarget(repositoryProfile, texts, resolvedRepository);
+            // Keep the texts even without a match so an unapproved site is still rejected below.
+            browserTargetTexts = texts;
+            if (matched || !defaultedLocal) { targetId = matched?.id; }
+            if (matched && !targetEnvironment) { targetEnvironment = matched.environment; }
+          }
+        }
+        if (targetId && targetId !== "local" && !targetEnvironment) {
+          targetEnvironment = configuredBrowserTargets(repositoryProfile, resolvedRepository)[targetId]?.environment ?? "";
+        }
+        hostedTarget = selectedBrowserTarget(repositoryProfile, targetId, targetEnvironment, body.mode, resolvedRepository);
+        if (hostedTarget && (body.holdForManualLiveTest || body.runAllUiScenarios)) {
+          throw new Error("Live-site validation cannot hold a local frontend or run local-only full UI workflows.");
+        }
       } catch (error) {
         sendJson(response, 400, { error: error.message });
         return;
@@ -7585,33 +9731,25 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
       const manualLocalhostUrl =
         repositoryProfile.applications?.frontend?.healthUrl ?? "";
-      let hostedTarget;
       try {
-        let browserTarget = body.browserTarget;
         let requestedUrls = [];
-        if (browserTarget === undefined && body.mode === "playwright-only") {
-          requestedUrls = (requestText.match(/https?:\/\/[^\s<>"']+/gu) ?? []).map(text => {
+        if (browserTargetTexts.length) {
+          requestedUrls = browserTargetTexts.flatMap((text) => text.match(/https?:\/\/[^\s<>"']+/gu) ?? []).map(text => {
             try { return new URL(text.replace(/[),.;]+$/u, "")); }
             catch (error) { if (!(error instanceof TypeError)) { throw error; } return null; }
           }).filter(Boolean);
           if (requestedUrls.some(url => !safeRuntimeText(url.href, 3000))) {
             throw new Error("Hosted browser request URLs must not contain credentials or private authentication data.");
           }
-          const matches = Object.entries(configuredBrowserTargets(repositoryProfile, resolvedRepository)).filter(([, target]) =>
-            requestedUrls.some(url => !url.username && !url.password &&
-              url.origin === new URL(target.url).origin));
-          if (matches.length > 1) { throw new Error("Select one explicit hosted browserTarget."); }
-          if (matches.length === 1) { browserTarget = matches[0][0]; }
-          if (!matches.length && requestedUrls.some(url =>
+          // Work item and repository links (for example the Source line of an imported test case) are not application sites.
+          requestedUrls = requestedUrls.filter(url => url.username || url.password ||
+            !/^(?:dev\.azure\.com|github\.com|[a-z0-9-]+\.visualstudio\.com)$/u.test(url.hostname));
+          if (!hostedTarget && requestedUrls.some(url =>
             !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) {
             throw new Error("The requested hosted URL is not a profile-approved browserTarget. Select an explicit target; localhost fallback is not allowed.");
           }
         }
-        if (browserTarget && browserTarget !== "local" && !targetEnvironment) {
-          targetEnvironment = configuredBrowserTargets(repositoryProfile, resolvedRepository)[browserTarget]?.environment ?? "";
-        }
-        hostedTarget = selectedBrowserTarget(repositoryProfile, browserTarget, targetEnvironment, body.mode, resolvedRepository);
-        if (hostedTarget && body.browserTarget === undefined &&
+        if (hostedTarget && browserTargetTexts.length &&
             requestedUrls.some(url => url.username || url.password || url.origin !== hostedTarget.url)) {
           throw new Error("URL-based hosted validation must name one approved origin without credentials or conflicting targets.");
         }
@@ -7620,7 +9758,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             body.allowPostRequests === true || body.allowDevWrites === true || body.allowPpeWrites === true ||
             body.postWriteApprovalConfirmed === true || body.postBaseApprovalConfirmed === true ||
             body.testMutationMode && body.testMutationMode !== "none")) {
-          throw new Error("Hosted browser validation is read-only and cannot start local applications or request write/interception modes.");
+          throw new Error("Hosted browser validation cannot start local applications or request per-job write/interception modes.");
         }
       } catch (error) {
         sendJson(response, 400, { error: error.message });
@@ -7640,8 +9778,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             repositoryProfile.validation?.liveTestsRequired !== false) {
           targetEnvironment = allowedEnvironments[0];
         }
-        if (stagedLiveValidationGates(repositoryProfile).length && !skipLiveTests && !deferValidation &&
-            !/^dev$/iu.test(body.targetEnvironment?.trim())) {
+        if (stagedLiveValidationGates(repositoryProfile).length && !skipLiveTest && !skipLiveTests && !deferValidation &&
+            (!(restartSource ? restartSource.explicitTargetEnvironment === true : Boolean(body.targetEnvironment?.trim())) ||
+             !/^dev$/iu.test(body.targetEnvironment?.trim()))) {
           throw new Error("Staged synthetic and business-write validation requires selecting DEV before starting the job.");
         }
         if (body.allowDevWrites === true && targetEnvironment.toLowerCase() !== "dev") {
@@ -7658,9 +9797,12 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
             repositoryProfile.browserAutomation.mode !== "api") {
           throw new Error("Production database approval does not authorize portal UI jobs; use an API-only profile.");
         }
-        testEvidence = configuredTestSynthesis(repositoryProfile,
-          hostedTarget ? "none" : body.testMutationMode === undefined ? "" : body.testMutationMode,
-          allowPostRequests, targetEnvironment);
+        if (!skipLiveTest) { targetEnvironment = issuePlanEnvironment(repositoryProfile, targetEnvironment); }
+        testEvidence = hostedTarget
+          ? hostedTestEvidence(repositoryProfile, hostedTarget, targetEnvironment, body.testMutationMode === "none")
+          : configuredTestSynthesis(repositoryProfile, body.testMutationMode === undefined ? "" : body.testMutationMode,
+            allowPostRequests, targetEnvironment);
+        if (skipLiveTest) { testEvidence = { ...testEvidence, enabled: false, requireScenarioEvidence: false }; }
         if (testEvidence.productionDatabaseReadOnly && targetEnvironment && targetEnvironment !== "local") {
           throw new Error("The production database read-only exception permits only the local API environment.");
         }
@@ -7744,7 +9886,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
 
       const readiness = inspectRepository(resolvedRepository, {
-        browserTarget: hostedTarget?.id, targetEnvironment, mode: body.mode
+        browserTarget: hostedTarget?.id, targetEnvironment, mode: body.mode, skipLiveTest
       });
       if (!readiness.repositoryReady || !repositoryReadyForJob(readiness, {
             mode: body.mode, workflow, deferValidation, manualLocalhostTest,
@@ -7754,7 +9896,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         return;
       }
 
-      const jobId = randomUUID();
+      const jobId = reviewedBranchPlan?.jobId ?? randomUUID();
       let postWriteApproval = null;
       try {
         if (body.allowDevWrites === true) {
@@ -7772,20 +9914,14 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       }
       shouldQueue =
         Boolean(activeHandle || currentJob?.postValidation) ||
-        (!isForwardedJob(currentJob) && ["running", "blocked", "failed"].includes(currentJob?.status)) ||
+        (!isForwardedJob(currentJob) && currentJob !== restartSource &&
+          ["running", "holding", "stopping", "blocked", "failed"].includes(currentJob?.status)) ||
         queuedJobs.length > 0;
       if (shouldQueue && queuedJobs.length >= MAX_QUEUED_JOBS) {
         sendJson(response, 409, {
           error: `the FixLab queue already contains ${MAX_QUEUED_JOBS} jobs`
         });
         return;
-      }
-      if (!shouldQueue && currentJob?.artifactDirectory && !currentJob.workspace) {
-        removeArtifactDirectory(currentJob.artifactDirectory);
-        artifactDirectories.delete(currentJob.artifactDirectory);
-      }
-      if (!shouldQueue) {
-        archiveJob(currentJob);
       }
       if (body.routineFileAccess !== undefined && typeof body.routineFileAccess !== "boolean") {
         sendJson(response, 400, { error: "routineFileAccess must be an explicit boolean consent." });
@@ -7800,7 +9936,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         storedScreenshots = storeScreenshots({
           repository: resolvedRepository,
           jobId,
-          screenshots: body.screenshots ?? []
+          screenshots: body.screenshots ?? [],
+          createDirectory: true
         });
       } catch (error) {
         sendJson(response, 400, { error: error.message });
@@ -7812,9 +9949,10 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
 
       const job = {
         id: jobId,
+        restartedFrom: restartSource?.id ?? null,
         createdAt: new Date().toISOString(),
         validationProfileRevision: hash(JSON.stringify(repositoryProfile)),
-        explicitTargetEnvironment: Boolean(body.targetEnvironment?.trim()),
+        explicitTargetEnvironment: restartSource ? restartSource.explicitTargetEnvironment === true : Boolean(body.targetEnvironment?.trim()),
         request: requestText,
         requestType,
         validationIntent,
@@ -7831,12 +9969,20 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         inputTokenLimit,
         budgetExceeded: false,
         model: selectedModel,
+        useModelPreference,
+        modelTaskType,
         runtime,
         pullRequestStrategy,
         runAllUiScenarios,
+        skipLiveTest,
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false,
         targetEnvironment,
         browserTarget: hostedTarget?.id ?? "",
-        prestartFrontend: prestartFrontend && !skipLiveTests,
+        jobTarget,
+        sapContext,
+        browserPolicyHash: hostedTarget ? hash(JSON.stringify(hostedTarget)) : null,
+        hostedReadOnlySelected: ["none", "intercepted"].includes(body.testMutationMode),
+        prestartFrontend: prestartFrontend && !skipLiveTests && !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false,
         recordPlaywrightVideo,
         manualLocalhostTest,
         manualLocalhostUrl,
@@ -7846,6 +9992,11 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         manualLocalhostResult: null,
         testEvidence,
         branchNaming,
+        baseBranch,
+        branchAction: branchIntent === "review-new" ? "reviewed-new" : branchIntent === "new" ? "automatic-new" : null,
+        reviewedRemoteDefault: reviewedBranchPlan?.remoteDefault === true,
+        reviewedSource: reviewedBranchPlan?.source ?? null,
+        sameFolderBranch: sameFolderRestart ? structuredClone(restartSource.sameFolderBranch) : null,
         intakeSource,
         workItem,
         workItems,
@@ -7862,6 +10013,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         inputs: [],
         pendingInputs: [],
         usage: {
+          reported: false,
           inputTokens: 0,
           cachedInputTokens: 0,
           cacheWriteTokens: 0,
@@ -7871,7 +10023,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         stages: Object.fromEntries(
           FIXLAB_STAGES.map((stage) => [
             stage,
-            { status: "pending", message: "" }
+            (skipLiveTest || repositoryProfile.browserAutomation?.enabled === false) && ["local-stack", "live-test"].includes(stage)
+              ? { status: "skipped", message: "Live validation skipped by dashboard setting; live application behavior is unverified." }
+              : { status: "pending", message: "" }
           ])
         ),
         bugs: extractBugResults(requestText, workItems),
@@ -7879,7 +10033,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         logs: [],
         droppedLogs: 0,
         nextLogIndex: 0,
-        cacheContext: createCacheContext(resolvedRepository),
+        cacheContext: createCacheContext(resolvedRepository, stateNamespace),
         partial: { stdout: "", stderr: "" }
       };
       job.holdRequested = false;
@@ -7898,8 +10052,10 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         });
       }
       job.resumeSession = false;
-      job.initialPrompt = buildJobPrompt({
+      const promptOptions = {
         request: requestText,
+        jobTarget,
+        sapContext,
         workflow,
         mode: body.mode,
         deferValidation,
@@ -7910,20 +10066,66 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         pullRequestStrategy,
         runAllUiScenarios,
         targetEnvironment,
+        browserTarget: hostedTarget,
         recordPlaywrightVideo,
         manualLocalhostTest,
         manualLocalhostUrl,
         testEvidence,
         branchNaming,
+        baseBranch,
         intakeSource,
         workItem,
         workItems,
         screenshotPaths: storedScreenshots.files.map((file) => file.path),
-        cacheSummary: loadCacheSummary(job.cacheContext)
+        cacheSummary: loadCacheSummary(job.cacheContext, job),
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false
+      };
+      let stageInputs;
+      try {
+        stageInputs = storeJobStageInputs(storedScreenshots.directory, testingInput, promptOptions);
+      } catch (error) {
+        removeArtifactDirectory(storedScreenshots.directory);
+        artifactDirectories.delete(storedScreenshots.directory);
+        sendJson(response, 400, { error: `Cannot prepare stage inputs: ${error.message}` });
+        return;
+      }
+      job.testingSummary = {
+        fileCount: stageInputs.fileCount,
+        runnerId: stageInputs.runnerId,
+        hasPrivateInputs: Boolean(testingInput.review || testingInput.instructions || testingInput.files.length || testingInput.runnerId)
+      };
+      job.stageInputs = stageInputs;
+      job.restartInput = {
+        request: requestText, mode: body.mode, requestType, pullRequestStrategy,
+        runAllUiScenarios, targetEnvironment, baseBranch, branchAction: body.branchAction, browserTarget: hostedTarget?.id ?? "local",
+        deferValidation, skipLiveTests, useDeployedBackend, permissionPreflight: body.permissionPreflight === true,
+        jobTarget, sapContext, testMutationMode: body.testMutationMode,
+        recordPlaywrightVideo, holdForManualLiveTest: manualLocalhostTest, intakeSource, workItem, workItems,
+        screenshots: structuredClone(body.screenshots ?? []),
+        testing: {
+          review: testingInput.review, instructions: testingInput.instructions,
+          runnerId: testingInput.runnerId, files: structuredClone(testingInput.files)
+        }
+      };
+      job.initialPrompt = buildJobPrompt({
+        ...promptOptions, stageInputs,
+        browserEnabled: !skipLiveTest && repositoryProfile.browserAutomation?.enabled !== false
       });
+      job.promptBytes = Buffer.byteLength(job.initialPrompt);
       job.pendingPrompt = job.initialPrompt;
+      const retiringJob = restartSource === currentJob || !shouldQueue ? currentJob : null;
+      if (retiringJob) {
+        if (!tryRetireJob(retiringJob)) {
+          try {
+            removeArtifactDirectory(job.artifactDirectory);
+            artifactDirectories.delete(job.artifactDirectory);
+          } catch (error) { recordLifecycleFailure(retiringJob, error); }
+          sendJson(response, 500, { error: retiringJob.error });
+          return;
+        }
+        currentJob = null;
+      }
       recordJobMetric(job);
-
       if (shouldQueue) {
         queuedJobs.push(job);
         await startNextJob();
@@ -7939,7 +10141,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         }
       }
 
+      persistDashboardState();
       sendJson(response, 202, {
+        restartedJobId: restartSource ? job.id : null,
         job: publicJob(shouldQueue ? currentJob : job),
         queued: shouldQueue,
         queuedJob: shouldQueue ? publicQueue([job])[0] : null,
@@ -7985,7 +10189,9 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       const job = [
         currentJob,
         ...queuedJobs,
-        ...completedJobs
+        ...heldJobs,
+        ...completedJobs,
+        ...persistedJobs
       ].find((entry) => entry?.id === jobId);
       if (!jobId || !job) {
         sendJson(response, 404, {
@@ -7996,16 +10202,19 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       let artifacts;
       try {
         artifacts = listPlaywrightArtifacts(resolvedRepository, {
-          since: job.startedAt ?? job.createdAt
+          jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+          windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
         });
       } catch (error) {
         sendJson(response, 400, { error: error.message });
         return;
       }
       playwrightArtifacts.clear();
-      for (const artifact of artifacts) {
-        playwrightArtifacts.set(artifact.id, artifact);
-      }
+      artifacts = artifacts.map((artifact) => {
+        const id = createHash("sha256").update(JSON.stringify([job.id, job.browserAttempt ?? 0, artifact.id])).digest("hex").slice(0, 24);
+        playwrightArtifacts.set(id, { ...artifact, jobId: job.id, browserAttempt: job.browserAttempt ?? 0 });
+        return { ...artifact, id };
+      });
       sendJson(response, 200, {
         artifacts: artifacts.map(
           ({ id, name, relativePath, bytes, updatedAt, kind, mimeType }) => ({
@@ -8027,7 +10236,21 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       /^\/api\/playwright\/artifacts\/([a-f0-9]{24})$/
     );
     if (request.method === "GET" && artifactMatch) {
-      const artifact = playwrightArtifacts.get(artifactMatch[1]);
+      let artifact = playwrightArtifacts.get(artifactMatch[1]);
+      if (artifact) {
+        const job = [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs, ...persistedJobs]
+          .find((entry) => entry?.id === artifact.jobId);
+        try {
+          artifact = job && (job.browserAttempt ?? 0) === artifact.browserAttempt
+            ? listPlaywrightArtifacts(resolvedRepository, {
+              jobId: job.id, artifactDirectory: job.artifactDirectory, since: job.browserEvidenceSince ?? job.startedAt ?? job.createdAt,
+              windows: artifactCaptureWindows(job, job === currentJob && Boolean(activeHandle))
+            }).find((entry) => entry.id === artifact.id)
+            : null;
+        } catch {
+          artifact = null;
+        }
+      }
       if (!artifact || !existsSync(artifact.path)) {
         sendJson(response, 404, { error: "Playwright artifact not found" });
         return;
@@ -8277,7 +10500,8 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         ...playwrightAuthenticationStatus(
           resolvedRepository,
           playwrightConnection,
-          currentJob
+          currentJob,
+          selection
         ),
         started: true
       });
@@ -8377,7 +10601,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         job.toolApprovalMode = "ask";
         job.postWriteApproval = null;
       }
-      job.cacheContext = createCacheContext(resolvedRepository);
+      job.cacheContext = createCacheContext(resolvedRepository, stateNamespace);
       job.validationBaseline ??= assignedWorkspace.baseCommit;
       job.validationHistory = job.validationSession?.executedGates() ?? job.validationHistory;
       delete job.validationSession;
@@ -8425,6 +10649,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         await new Promise((resolveClose) => server.close(resolveClose));
         throw error;
       }
+      if (rememberWorkspaceOnListen) { workspaceRegistry?.remember(resolvedRepository); }
       await startNextJob();
       return {
         host: DASHBOARD_HOST,
@@ -8433,6 +10658,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
       };
     },
     async close() {
+      shuttingDown = true;
       closing = true;
       testingShutdown.abort();
       setupShutdown.abort();
@@ -8484,20 +10710,21 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         frontendConnection.handle = null;
       });
       await attempt(() => releaseLocalTesting());
+      const retainedDirectories = new Set();
+      for (const job of [currentJob, ...queuedJobs, ...heldJobs, ...completedJobs].filter(Boolean)) {
+        await attempt(() => {
+          try { preserveJobEvidence(job); }
+          catch (error) {
+            if (job.artifactDirectory) { retainedDirectories.add(job.artifactDirectory); }
+            throw error;
+          }
+        });
+      }
       for (const directory of artifactDirectories) {
-        await attempt(() => removeArtifactDirectory(directory));
+        if (!retainedDirectories.has(directory)) { await attempt(() => removeArtifactDirectory(directory)); }
       }
       artifactDirectories.clear();
-      await attempt(async () => {
-        server.closeIdleConnections?.();
-        await new Promise((resolveClose, reject) => {
-          if (!server.listening) {
-            resolveClose();
-            return;
-          }
-          server.close((error) => (error ? reject(error) : resolveClose()));
-        });
-      });
+      await attempt(() => closeServer(server));
       await attempt(() => sessions.unregister());
       if (failures.length) {
         throw new AggregateError(failures, "FixLab shutdown could not complete every owned cleanup step");

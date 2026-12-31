@@ -414,6 +414,7 @@ export function validateRuntimeUsage(value, previous = {}) {
   if (usage.cachedInputTokens > usage.inputTokens) {
     throw new Error("Copilot cached input cannot exceed total structured input.");
   }
+  usage.reported = true;
   usage.cacheReusePercent = usage.inputTokens > 0
     ? usage.cachedInputTokens / usage.inputTokens * 100 : 0;
   return usage;

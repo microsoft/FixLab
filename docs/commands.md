@@ -220,6 +220,12 @@ are new runner proof. Missing facts stay unverified; the view does not infer
 them from a passed status or parse raw logs. For an AI-written
 handoff with richer context, use the optional prompt in its original conversation.
 
+In **Jobs**, **View report** opens the summary and its Word report download.
+Select **Open details** for a job to download its recorded Word summary.
+Missing information is marked for review.
+These local downloads do not run tests or publish ADO records. Historical
+logs may be unavailable.
+
 ## Executor-backed dashboard checks
 
 `fixlab gate --port <port> --job <id> --gate <id> --repository <worktree>`
@@ -228,8 +234,9 @@ executor. The dashboard supplies this command with the correct job and port.
 It returns a nonzero exit code for failed, cancelled, timed-out, or stale
 validation. It does not accept arbitrary commands or an arbitrary repository.
 The repository must be the checkout selected when starting that dashboard.
-The dashboard automatically provisions and assigns owned checkouts for
-explicitly isolated editing jobs or detached checkouts outside shared mode.
+The default is the existing working folder. The dashboard provisions and
+assigns owned checkouts for explicitly isolated editing jobs; it does not
+silently create a worktree.
 Continue the same job through its assigned dashboard; an arbitrary sibling
 cannot substitute evidence for that checkout.
 
@@ -271,7 +278,9 @@ checks do not intercept all agent tools or enforce external PR permissions.
 Set the optional boolean `requiresLiveIntegration: true` for other commands
 that genuinely require live services, such as backend health/Key Vault checks.
 Use `requiresLiveIntegration: false` to retain a live-stage offline check as
-draft-blocking. Local builds, type-checks and unit tests remain local gates;
+draft-blocking. When live tests are skipped, explicitly offline `local-stack`
+and `live-test` gates remain required and runnable. Local builds, type-checks
+and unit tests remain local gates;
 do not relabel them to bypass failures. This classification affects only
 eligible draft publication: all applicable gates keep their outcomes and
 remain required for full validation. Missing or stale local evidence blocks
@@ -489,6 +498,101 @@ smallest allowed component, reproduces the defect, traces React or .NET data
 flow, makes a surgical fix, adds focused regression coverage, runs configured
 validation, and reports evidence for developer review.
 
+## Repository testing runners
+
+```shell
+fixlab test [repository] --runner <id> [--test-file <relative-path>] [--yes]
+fixlab run [repository] --review-file review.md --test-instructions-file scenarios.md --test-file tests/example.test.js -- "Validate the change"
+```
+
+`fixlab test` plans by default. After inspecting the configured command and
+scripts, use `--yes` to execute without an AI session, dependency installation,
+or shell expansion. `--test-file` is repeatable up to five files and appends
+repository-relative selections to the runner arguments. A selected runner must
+exist in the profile's `testing.runners`; configure an executable, argument array,
+working directory, framework, and discovery patterns. Results include runner
+identity, exit code, timing, and passed/failed/timed-out status. Missing
+executables and nonzero exits fail explicitly.
+
+`fixlab run` also accepts `--runner <id>`. Review and testing instruction files
+are loaded at their relevant stages instead of being embedded in intake.
+Instruction files are limited to 4,000 characters; scripts and fixtures to
+64 KiB each. All paths must remain inside the repository after resolving links.
+Use only non-sensitive inputs and synthetic fixtures.
+
+Any language with a command-line test tool can be configured. Use framework
+`command` when there is no specific type. `fixlab init` and dashboard setup
+suggest commands for npm, .NET, pytest, Maven, Gradle, Go, Cargo and CTest
+projects. Suggestions are not run, verified or saved: review one and add it to
+`testing.runners` yourself. The tools themselves must already be installed.
+Live browser and API validation is separate; it runs through Playwright against a
+running application.
+
+For Python-only repositories, adapt
+[the pytest example](../examples/python-repository-profile.json), install the
+repository's normal Python/pytest dependencies, and run
+`fixlab test --runner python --yes`. Explicitly disabled browser automation
+does not require React, .NET, frontend startup, or Playwright. Existing profiles
+without `testing.runners` retain their current workflow.
+
+## ADO test specifications (optional)
+
+In the dashboard, expand **Test instructions and reusable files** and enter an
+**ADO test-case ID or test-suite link**. Use **Read ADO test cases** to preview
+the case titles and deselect unrelated cases. If a source is provided but has
+not been read, submitting the job reads it first; a failed read blocks
+submission rather than silently omitting the specification. **Clear ADO cases**
+removes the optional source.
+
+Supported sources are numeric Test Case IDs using the profile's existing ADO
+organization/project, work-item links, and `_testPlans/define` or
+`_testPlans/execute` links containing both `planId` and `suiteId`. Both
+`https://dev.azure.com/{organization}/{project}/...` and
+`https://{organization}.visualstudio.com/{project}/...` are supported.
+Whole-plan links without a suite are not supported. **Include child suites**
+is enabled by default; disable it for only directly assigned cases.
+
+The existing Azure CLI authentication is reused, subject to your ADO test and
+work-item read permissions. No PAT, separate connector installation, or AI
+session is needed to read specifications. Imports preserve step actions,
+expected results, shared steps, inline parameters and referenced Shared
+Parameter data. Shared parameter definitions are included once, only when
+needed by selected cases. A suite's name never changes the job's execution
+environment or grants business-write permission.
+
+Imports are limited to 20 unique cases and one combined 64 KiB Markdown test
+file. The combined file counts toward the five supplied-file/reference limit.
+Pagination is bounded to ten pages; shared-step nesting is bounded to three
+references, with at most 20 shared-step and 20 shared-parameter definitions and
+500 expanded steps. Large suites require a smaller child suite or individual
+case; data is never silently truncated. Unsupported or inaccessible references
+fail explicitly. Cases without structured steps display a warning.
+
+Only selected specifications are attached as private testing-stage input, not
+bug intake or durable job history/cache. Resubmit private inputs after a
+dashboard restart. Reading cases never runs tests, downloads attachments,
+changes a case, or publishes execution results to Azure Test Plans.
+
+## Local frontend or live application
+
+In **Settings → Live-test setup**, discover local application and Playwright
+settings without running them. Select suggestions to fill empty fields, then
+review and save them explicitly. Discovery does not create authentication
+state or grant access. Use **Connections** for interactive sign-in when
+required; a timeout remains a blocker, not a pass.
+
+Live-site runs cannot prove unpublished changes. Business writes remain
+subject to the applicable reviewed scope and repository-owned guards.
+
+**Settings → Live-test access** saves DEV/SIT/UAT target URLs and reviewed
+update scopes. Saving a write-enabled scope requires confirmation. Eligible
+hosted browser-only jobs use the configured HTTPS API bases and POST/PUT/PATCH
+methods without a repeat per-job grant; these settings do not allow production
+or DELETE. Explicit read-only selections and other safety requirements remain
+in effect.
+FixLab guides execution with the saved scope but does not enforce network
+origin or method restrictions. Repository helpers must enforce them.
+
 ## MCP server
 
 FixLab ships a repository-local stdio MCP server:
@@ -585,7 +689,7 @@ approves an action or passes a validation gate. See
 ## Local dashboard command
 
 ```text
-fixlab dashboard [repository] [--port <number>] [--open|--no-open] [--keep-awake-minutes <minutes>] [--stop]
+fixlab dashboard [repository] [--port <number>] [--open|--no-open] [--keep-awake-minutes <minutes>] [--state-namespace <id>] [--stop]
 ```
 
 The command starts the packaged local UI on `127.0.0.1:4317` by default without
@@ -593,6 +697,23 @@ opening the browser. Open the printed URL manually, request `open dashboard`
 in chat, or explicitly supply `--open`. `--no-open` remains supported.
 Onboarding and reconnecting do not automatically open browser tabs.
 The dashboard does not run during installation or `fixlab init`.
+
+To start a loopback setup-only host without selecting a repository first:
+
+```text
+fixlab dashboard --no-repository [--port <number>] [--open|--no-open] [--runtime <agency|copilot>] [--model <model>]
+```
+
+Select and explicitly confirm an existing configured Git workspace before
+working with a repository dashboard. The saved-workspace picker can fill the
+path from a local catalog of configured repository roots; selection alone does
+not open one or prove review or permissions. Paths are revalidated on listing
+and opening. The host does not initialize repositories, run jobs, or configure
+providers or models. It reuses a verified existing dashboard or starts an owned child.
+Ctrl+C closes the host and its owned child dashboards, not unrelated owners.
+Do not combine `--no-repository` with a repository path, `--stop`, `--prepare`,
+`--yes`, `--state-namespace`, `--skip-live-test`, `--diagnostics`, or
+`--keep-awake-minutes`.
 
 ### Per-run request interception
 
@@ -834,6 +955,13 @@ to its separate browser review instead of suggesting an ineffective retry.
 The UI starts one selected-runtime job at a time
 and displays the intake, diagnosis, reproduce, fix, review, local-stack,
 live-test, and pull-request stages with polled logs.
+
+Use `--state-namespace test-automatation` when evaluating a side-by-side build.
+It isolates history, metrics and cache under
+`.git/fixlab/namespaces/test-automatation` without reading or rewriting the
+default build's records. Namespaces accept lowercase identifiers only.
+This isolates dashboard state, not repository execution or business access;
+never run competing jobs in the same checkout.
 
 For opt-in local diagnostic ZIPs, start the Copilot dashboard with:
 

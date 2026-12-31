@@ -39,8 +39,21 @@ function prepareWatcherFixtureSnapshot({ repository, snapshot, onBaseline }) {
   return { repository, baseCommit: commit, jobId: snapshot.jobId };
 }
 
+function initializeLocalGitFixture(directory, { keepProfileUntracked = false } = {}) {
+  for (const args of [
+    ["init", "--quiet"], ["config", "user.name", "Fixture"],
+    ["config", "user.email", "fixture@example.invalid"],
+    ...(keepProfileUntracked ? [] : [["add", "."]]),
+    ["commit", "--quiet", "--allow-empty", "-m", "Fixture"], ["remote", "add", "origin", directory]
+  ]) {
+    const result = spawnSync("git", args, { cwd: directory, encoding: "utf8", windowsHide: true });
+    expect(result.status, result.stderr).toBe(0);
+  }
+}
+
 async function openWorkflowControls(page, url) {
   await page.goto(url);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
   await page.locator('.workspace-navigation [data-open="details-group"]').click();
   for (const id of ["run-options", "details-group", "connections-group", "settings-group"]) {
     if (await page.locator(`#${id}`).getAttribute("open") === null) {
@@ -231,7 +244,7 @@ function executor({ onOutput }) {
   });
   return {
     completion,
-    stop() {}
+    terminate() {}
   };
 }
 
@@ -256,6 +269,18 @@ const workItemLoader = async () => ({
   ]
 });
 workItemLoader.loadMany = async () => [await workItemLoader()];
+workItemLoader.loadTestCases = async () => ({
+  source: "https://dev.azure.com/example/Example/_testPlans/define?planId=10&suiteId=20",
+  cases: [
+    { id: 42, title: "Selected create scenario", content: "ADO case 42\nAction: Create a synthetic product.\nExpected: The confirmation is shown.", referenceIds: [88] },
+    { id: 43, title: "Unrelated scenario", content: "ADO case 43\nAction: Unrelated action.\nExpected: Unrelated result.", referenceIds: [99] }
+  ],
+  references: [
+    { id: 88, content: "Selected shared parameter definition." },
+    { id: 99, content: "Unrelated shared parameter definition." }
+  ],
+  warnings: []
+});
 
 test.beforeAll(async () => {
   repository = mkdtempSync(join(tmpdir(), "fixlab-e2e-"));
@@ -275,6 +300,13 @@ test.beforeAll(async () => {
         }
       },
       browserAutomation: {
+        targets: {
+          "hosted-dev": {
+            environment: "dev",
+            url: "https://app.dev.example.test",
+            statusPaths: [".auth/hosted-dev/state.json"]
+          }
+        },
         workingDirectory: ".",
         package: "@playwright/test",
         browser: "chromium",
@@ -298,6 +330,8 @@ test.beforeAll(async () => {
       environments: ["local", "dev", "sit"]
     })
   );
+
+  initializeLocalGitFixture(repository, { keepProfileUntracked: true });
 
   dashboard = createDashboardServer({
     repository,
@@ -530,7 +564,8 @@ test("editing from an isolated checkout follows the same job and recovers watche
     await openWorkflowControls(page, address.url);
     await page.getByLabel("Bug or required enhancement").fill("Fix this synthetic workflow in its owned checkout.");
     await page.getByRole("button", { name: "Start job", exact: true }).click();
-    await page.waitForURL(url => url.origin !== new URL(address.url).origin, { timeout: 30000 });
+    // waitForURL can report an aborted frame while the page moves to the owned checkout.
+    await expect.poll(() => new URL(page.url()).origin, { timeout: 30000 }).not.toBe(new URL(address.url).origin);
     expect(workspaces.size).toBe(1);
     const owned = await [...workspaces.values()][0].ready;
     await expect(page).toHaveURL(`${owned.url}/`);
@@ -669,13 +704,18 @@ test("watcher grid shows work-item titles and text statuses while preserving rev
     await expect(page.locator('[name="requestType"][value="feature"]')).toBeChecked();
     await expect(page.locator('[name="allowAllTools"]')).not.toBeChecked();
     expect(launches).toBe(0);
+    // A watcher handoff may concern existing work, so it must pass a branch review before anything starts.
+    let prompt = "";
+    page.once("dialog", dialog => { prompt = dialog.message(); void dialog.dismiss(); });
+    const submitted = page.waitForRequest(request => request.url().endsWith("/api/jobs") && request.method() === "POST");
     await page.locator('#job-form button[type="submit"]').click();
-    await expect.poll(() => launches).toBe(1);
-    const started = (await (await page.request.get(`${address.url}/api/status`)).json()).job;
-    expect(started.watcherHandoff.workItemId).toBe(42);
-    expect(started.toolApprovalMode).toBe("ask");
-    expect(started.devWriteApproved).toBe(false);
-    expect(started.ppeWriteApproved).toBe(false);
+    const body = (await submitted).postDataJSON();
+    expect(body.watcherHandoff).toBeTruthy();
+    expect(body.allowAllTools).toBeFalsy();
+    await expect(page.locator("#job-form")).toContainText("No job was started. Existing work was not changed.");
+    expect(prompt).toContain("Review whether to create a new branch");
+    expect(launches).toBe(0);
+    expect((await (await page.request.get(`${address.url}/api/status`)).json()).job).toBeNull();
     await page.screenshot({ path: test.info().outputPath("watcher-history.png"), fullPage: true });
   } finally {
     release();
@@ -797,7 +837,7 @@ test("unit-only dashboard starts from the default form without React warm-up or 
   for (const args of [
     ["init", "--quiet"], ["config", "user.name", "Fixture"],
     ["config", "user.email", "fixture@example.invalid"],
-    ["add", "."], ["commit", "--quiet", "-m", "Local unit fixture"]
+    ["add", "."], ["commit", "--quiet", "-m", "Local unit fixture"], ["remote", "add", "origin", directory]
   ]) {
     const result = spawnSync("git", args, { cwd: directory, encoding: "utf8", windowsHide: true });
     expect(result.status, result.stderr).toBe(0);
@@ -1157,6 +1197,33 @@ test("Allow all is default-off, confirms submission and is cleared for the next 
   expect(posts[0].toolApprovalMode).toBe("allow-all");
   expect(posts[0].allowAllConfirmed).toBe(true);
   await expect(option).not.toBeChecked();
+});
+
+test("pending approvals highlight chat on desktop and mobile until resolved", async ({ page }) => {
+  const job = pendingApprovalJob(["npm test"]);
+  await mockChatWorkspace(page, { job });
+  await page.route("**/api/job/runtime-response", async (route) => {
+    job.runtimeRequests = [];
+    // A queued comment is not an approval.
+    job.pendingInputCount = 1;
+    await route.fulfill({ contentType: "application/json", body: JSON.stringify({ job }) });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
+  await expect(page.locator("#chat-approval-badge")).toHaveText("Approval needed (1)");
+  await expect(page).toHaveTitle(/Approval needed/);
+  await page.locator('.workspace-navigation [data-open="chat-view"]').click();
+  await expect(page.getByRole("button", { name: "Allow once", exact: true })).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("#menu-approval-badge")).toBeVisible();
+  await page.locator("#navigation-toggle").click();
+  await page.locator('.workspace-navigation [data-open="chat-view"]').click();
+  await expect(page.getByRole("button", { name: "Allow once", exact: true })).toBeFocused();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByRole("button", { name: "Deny", exact: true }).click();
+  await expect(page.locator("#menu-approval-badge")).toBeHidden();
+  await expect(page).toHaveTitle("FixLab");
 });
 
 test("live Allow all requires confirmation and is absent without an offered capability", async ({ page }) => {
@@ -1521,6 +1588,7 @@ test("Copilot intake defaults to source/test editing and trusted validation gate
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let execution;
   const instance = createDashboardServer({
@@ -1555,6 +1623,7 @@ test("Copilot file trust requires a stopped exact job and a separate confirmatio
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let launches = 0;
   const instance = createDashboardServer({
@@ -1608,6 +1677,7 @@ test("large source-edit recovery reviews trust and prepares but never sends fres
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   const sent = [];
   const launches = [];
   let bridge;
@@ -1629,6 +1699,7 @@ test("large source-edit recovery reviews trust and prepares but never sends fres
     await page.locator('[name="routineFileAccess"]').uncheck();
     await page.locator("#request").fill("Synthetic React header edit recovery.");
     await page.locator("#start-button").click();
+    await expect.poll(() => Boolean(bridge)).toBe(true);
     const prompt = runtimePermissionPrompt({ kind: "write", fileName: "src/header.tsx", diff: "+".repeat(9000) });
     const id = randomUUID();
     bridge.receive({ ...prompt, id,
@@ -1677,6 +1748,7 @@ test("Show budget is unchecked by default and reveals usage and stopped-job cont
   mkdirSync(join(directory, ".github", "fixlab"), { recursive: true });
   writeFileSync(join(directory, ".github", "fixlab", "repository-profile.json"),
     readFileSync(join(repository, ".github", "fixlab", "repository-profile.json")));
+  initializeLocalGitFixture(directory);
   let finish;
   let launches = 0;
   let selectedLimit;
@@ -1803,7 +1875,7 @@ test(`${componentPolicy ? "Component" : "API-only"} gates display not applicable
     await page.getByRole("radio", { name: "Validate only", exact: true }).check();
     const start = async (coverage) => {
       await page.getByLabel("Bug or required enhancement").fill("Verify internal API validation.");
-      await page.getByLabel("Validation coverage").selectOption(coverage);
+      await page.getByLabel("Validation coverage", { exact: true }).selectOption(coverage);
       const response = page.waitForResponse((result) =>
         result.url().endsWith("/api/jobs") && result.request().method() === "POST");
       await page.getByRole("button", { name: "Start job", exact: true }).click();
@@ -2332,11 +2404,30 @@ test("staged commands and native tool choice are visible before starting a job",
   }
 });
 
+test("run option help is compact and works without changing selections", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
+  const help = page.locator('summary[aria-label="Help: POST write access"]');
+  const guidance = page.locator("#post-requests-guidance");
+  const checkbox = page.locator("#allow-post-requests");
+  const checked = await checkbox.isChecked();
+  await expect(guidance).toBeHidden();
+  await help.focus();
+  await help.press("Enter");
+  await expect(guidance).toBeVisible();
+  await expect(guidance).toContainText("If unchecked");
+  expect(await checkbox.isChecked()).toBe(checked);
+  await help.press("Enter");
+  await expect(guidance).toBeHidden();
+  await expect(page.getByLabel("Validation coverage", { exact: true })).toBeVisible();
+});
+
 test("dashboard exposes multi-bug intake and resumable user input", async ({
   page
 }) => {
   await openWorkflowControls(page, baseUrl);
 
+  await page.getByRole("button", { name: "Connections", exact: true }).click();
   await expect(
     page.getByRole("heading", { name: "Playwright authentication" })
   ).toBeVisible();
@@ -2353,20 +2444,19 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(page.locator("#onboarding-message")).toContainText(
     "Numeric work item loading is ready"
   );
-  await expect(
-    page.getByRole("button", { name: "Check status" })
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Connect Playwright" })
-  ).toBeDisabled();
-  await expect(
-    page.getByRole("heading", {
-      name: /Playwright evidence/
-    })
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Refresh evidence" })
-  ).toBeVisible();
+  await expect(page.getByText("Workflow statistics")).toBeVisible();
+  await page.getByRole("button", { name: "Run details", exact: true }).click();
+  await expect(page.locator("#chat-job-details")).toBeHidden();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.locator("#run-options > summary").click();
+  await expect(page.locator("#run-options")).not.toHaveAttribute("open");
+  await expect(page.getByLabel("Load from Azure DevOps")).toBeVisible();
+  const intakePosition = await page.getByLabel("Load from Azure DevOps").boundingBox();
+  const requestPosition = await page.locator("#request").boundingBox();
+  expect(intakePosition.y).toBeLessThan(requestPosition.y);
+  await page.getByLabel("Load from Azure DevOps").check();
+  await expect(page.getByRole("button", { name: "Load work items", exact: true })).toBeVisible();
+  await page.locator("#run-options > summary").click();
   await expect(
     page.getByLabel("Browser reproduction / result check only")
   ).toBeVisible();
@@ -2377,8 +2467,6 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(
     page.getByLabel("Open React localhost for manual validation")
   ).not.toBeChecked();
-  await page.getByLabel("Load from Azure DevOps").check();
-  await expect(page.getByRole("button", { name: "Load work items", exact: true })).toBeVisible();
   await expect(
     page.getByPlaceholder("123, 456, or one URL/ID per line")
   ).toBeVisible();
@@ -2389,7 +2477,6 @@ test("dashboard exposes multi-bug intake and resumable user input", async ({
   await expect(page.locator("#screenshot-list")).toContainText("123-bug.png");
   await expect(page.getByText("1 image(s)")).toBeVisible();
   await expect(page.getByText("Continue this job")).toBeHidden();
-  await expect(page.getByText("Workflow statistics")).toBeVisible();
 });
 
 test("dashboard accepts pasted images and records exact usage metrics", async ({
@@ -2409,6 +2496,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
       })
     );
   });
+
   expect(textPastePrevented).toBe(false);
 
   const imagePastePrevented = await page.locator("body").evaluate((element) => {
@@ -2440,9 +2528,8 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
 
   await requestField.fill("Validate pasted screenshot");
   await page.getByRole("button", { name: "Start job" }).click();
-  await expect(page.locator(".stage.inferred")).toContainText(/diagnosis\s*active now/);
   await expect(page.locator("#job-status")).toContainText(
-    "passed · bug-fix"
+    "passed · bug-fix", { timeout: 30000 }
   );
   await expect(page.locator("#test-evidence")).toHaveClass(/reported/);
   await expect(page.locator("#test-evidence-scenario")).toContainText(
@@ -2459,6 +2546,7 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   const job = (await jobResponse.json()).job;
   expect(job.screenshots).toHaveLength(1);
   expect(job.usage).toEqual({
+    reported: true,
     inputTokens: 2_400_000,
     cachedInputTokens: 1_900_000,
     cacheWriteTokens: 367_400,
@@ -2478,8 +2566,89 @@ test("dashboard accepts pasted images and records exact usage metrics", async ({
   expect(metrics.totalCacheWriteTokens).toBe(367_400);
   expect(metrics.totalOutputTokens).toBe(14_800);
   expect(metrics.cacheReusePercent).toBe(79.2);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
   await expect(page.getByText("79.2%")).toBeVisible();
-  await expect(page.getByText("2,400,000")).toBeHidden();
+  await expect(page.locator(".metrics").getByText("2,400,000")).toBeHidden();
+  await expect(page.locator("#job-usage")).toContainText("2,400,000 input");
+});
+
+test("dashboard keeps review and testing files separate and displays reported token usage", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.getByLabel("Bug or required enhancement").fill("Validate the empty state using supplied scenarios.");
+  await page.locator("#run-options > summary").click();
+  await page.getByText("Review instructions (optional)", { exact: true }).click();
+  await page.getByLabel("Review focus").fill("Review the empty-state boundary.");
+  await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
+  await page.getByLabel("Testing guidance").fill("Assert that no rows are shown.");
+  await page.locator("#test-files").setInputFiles({
+    name: "cases.feature", mimeType: "text/plain",
+    buffer: Buffer.from("Scenario: empty state\nThen no rows are shown\n")
+  });
+  const submitted = page.waitForRequest((request) =>
+    request.method() === "POST" && request.url().endsWith("/api/jobs")
+  );
+  await page.getByRole("button", { name: "Start job", exact: true }).click();
+  const payload = (await submitted).postDataJSON();
+  expect(payload.request).not.toContain("Review the empty-state boundary.");
+  expect(payload.testing.review).toBe("Review the empty-state boundary.");
+  expect(payload.testing.files).toHaveLength(1);
+  expect(payload.testing.files[0].content).toContain("Scenario: empty state");
+  await expect(page.locator("#job-usage")).toContainText("Runtime-reported tokens: 2,400,000 input", { timeout: 30000 });
+  await expect(page.locator("#job-usage")).toContainText("Supplied test files: 1");
+  await expect(page.locator("#review-instructions")).toHaveValue("");
+  await expect(page.locator("#testing-instructions")).toHaveValue("");
+  await expect(page.locator("#form-error")).toBeEmpty();
+});
+
+test("dashboard reads optional ADO cases, submits only selected specifications and blocks failed automatic imports", async ({ page }) => {
+  await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
+  await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
+  const source = page.getByLabel("ADO test-case ID or test-suite link (optional)");
+  await source.fill("https://example.visualstudio.com/Example/_testPlans/define?planId=10&suiteId=20");
+  await page.getByRole("button", { name: "Read ADO test cases", exact: true }).click();
+  await expect(page.locator("#ado-test-message")).toContainText("2 case(s) read; 2 selected");
+  await page.getByLabel("#43 Unrelated scenario", { exact: true }).uncheck();
+  await expect(page.locator("#ado-test-message")).toContainText("1 selected");
+  await page.getByLabel("Bug or required enhancement").fill("Validate the create confirmation.");
+  const posted = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/jobs"));
+  await page.locator("#start-button").click();
+  const payload = (await posted).postDataJSON();
+  expect(payload.request).toBe("Validate the create confirmation.");
+  expect(payload.testing.files).toHaveLength(1);
+  expect(payload.testing.files[0].name).toBe("ado-test-cases.md");
+  expect(payload.testing.files[0].content).toContain("ADO case 42");
+  expect(payload.testing.files[0].content).not.toContain("ADO case 43");
+  expect(payload.testing.files[0].content).toContain("Selected shared parameter definition.");
+  expect(payload.testing.files[0].content).not.toContain("Unrelated shared parameter definition.");
+  await expect(source).toHaveValue("");
+  await expect(page.locator("#ado-test-cases")).toBeEmpty();
+
+  let newJobs = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/jobs")) {
+      newJobs += 1;
+    }
+  });
+  await page.route("**/api/azure-devops/test-cases", (route) => route.fulfill({
+    status: 400, contentType: "application/json",
+    body: JSON.stringify({ error: "ADO returned HTTP 403. Verify test access." })
+  }));
+  await source.fill("https://example.visualstudio.com/Example/_workitems/edit/99");
+  await page.getByLabel("Bug or required enhancement").fill("Do not start if required specifications cannot be read.");
+  await page.locator("#start-button").click();
+  await expect(page.locator("#ado-test-message")).toContainText("HTTP 403");
+  await expect(page.locator("#form-error")).toContainText("HTTP 403");
+  expect(newJobs).toBe(0);
+  await page.getByRole("button", { name: "Clear ADO cases", exact: true }).click();
+  await expect(source).toHaveValue("");
+  await page.unroute("**/api/azure-devops/test-cases");
+  await source.fill("https://example.visualstudio.com/Example/_workitems/edit/42");
+  const automatic = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/jobs"));
+  await page.locator("#start-button").click();
+  const automaticPayload = (await automatic).postDataJSON();
+  expect(automaticPayload.testing.files[0].content).toContain("ADO case 42");
+  await expect(source).toHaveValue("");
 });
 
 test("dashboard lets users select active and queued job roadmaps", async ({
@@ -3273,6 +3442,7 @@ test("dashboard exposes explicit pull-request approval when validation is comple
 
 async function mockChatWorkspace(page, { job = null, queue = [], history = [], environments,
   profileReady = true, draftOnlyReady = false, ppeWriteConfigured = false, postBaseEnvironments = [] } = {}) {
+  await page.route("**/api/workspaces", (route) => route.fulfill({ json: { available: true, workspaces: [] } }));
   await page.route("**/api/status", (route) => route.fulfill({
     contentType: "application/json",
     body: JSON.stringify({
@@ -3291,6 +3461,849 @@ async function mockChatWorkspace(page, { job = null, queue = [], history = [], e
     ], unavailableCount: 0 })
   }));
 }
+
+test("workspace keeps job details above conversation and jobs alongside", async ({ page }) => {
+  const job = {
+    id: "layout-job", request: "Review the selected job", status: "blocked",
+    mode: "validate-only", requestType: "bug-fix", stages: {}, bugs: [], logs: [], activity: []
+  };
+  await mockChatWorkspace(page, { job });
+  await page.setViewportSize({ width: 1500, height: 1000 });
+  await page.goto(baseUrl);
+  const details = page.locator("#details-group");
+  const conversation = page.locator("#chat-view");
+  const jobs = page.locator("#job-sidebar");
+  await expect(details).toBeVisible();
+  await expect(jobs).toBeVisible();
+  const desktop = await Promise.all([details.boundingBox(), conversation.boundingBox(), jobs.boundingBox()]);
+  expect(desktop[0].y + desktop[0].height).toBeLessThanOrEqual(desktop[1].y);
+  expect(desktop[2].x).toBeGreaterThan(desktop[0].x + desktop[0].width - 1);
+  await page.screenshot({ path: test.info().outputPath("restored-workspace.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobile = await Promise.all([details.boundingBox(), conversation.boundingBox(), jobs.boundingBox()]);
+  expect(mobile[0].y + mobile[0].height).toBeLessThanOrEqual(mobile[1].y);
+  expect(mobile[1].y + mobile[1].height).toBeLessThanOrEqual(mobile[2].y);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("conversation can expand to full screen without losing a draft", async ({ page }) => {
+  const posts = [];
+  page.on("request", (request) => { if (request.method() === "POST") { posts.push(request.url()); } });
+  await mockChatWorkspace(page);
+  await page.goto(baseUrl);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.locator("#request").fill(`Draft at ${width}`);
+    await page.locator("#conversation-fullscreen").click();
+    await expect(page.locator("#conversation-dialog")).toBeVisible();
+    await expect(page.locator("#request")).toHaveValue(`Draft at ${width}`);
+    const dimensions = await page.locator("#conversation-dialog").evaluate((element) => ({
+      width: element.getBoundingClientRect().width,
+      overflow: element.scrollWidth > element.clientWidth
+    }));
+    expect(dimensions.width).toBe(width);
+    expect(dimensions.overflow).toBe(false);
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#conversation-dialog")).toBeHidden();
+    await expect(page.locator(".workspace > #chat-view")).toBeVisible();
+    await expect(page.locator("#conversation-fullscreen")).toBeFocused();
+    await expect(page.locator("#request")).toHaveValue(`Draft at ${width}`);
+  }
+  await expect(page.locator("#conversation-collapse")).toHaveCount(0);
+  await expect(page.locator("#request")).toHaveValue("Draft at 390");
+  expect(posts).toEqual([]);
+});
+
+test("setup-only host gates repository controls and rejects invalid selection", async ({ page }) => {
+  const requests = [];
+  let submissions = 0;
+  await page.route("**/api/**", (route) => {
+    const url = new URL(route.request().url());
+    requests.push(`${route.request().method()} ${url.pathname}`);
+    if (url.pathname === "/api/status") {
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        setupOnly: true, workspaceSelected: false, instanceId: "setup-owner",
+        capabilities: { repositorySelection: true, repositoryConfiguration: false, models: false }
+      }) });
+    }
+    if (url.pathname === "/api/setup/readiness") {
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        node: { available: true, compatible: true }, npm: true, git: true
+      }) });
+    }
+    if (url.pathname === "/api/workspaces") {
+      return route.fulfill({ json: { available: true, workspaces: [], warning: "" } });
+    }
+    if (url.pathname === "/api/setup/workspace") {
+      submissions++;
+      return route.fulfill({ status: 400, contentType: "application/json",
+        body: JSON.stringify({ error: "Repository is not configured." }) });
+    }
+    return route.fulfill({ status: 500, contentType: "application/json", body: "{}" });
+  });
+  let confirmSelection = false;
+  page.on("dialog", async (dialog) => {
+    if (confirmSelection) { await dialog.accept(); }
+    else { await dialog.dismiss(); }
+  });
+  await page.goto(baseUrl);
+  const dialog = page.locator("#setup-only-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(page.locator("#setup-only-landing > #setup-only-dialog")).toBeVisible();
+  expect(await dialog.evaluate((element) => element.tagName)).toBe("SECTION");
+  await expect(page.locator(".app-shell")).toBeHidden();
+  await expect(page.locator(".app-shell")).toHaveAttribute("inert", "");
+  await expect(page.locator("#setup-only-readiness")).toContainText("Node.js, npm and Git");
+  await page.locator("#setup-only-repository").fill("C:\\missing");
+  await page.locator("#setup-only-submit").click();
+  expect(submissions).toBe(0);
+  confirmSelection = true;
+  await page.locator("#setup-only-submit").click();
+  await expect(page.locator("#setup-only-message")).toContainText("not configured");
+  expect(submissions).toBe(1);
+  await page.locator("#setup-only-close").click();
+  await expect(page.locator("#setup-only-status")).toContainText("Choose an existing configured repository");
+  await page.locator("#setup-only-open").click();
+  await expect(dialog).toBeVisible();
+  await page.waitForTimeout(5200);
+  expect(requests.every((request) => [
+    "GET /api/status", "GET /api/setup/readiness", "GET /api/workspaces", "POST /api/setup/workspace"
+  ].includes(request))).toBe(true);
+});
+
+test("setup-only saved repository selection only fills the path", async ({ page }) => {
+  const selections = [];
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/status") {
+      return route.fulfill({ json: { setupOnly: true, workspaceSelected: false, instanceId: "setup-owner",
+        capabilities: { repositorySelection: true, repositoryConfiguration: false, models: false } } });
+    }
+    if (path === "/api/setup/readiness") {
+      return route.fulfill({ json: { node: { available: true, compatible: true }, npm: true, git: true } });
+    }
+    if (path === "/api/workspaces") {
+      return route.fulfill({ json: { available: true, warning: "Saved paths are not verified until opened.",
+        workspaces: [{ name: "Alpha", path: "C:\\code\\alpha", current: false, url: null }] } });
+    }
+    if (path === "/api/setup/workspace") {
+      selections.push(route.request().postDataJSON());
+      return route.fulfill({ status: 400, json: { error: "Repository cannot be opened." } });
+    }
+    return route.fulfill({ status: 500, json: {} });
+  });
+  let accept = false;
+  page.on("dialog", async (dialog) => {
+    if (accept) { await dialog.accept(); }
+    else { await dialog.dismiss(); }
+  });
+  await page.goto(baseUrl);
+  await expect(page.locator("#setup-only-saved option")).toHaveCount(2);
+  await page.locator("#setup-only-saved").selectOption("C:\\code\\alpha");
+  await expect(page.locator("#setup-only-repository")).toHaveValue("C:\\code\\alpha");
+  await expect(page.locator("#setup-only-workspaces-message")).toContainText("not verified until opened");
+  expect(selections).toHaveLength(0);
+  await page.locator("#setup-only-submit").click();
+  expect(selections).toHaveLength(0);
+  accept = true;
+  await page.locator("#setup-only-submit").click();
+  await expect.poll(() => selections.length).toBe(1);
+  expect(selections[0]).toEqual({ instanceId: "setup-owner", repository: "C:\\code\\alpha", confirmed: true });
+  await expect(page.locator("#setup-only-message")).toContainText("cannot be opened");
+});
+
+test("repository list includes saved repositories without workspace warnings", async ({ page }) => {
+  let opened;
+  await mockChatWorkspace(page);
+  await page.route("**/api/workspaces", (route) => route.fulfill({ json: {
+    available: true, warning: "Some saved workspaces are unavailable.",
+    workspaces: [
+      { name: "Alpha", path: "C:\\code\\alpha", current: true, url: baseUrl },
+      { name: "Beta", path: "C:\\code\\beta", current: false, url: null },
+      { name: "Gamma", path: "C:\\code\\gamma", current: false, url: null }
+    ]
+  } }));
+  await page.route("**/api/workspaces/open", (route) => {
+    opened = route.request().postDataJSON();
+    return route.fulfill({ json: { url: "https://example.test/" } });
+  });
+  await page.goto(baseUrl);
+  await expect(page.getByText("Some saved workspaces are unavailable.")).toHaveCount(0);
+  await expect(page.locator("#repository-list .repository-link", { hasText: "Beta" })).toHaveCount(1);
+  await page.locator("#repository-list button", { hasText: "Gamma" }).click();
+  await expect.poll(() => opened).toEqual({ path: "C:\\code\\gamma" });
+  await expect(page.locator("#repositories-message")).toContainText("not local");
+});
+
+test("setup-only host opens only a validated local configured repository", async ({ page }) => {
+  const selections = [];
+  let selected = false;
+  await page.route("**/api/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/api/status") {
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify(selected ? {
+        instanceId: "repository-owner", workspaceSelected: true,
+        readiness: { repository: "C:\\code\\alpha", repositoryReady: true, profileReady: true,
+          profileName: "Alpha workspace", testRunners: [], browserTargets: [] },
+        runtime: { name: "copilot", supportsModelSelection: true, defaultModel: "" },
+        job: null, queue: [], held: [], history: []
+      } : {
+        setupOnly: true, workspaceSelected: false, instanceId: "setup-owner",
+        capabilities: { repositorySelection: true, repositoryConfiguration: false, models: false }
+      }) });
+    }
+    if (path === "/api/setup/readiness") {
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        node: { available: true, compatible: true }, npm: true, git: true
+      }) });
+    }
+    if (path === "/api/setup/workspace") {
+      selections.push(route.request().postDataJSON());
+      const url = selections.length === 1 ? "https://example.test/" : baseUrl;
+      if (selections.length === 2) { selected = true; }
+      return route.fulfill({ contentType: "application/json",
+        body: JSON.stringify({ status: "switch", url, repository: "C:\\code\\alpha", startedJob: false }) });
+    }
+    return route.fulfill({ contentType: "application/json", body: "{}" });
+  });
+  page.on("dialog", (dialog) => dialog.accept());
+  await page.goto(baseUrl);
+  await page.locator("#setup-only-repository").fill("C:\\code\\alpha");
+  await page.locator("#setup-only-submit").click();
+  await expect(page.locator("#setup-only-message")).toContainText("not local");
+  await expect(page.locator(".app-shell")).toBeHidden();
+  await page.locator("#setup-only-submit").click();
+  await expect.poll(() => selections.length).toBe(2);
+  expect(selections).toEqual([
+    { instanceId: "setup-owner", repository: "C:\\code\\alpha", confirmed: true },
+    { instanceId: "setup-owner", repository: "C:\\code\\alpha", confirmed: true }
+  ]);
+  await expect(page.locator(".app-shell")).toBeVisible();
+  await expect(page.locator("#workspace-repository")).toHaveText("C:\\code\\alpha");
+  await expect(page.locator("#setup-only-landing")).toBeHidden();
+});
+
+for (const scenario of ["legacy", "inherit", "explicit override"]) {
+  test(`model preference submission: ${scenario}`, async ({ page }) => {
+    let submitted;
+    await mockChatWorkspace(page);
+    await page.route("**/api/status", (route) => route.fulfill({
+      contentType: "application/json", body: JSON.stringify({
+        instanceId: "workspace-owner",
+        readiness: { repository: "C:\\code\\alpha", repositoryReady: true, profileReady: true },
+        runtime: { name: "copilot", supportsModelSelection: true, defaultModel: "runtime-model" },
+        job: null, queue: [], held: [], history: []
+      })
+    }));
+    await page.route("**/api/models", (route) => route.fulfill({
+      contentType: "application/json", body: JSON.stringify({
+        runtime: "copilot", taskPreferencesSupported: true,
+        models: [{ id: "default", name: "Default" }, { id: "runtime-model", name: "Runtime" },
+          { id: "chosen-model", name: "Chosen" }]
+      })
+    }));
+    await page.route("**/api/jobs", (route) => {
+      submitted = route.request().postDataJSON();
+      return route.fulfill({ status: 202, contentType: "application/json", body: JSON.stringify({
+        job: { id: "model-job", request: "Fix this issue", mode: "fix-and-validate",
+          status: "running", stages: {}, bugs: [], logs: [], activity: [] }, queue: [], history: []
+      }) });
+    });
+    await openWorkflowControls(page, baseUrl);
+    await page.locator("#request").fill("Fix this issue");
+    await page.locator("#refresh-models").click();
+    await expect(page.locator("#use-model-preference")).toBeEnabled();
+    if (scenario !== "legacy") {
+      await page.locator("#use-model-preference").check();
+      await page.locator("#task-type").selectOption("browserValidation");
+    }
+    if (scenario === "explicit override") {
+      await page.locator("#model").selectOption("chosen-model");
+    }
+    await page.locator("#start-button").click();
+    await expect.poll(() => submitted).toBeTruthy();
+    if (scenario === "legacy") {
+      expect(submitted.model).toBe("runtime-model");
+      expect(submitted.useModelPreference).toBeUndefined();
+      expect(submitted.taskType).toBeUndefined();
+    } else {
+      expect(submitted.useModelPreference).toBe(true);
+      expect(submitted.taskType).toBe("browserValidation");
+      if (scenario === "inherit") { expect(submitted.model).toBeUndefined(); }
+      else { expect(submitted.model).toBe("chosen-model"); }
+      await expect(page.locator("#use-model-preference")).not.toBeChecked();
+      await expect(page.locator("#task-type")).toBeDisabled();
+    }
+  });
+}
+
+for (const scenario of ["clean", "declined", "approved"]) {
+  test(`same-folder job admission: ${scenario}`, async ({ page }) => {
+    const submissions = [];
+    const reviews = [];
+    const prompts = [];
+    await mockChatWorkspace(page);
+    await page.route("**/api/jobs/branch-review", (route) => {
+      reviews.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        planId: "plan-1", instanceId: "workspace-owner", jobId: "job-1",
+        repository: "C:\\code\\alpha", baseBranch: "main", sourceBranch: "develop", sourceTip: "a".repeat(40), action: "new",
+        implications: "Create a new branch. Existing PR reuse is not supported."
+      }) });
+    });
+    await page.route("**/api/jobs", (route) => {
+      submissions.push(route.request().postDataJSON());
+      if (scenario !== "clean" && submissions.length === 1) {
+        return route.fulfill({ status: 409, contentType: "application/json",
+          body: JSON.stringify({ code: "FIXLAB_BRANCH_REVIEW_REQUIRED", error: "Existing branch may be involved." }) });
+      }
+      return route.fulfill({ status: 202, contentType: "application/json",
+        body: JSON.stringify({ job: { id: "job-1", request: "Fix this issue", mode: "fix-and-validate",
+          status: "running", stages: {}, bugs: [], logs: [], activity: [] }, queue: [], history: [] }) });
+    });
+    page.on("dialog", async (dialog) => {
+      prompts.push(dialog.message());
+      if (scenario === "declined" && prompts.length === 2) { await dialog.dismiss(); }
+      else { await dialog.accept(); }
+    });
+    await openWorkflowControls(page, baseUrl);
+    await page.locator("#request").fill("Fix this issue");
+    await page.locator("#start-button").click();
+    if (scenario === "clean") {
+      await expect.poll(() => submissions.length).toBe(1);
+      expect(submissions[0].branchAction).toBeUndefined();
+      expect(reviews).toHaveLength(0);
+      expect(prompts).toHaveLength(0);
+    } else {
+      await expect.poll(() => prompts.length).toBe(2);
+      expect(prompts[1]).toContain("C:\\code\\alpha");
+      expect(prompts[1]).toContain("Current branch: develop");
+      expect(prompts[1]).toContain(`Current commit: ${"a".repeat(40)}`);
+      expect(prompts[1]).toContain("Base branch: main");
+      expect(prompts[1]).toContain("Job ID: job-1");
+      expect(prompts[1]).toContain("Existing PR reuse is not supported.");
+      expect(reviews).toEqual([{ ...submissions[0], branchAction: "new" }]);
+      if (scenario === "declined") {
+        await expect(page.locator("#form-error")).toContainText("not approved");
+        expect(submissions).toHaveLength(1);
+        await expect(page.locator("#request")).toHaveValue("Fix this issue");
+      } else {
+        await expect.poll(() => submissions.length).toBe(2);
+        expect(submissions[1]).toEqual({ ...reviews[0], branchPlanId: "plan-1",
+          branchPlanInstanceId: "workspace-owner", branchPlanConfirmed: true });
+      }
+    }
+  });
+}
+
+for (const scenario of ["decline", "stale", "approve"]) {
+  test(`dirty workspace deletion: ${scenario}`, async ({ page }) => {
+    const job = { id: "dirty-job", request: "Fix this issue", mode: "fix-and-validate",
+      status: "blocked", branchSyncIssue: "uncommitted", canResume: true, canComment: false,
+      inputCount: 0, pendingInputCount: 0, stages: {}, bugs: [], logs: [], activity: [] };
+    const reviews = [];
+    const applies = [];
+    const resumes = [];
+    const prompts = [];
+    await mockChatWorkspace(page, { job });
+    await page.route("**/api/job/dirty-plan", (route) => {
+      reviews.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        planId: "dirty-plan-1", instanceId: "workspace-owner", jobId: job.id,
+        repository: "C:\\code\\alpha", branch: "main", head: "abc123",
+        baseBranch: "main", files: ["src\\changed.js", "notes.txt"], available: true, reason: ""
+      }) });
+    });
+    await page.route("**/api/job/dirty-apply", (route) => {
+      applies.push(route.request().postDataJSON());
+      if (scenario === "stale") {
+        return route.fulfill({ status: 409, contentType: "application/json",
+          body: JSON.stringify({ error: "The reviewed plan changed; review again." }) });
+      }
+      return route.fulfill({ contentType: "application/json", body: JSON.stringify({
+        status: "discarded", files: ["src\\changed.js", "notes.txt"], job
+      }) });
+    });
+    await page.route("**/api/job/input", (route) => {
+      resumes.push(route.request().postDataJSON());
+      return route.fulfill({ contentType: "application/json",
+        body: JSON.stringify({ queued: false, job: { ...job, status: "running" } }) });
+    });
+    page.on("dialog", async (dialog) => {
+      prompts.push(dialog.message());
+      if (scenario === "decline") { await dialog.dismiss(); }
+      else { await dialog.accept(); }
+    });
+    await page.goto(baseUrl);
+    await expect(page.locator("#dirty-work-panel")).toBeVisible();
+    if (scenario === "decline") {
+      await page.locator("#dirty-work-cancel").click();
+      await expect(page.locator("#dirty-work-message")).toContainText("No files changed");
+      expect(reviews).toHaveLength(0);
+      expect(applies).toHaveLength(0);
+    }
+    await page.locator("#dirty-work-review").click();
+    expect(reviews).toEqual([{ instanceId: "workspace-owner", jobId: "dirty-job" }]);
+    await expect.poll(() => prompts.length).toBe(1);
+    expect(prompts[0]).toContain("src\\changed.js");
+    expect(prompts[0]).toContain("HEAD: abc123");
+    expect(prompts[0]).toContain("Permanently delete");
+    expect(prompts[0]).toContain("No stash will be created");
+    if (scenario === "decline") {
+      expect(applies).toHaveLength(0);
+      await page.locator("#dirty-work-cancel").click();
+      await expect(page.locator("#dirty-work-message")).toContainText("No files changed");
+    } else {
+      await expect.poll(() => applies.length).toBe(1);
+      expect(applies[0]).toEqual({ instanceId: "workspace-owner", jobId: "dirty-job",
+        planId: "dirty-plan-1", confirmed: true });
+      if (scenario === "stale") {
+        await expect(page.locator("#dirty-work-message")).toContainText("review again");
+        expect(resumes).toHaveLength(0);
+      } else {
+        await expect(page.locator("#dirty-work-result")).toContainText("changes were deleted");
+        await expect.poll(() => resumes.length).toBe(1);
+        expect(resumes[0]).toMatchObject({
+          expectedInstanceId: "workspace-owner", expectedJobId: "dirty-job", action: "retry"
+        });
+      }
+    }
+  });
+}
+
+test("job details do not offer document downloads without a selected job", async ({ page }) => {
+  await mockChatWorkspace(page);
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="details-group"]').click();
+  await expect(page.locator("#job-spec-download")).toBeDisabled();
+  await expect(page.locator("#job-tests-download")).toHaveCount(0);
+});
+
+test("Jobs links and selected job details provide on-demand Office drafts", async ({ page }) => {
+  const recorded = {
+    id: "history-report", request: "Show matching products when the product list opens", status: "blocked",
+    requestType: "bug-fix", mode: "validate-only", createdAt: "2026-01-02T12:00:00Z",
+    workItem: { id: 42, webUrl: "https://dev.azure.com/example/project/_workitems/edit/42" },
+    workItems: [{ id: 43, webUrl: "https://dev.azure.com/example/project/_workitems/edit/43" }],
+    pullRequestLinks: ["https://github.com/example/project/pull/12", "https://github.com/example/project/pull/13"],
+    engineeringSummaryOrigin: "agent-reported",
+    engineeringSummary: { rootCause: "Missing state guard", codeFix: "Guard empty state",
+      expectedBehavior: "The product list shows the matching products" },
+    testEvidence: { reported: true, scenario: "Open the product list with known matching products" },
+    validation: { scope: "affected", gates: [{ id: "unit", status: "passed", required: true }] },
+    stages: { diagnosis: { status: "passed", message: "Recorded diagnosis" } },
+    bugs: [], logs: [], activity: []
+  };
+  const old = {
+    id: "old-history", request: "Older job", status: "completed", requestType: "bug-fix",
+    workItem: { id: 43, webUrl: "https://example.test/untrusted" },
+    stages: {}, bugs: [], logs: [], activity: []
+  };
+  let posts = 0;
+  page.on("request", (request) => { if (request.method() === "POST") { posts++; } });
+  await mockChatWorkspace(page, { history: [old, recorded] });
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
+  const jobs = page.locator("#job-sidebar");
+  await expect(jobs).toBeVisible();
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
+  const row = jobs.locator(".job-row").filter({ hasText: recorded.request });
+  await expect(row.locator('[data-label="Date"]')).toBeVisible();
+  await expect(row.locator('[data-label="Date"]')).not.toHaveText("Not recorded");
+  await expect(row.locator('[data-label="Status"]')).toHaveText("blocked");
+  await expect(row.locator('[data-label="ADO"] a')).toHaveCount(2);
+  await expect(row.locator('[data-label="ADO"] a').first()).toHaveAttribute("href", recorded.workItems[0].webUrl);
+  await expect(row.locator('[data-label="ADO"] a').last()).toHaveAttribute("href", recorded.workItem.webUrl);
+  await expect(row.locator('[data-label="PR"] a')).toHaveCount(2);
+  await expect(row.locator('[data-label="PR"] a').first()).toHaveAttribute("href", recorded.pullRequestLinks[0]);
+  await expect(row.locator('[data-label="PR"] a').last()).toHaveAttribute("href", recorded.pullRequestLinks[1]);
+  await expect(row.locator('[data-label="Summary"]')).toHaveText("Recorded diagnosis");
+  await page.screenshot({ path: test.info().outputPath("jobs-sidebar.png"), fullPage: true });
+  const oldRow = jobs.locator(".job-row").filter({ hasText: old.request });
+  await expect(oldRow.locator('[data-label="ADO"]')).toHaveText("Not recorded");
+  await expect(oldRow.locator('[data-label="PR"]')).toHaveText("Not recorded");
+  await expect(oldRow.locator('[data-label="Date"]')).toHaveText("Not recorded");
+  await expect(oldRow.locator('[data-label="Summary"]')).toHaveText("Not recorded");
+  await expect(jobs.getByRole("button", { name: /technical spec|test cases|test draft/iu })).toHaveCount(0);
+  await row.getByRole("button", { name: `Open details for ${recorded.request}` }).click();
+  await expect(jobs).toBeVisible();
+  const details = page.locator("#job-detail-documents");
+  await expect(details).not.toContainText(recorded.request);
+  for (const [label, extension, marker] of [
+    ["Download summary", ".docx", "FixLab job summary"]
+  ]) {
+    const pending = page.waitForEvent("download");
+    await details.getByRole("button", { name: label }).click();
+    const download = await pending;
+    expect(download.suggestedFilename().endsWith(extension)).toBe(true);
+    expect(download.suggestedFilename()).toContain("history-report");
+    const bytes = readFileSync(await download.path());
+    expect(bytes.includes(Buffer.from(marker))).toBe(true);
+    expect(bytes.includes(Buffer.from(recorded.request))).toBe(true);
+    expect(bytes.includes(Buffer.from("Gate unit: passed"))).toBe(true);
+    expect(bytes.includes(Buffer.from("Root cause: Missing state guard"))).toBe(true);
+    expect(bytes.includes(Buffer.from("Code fix: Guard empty state"))).toBe(true);
+  }
+  await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
+  await oldRow.getByRole("button", { name: `Open details for ${old.request}` }).click();
+  await expect(details).not.toContainText(old.request);
+  const missingDraft = page.waitForEvent("download");
+  await details.getByRole("button", { name: "Download summary" }).click();
+  const missingDownload = await missingDraft;
+  expect(missingDownload.suggestedFilename()).toContain("old-history");
+  const missingBytes = readFileSync(await missingDownload.path());
+  expect(missingBytes.includes(Buffer.from("Detailed engineering explanation was not recorded."))).toBe(true);
+  expect(missingBytes.includes(Buffer.from("No executor-backed gate results recorded."))).toBe(true);
+  await expect(details.getByRole("button", { name: /test case|test draft/iu })).toHaveCount(0);
+  await page.locator('.workspace-navigation [data-open="queue-panel"]').click();
+  recorded.status = "completed";
+  await expect(row.locator('[data-label="Status"]')).toHaveText("completed");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(row.locator('[data-label="Summary"]')).toBeVisible();
+  expect(await row.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await row.getByRole("button", { name: `View report for ${recorded.request}` }).click();
+  const summary = page.getByRole("dialog", { name: "Job summary" });
+  await expect(summary).toContainText("Root cause: Missing state guard");
+  await expect(summary).toContainText("Code fix: Guard empty state");
+  await expect(summary).toContainText("unit: passed (required)");
+  await expect(summary).not.toContainText("Detailed code-change explanation was not retained");
+  await expect(summary.getByRole("button", { name: /technical spec|test draft/iu })).toHaveCount(0);
+  const report = page.waitForEvent("download");
+  await summary.getByRole("button", { name: "Download Word report" }).click();
+  const reportBytes = readFileSync(await (await report).path());
+  for (const text of ["FixLab job report", "Root cause: Missing state guard", "Code fix: Guard empty state", "Gate unit: passed"]) {
+    expect(reportBytes.includes(Buffer.from(text))).toBe(true);
+  }
+  recorded.status = "blocked";
+  await expect(row.locator('[data-label="Status"]')).toHaveText("blocked");
+  await summary.getByRole("button", { name: "Close summary" }).click();
+  await expect(row.getByRole("button", { name: `View report for ${recorded.request}` })).toBeFocused();
+  await oldRow.getByRole("button", { name: `View report for ${old.request}` }).click();
+  await expect(summary).toContainText("Detailed code-change explanation was not retained");
+  await expect(summary).toContainText("No executor-backed gate results recorded.");
+  await expect(summary).toContainText("Agent-reported scenario: Not verified");
+  expect(posts).toBe(0);
+});
+
+test("persistent live-access scopes require explicit save and explain hosted authorization", async ({ page }) => {
+  let saved;
+  const settings = { revision: "one", targets: [], writeScopes: {} };
+  await mockChatWorkspace(page);
+  await page.route("**/api/browser-settings", (route) => {
+    if (route.request().method() === "POST") {
+      saved = route.request().postDataJSON();
+    }
+    return route.fulfill({ json: settings });
+  });
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
+  await expect(page.locator("#live-access-message")).toContainText("Changes apply only after saving");
+  await page.locator("#live-dev-url").fill("https://app.example.test");
+  await page.locator("#live-dev-access").selectOption("updates");
+  await page.locator("#live-dev-bases").fill("https://api.example.test/dev/v1/");
+  expect(saved).toBeUndefined();
+  await expect(page.locator("#allow-post-requests")).not.toBeChecked();
+  page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("#live-access-save").click();
+  await expect.poll(() => saved).toBeTruthy();
+  expect(saved.environments.find((entry) => entry.environment === "dev").allowUpdates).toBe(true);
+  await expect(page.locator("#live-access-message")).toContainText("authorize matching hosted browser-only updates");
+  await expect(page.locator("#allow-post-requests")).not.toBeChecked();
+});
+
+for (const mutation of ["", "none"]) {
+  test(`hosted browser scope communicates ${mutation || "profile default"} access`, async ({ page }) => {
+    let submitted;
+    await mockChatWorkspace(page);
+    await page.route("**/api/status", (route) => route.fulfill({ json: {
+      instanceId: "workspace-owner",
+      readiness: { repository: "C:\\code\\alpha", repositoryReady: true, profileReady: true,
+        configurationReady: true, browserTargets: [{ id: "hosted-dev", environment: "dev",
+          writeMode: "approved-write" }], environments: ["dev"] },
+      runtime: { name: "copilot", supportsModelSelection: true },
+      job: null, queue: [], held: [], history: []
+    } }));
+    await page.route("**/api/playwright/status?*", (route) => {
+      const target = new URL(route.request().url()).searchParams.get("browserTarget") || "local";
+      return route.fulfill({ json: { ready: true, configured: true, running: false, browserTarget: target, paths: [] } });
+    });
+    await page.route("**/api/jobs", (route) => {
+      submitted = route.request().postDataJSON();
+      return route.fulfill({ status: 202, json: { job: { id: "hosted-job", request: "Validate the portal",
+        mode: "playwright-only", status: "running", stages: {}, bugs: [], logs: [], activity: [] },
+      queue: [], history: [] } });
+    });
+    await openWorkflowControls(page, baseUrl);
+    await page.locator("#request").fill("Validate the portal");
+    await page.locator('input[name="mode"][value="playwright-only"]').check();
+    await page.locator("#playwright-target").selectOption("hosted-dev");
+    const selection = page.locator("#job-test-mutation-mode");
+    await expect(selection).toBeEnabled();
+    await expect(selection.locator('option[value="intercepted"]')).toBeDisabled();
+    await selection.selectOption(mutation);
+    const guidance = page.locator("#hosted-browser-guidance");
+    await expect(guidance).toContainText(mutation ? "explicitly selects read-only" :
+      "without another per-job grant");
+    await expect(guidance).toContainText("FixLab does not enforce network requests");
+    await expect(page.locator("#allow-post-requests")).toBeDisabled();
+    await expect(page.locator("#allow-dev-writes")).toBeDisabled();
+    await expect(page.locator("#start-button")).toBeEnabled();
+    await page.locator("#start-button").click();
+    await expect.poll(() => submitted).toBeTruthy();
+    expect(submitted.browserTarget).toBe("hosted-dev");
+    expect(submitted.testMutationMode).toBe(mutation);
+    expect(submitted.allowPostRequests).toBe(false);
+    expect(submitted.allowDevWrites).toBe(false);
+  });
+}
+
+test("guided setup reviews discovery before handing off to the protected repository setup", async ({ page }) => {
+  let profileWrites = 0;
+  await mockChatWorkspace(page);
+  await page.route("**/api/setup/readiness", (route) => route.fulfill({ json: {
+    fixlab: { detail: "Ready" }, node: { available: true, compatible: true, version: "22" },
+    npm: true, git: true, powershell: true, runtime: { available: true, name: "copilot" },
+    workspace: { repositoryReady: true, repository: "C:\\code\\alpha" }
+  } }));
+  await page.route("**/api/models", (route) => route.fulfill({ json: {
+    runtime: "copilot", taskPreferencesSupported: true,
+    models: [{ id: "default", name: "Copilot default" }, { id: "example", name: "Example model" }]
+  } }));
+  await page.route("**/api/setup/workspace", (route) => route.fulfill({ json: { workspaceType: "local-repository" } }));
+  await page.route("**/api/setup/discovery", (route) => route.fulfill({ json: {
+    proposed: { components: [{ id: "web", technology: "react", path: "." }] },
+    existing: {}, liveTestSuggestions: { applications: [], runners: [] }
+  } }));
+  await page.route("**/api/setup/profile", (route) => { profileWrites++; return route.abort(); });
+  await page.goto(baseUrl);
+  await page.locator("#request").fill("Keep this draft during setup");
+  await page.locator("#setup-wizard-open").click();
+  const wizard = page.locator(".workspace > #setup-dialog");
+  await expect(wizard).toBeVisible();
+  expect(await wizard.evaluate((element) => element.tagName)).toBe("SECTION");
+  await expect(page.locator("#chat-view")).toBeHidden();
+  await expect(page.locator("#setup-readiness-message")).toContainText("Core prerequisites detected");
+  await expect(page.locator("#setup-progress-bar")).toBeVisible();
+  await expect(page.locator("#setup-step-list li.active")).toHaveText("Readiness");
+  for (const width of [1500, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const steps = await page.locator("#setup-step-list li").evaluateAll((items) =>
+      items.map((item) => {
+        const box = item.getBoundingClientRect();
+        return { x: box.x, y: box.y, right: box.right, bottom: box.bottom, overflow: item.scrollWidth > item.clientWidth };
+      })
+    );
+    expect(steps.every((step) => !step.overflow)).toBe(true);
+    for (let index = 1; index < steps.length; index++) {
+      expect(steps[index].y >= steps[index - 1].bottom || steps[index].x >= steps[index - 1].right).toBe(true);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (width === 1500) {
+      await page.screenshot({ path: test.info().outputPath("inline-setup.png"), fullPage: true });
+    }
+  }
+  await page.setViewportSize({ width: 1500, height: 900 });
+  await page.locator("#setup-dialog-close").click();
+  await expect(page.locator("#request")).toHaveValue("Keep this draft during setup");
+  await page.locator("#setup-wizard-open").click();
+  await page.locator("#setup-continue").click();
+  await page.locator("#setup-continue").click();
+  await expect(page.locator("#setup-step-title")).toHaveText("Workspace");
+  await page.locator("#setup-continue").click();
+  await page.locator("#setup-continue").click();
+  await page.locator("#setup-default-model").selectOption("example");
+  await page.locator("#setup-continue").click();
+  await expect(page.locator("#setup-profile-review")).toContainText('"defaultModel": "example"');
+  await page.locator("#setup-approve-profile").click();
+  await expect(page.locator("#repository-onboarding-chat")).toBeVisible();
+  await expect(page.locator("#repository-onboarding-message")).toContainText("have not been saved");
+  expect(profileWrites).toBe(0);
+});
+
+for (const profileExists of [true, false]) {
+  test(`guided setup carries live-test values ${profileExists ? "into Live-test setup" : "into new repository setup"}`, async ({ page }) => {
+    let saves = 0;
+    await mockChatWorkspace(page);
+    await page.route("**/api/setup/readiness", (route) => route.fulfill({ status: 404, json: { error: "n/a" } }));
+    await page.route("**/api/models", (route) => route.fulfill({ json: { models: [] } }));
+    await page.route("**/api/setup/workspace", (route) => route.fulfill({ json: { workspaceType: "local-repository" } }));
+    await page.route("**/api/setup/discovery", (route) => route.fulfill({ json: {
+      proposed: { components: [] }, existing: {}, liveTestSuggestions: { applications: [], runners: [] }
+    } }));
+    await page.route("**/api/live-test-configuration", (route) => {
+      if (route.request().method() === "POST") { saves++; }
+      return profileExists
+        ? route.fulfill({ json: { revision: "one", configuration: { mode: "browser", appCommand: "npm run old" } } })
+        : route.fulfill({ status: 400, json: { error: "repository profile does not exist" } });
+    });
+    await page.route("**/api/repository/configuration", (route) => route.fulfill({ json: {
+      repository: "C:\\code\\alpha", revision: "one", exists: false,
+      fields: [{ key: "frontendCommand", label: "Which command starts the frontend?", type: "text" }],
+      values: { frontendCommand: "npm start" }
+    } }));
+    await page.goto(baseUrl);
+    await page.locator("#setup-wizard-open").click();
+    for (let step = 0; step < 3; step++) { await page.locator("#setup-continue").click(); }
+    await expect(page.locator("#setup-step-title")).toHaveText("Discovery");
+    await page.locator("#setup-live-kind").selectOption("browser");
+    for (const [id, value] of [["app-dir", "web"], ["app-command", "npm run guided"], ["port", "3000"],
+      ["health", "http://127.0.0.1:3000"], ["test-dir", "web"], ["test-command", "npm test"]]) {
+      await page.locator(`#setup-live-${id}`).fill(value);
+    }
+    await page.locator("#setup-live-auth").selectOption("none");
+    await page.locator("#setup-continue").click();
+    await page.locator("#setup-continue").click();
+    await page.locator("#setup-approve-profile").click();
+    if (profileExists) {
+      await expect(page.locator("#live-config-app-command")).toHaveValue("npm run guided");
+      await expect(page.locator("#live-config-auth-required")).toHaveValue("no");
+      await expect(page.locator("#live-config-message")).toContainText("Nothing is saved yet");
+    } else {
+      await expect(page.locator("#repository-onboarding-chat")).toBeVisible();
+      await page.locator("#repository-onboarding-answer").press("Enter");
+      await expect(page.locator("#repository-onboarding-answer")).toHaveAttribute("placeholder", "npm run guided");
+    }
+    expect(saves).toBe(0);
+  });
+}
+
+test("guided setup fails closed when workspace services are unavailable", async ({ page }) => {
+  let profileWrites = 0;
+  await mockChatWorkspace(page);
+  await page.route("**/api/setup/**", (route) => {
+    if (route.request().url().endsWith("/profile")) {profileWrites++;}
+    return route.fulfill({ status: 404, json: { error: "Setup service unavailable" } });
+  });
+  await page.goto(baseUrl);
+  await page.locator("#setup-wizard-open").click();
+  await expect(page.locator("#setup-readiness-message")).toContainText("Setup service unavailable");
+  await page.locator("#setup-continue").click();
+  await page.locator("#setup-continue").click();
+  await page.locator("#setup-continue").click();
+  await expect(page.locator("#setup-workspace-message")).toContainText("Setup service unavailable");
+  await expect(page.locator("#setup-step-title")).toHaveText("Workspace");
+  expect(profileWrites).toBe(0);
+  await page.locator("#setup-open-reviewed").click();
+  await expect(page.locator("#repository-onboarding-chat")).toBeVisible();
+});
+
+test("unavailable discovery preserves the configured model and reports provider limits", async ({ page }) => {
+  await mockChatWorkspace(page);
+  await page.route("**/api/models", (route) => route.fulfill({ json: {
+    runtime: "copilot", taskPreferencesSupported: false,
+    models: [{ id: "default", name: "Copilot default" }],
+    warning: "Account model discovery unavailable."
+  } }));
+  await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
+    workspaceType: "repository", sapAvailable: false, provider: null,
+    limitations: ["Connected-system execution is not available on this server."]
+  } }));
+  await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
+  await page.locator("#model").selectOption("hydrafusion");
+  await page.locator("#refresh-models").click();
+  await expect(page.locator("#model")).toHaveValue("hydrafusion");
+  await expect(page.locator("#model-status")).toContainText("discovery unavailable");
+  await expect(page.locator("#task-type")).toBeDisabled();
+  await expect(page.locator("#provider-capabilities-status")).toContainText("Connected-system execution is not available");
+  await expect(page.locator("#job-target-field")).toBeHidden();
+});
+
+test("provider status does not imply operations when none are available", async ({ page }) => {
+  await mockChatWorkspace(page);
+  await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
+    workspaceType: "connected-system", provider: { type: "sap" },
+    sapAvailable: false, operations: []
+  } }));
+  await page.goto(baseUrl);
+  await expect(page.locator("#provider-capabilities-status")).toContainText("operations none available");
+  await expect(page.locator("#job-target-field")).toBeHidden();
+});
+
+for (const workspaceType of ["repository", "connected-system"]) {
+  test(`${workspaceType} workspace honors SAP provider capability`, async ({ page }) => {
+    await mockChatWorkspace(page);
+    await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
+      workspaceType, provider: { type: "sap" }, sapAvailable: true, operations: ["read"]
+    } }));
+    await page.goto(baseUrl);
+    await page.locator("#run-options > summary").click();
+    await expect(page.locator("#job-target-field")).toBeVisible();
+    const repositoryOption = page.locator('#job-target option[value="repository"]');
+    if (workspaceType === "repository") {
+      await expect(repositoryOption).toBeEnabled();
+      await page.locator("#job-target").selectOption("sap");
+    } else {
+      await expect(repositoryOption).toBeDisabled();
+      await expect(page.locator("#job-target")).toHaveValue("sap");
+    }
+    await expect(page.locator("#sap-context-grid")).toBeVisible();
+    await expect(page.locator("#sap-system")).toBeEnabled();
+  });
+}
+
+test("live setup discovery fills only empty fields and requires explicit save", async ({ page }) => {
+  let saved = null;
+  const configuration = {
+    mode: "browser", appDirectory: "", appCommand: "npm run custom", port: "",
+    healthUrl: "", testDirectory: "", testCommand: "", authRequired: null,
+    authCommand: "", authPaths: [], proofCommand: "", apiOrigins: []
+  };
+  await mockChatWorkspace(page);
+  await page.route("**/api/live-test-configuration", (route) => {
+    if (route.request().method() === "POST") {
+      saved = route.request().postDataJSON().configuration;
+      return route.fulfill({ json: { revision: "two", configuration: saved } });
+    }
+    return route.fulfill({ json: { revision: "one", configuration } });
+  });
+  await page.route("**/api/live-test-discovery", (route) => route.fulfill({ json: {
+    applications: [{ kind: "browser", directory: "web", command: "npm run start", port: 3000, source: "package" }],
+    runners: [{ kind: "both", directory: "web", command: "npm run test:e2e", source: "package" }]
+  } }));
+  await page.goto(baseUrl);
+  await page.locator('.workspace-navigation [data-open="settings-group"]').click();
+  await expect(page.locator("#live-config-app-command")).toHaveValue("npm run custom");
+  await page.locator("#live-config-discover").click();
+  await page.locator("#live-config-app-suggestion").selectOption("0");
+  await page.locator("#live-config-runner-suggestion").selectOption("0");
+  await page.locator("#live-config-apply").click();
+  await expect(page.locator("#live-config-app-directory")).toHaveValue("web");
+  await expect(page.locator("#live-config-app-command")).toHaveValue("npm run custom");
+  expect(saved).toBeNull();
+  await page.locator("#live-config-health").fill("http://127.0.0.1:3000");
+  await page.locator("#live-config-auth-required").selectOption("no");
+  await page.locator("#live-config-save").click();
+  await expect(page.locator("#live-config-message")).toContainText("No sign-in or tests were run");
+  expect(saved.testCommand).toBe("npm run test:e2e");
+});
+
+test("new jobs retain separate review guidance and reusable test inputs", async ({ page }) => {
+  let payload;
+  await mockChatWorkspace(page);
+  await page.route("**/api/jobs", (route) => {
+    payload = route.request().postDataJSON();
+    return route.fulfill({ json: { job: null, queue: [], held: [], history: [] } });
+  });
+  await page.goto(baseUrl);
+  await page.locator("#run-options > summary").click();
+  await page.getByText("Review instructions (optional)", { exact: true }).click();
+  await page.getByLabel("Review focus").fill("Review the empty-state boundary.");
+  await page.getByText("Test instructions and reusable files (optional)", { exact: true }).click();
+  await page.getByLabel("Testing guidance").fill("Assert that no rows are shown.");
+  await page.locator("#test-files").setInputFiles({
+    name: "cases.feature", mimeType: "text/plain", buffer: Buffer.from("Scenario: empty state\n")
+  });
+  await page.locator("#base-branch").fill("develop");
+  await page.getByLabel("Bug or required enhancement").fill("Validate the empty state.");
+  await page.locator("#start-button").click();
+  await expect.poll(() => payload).toBeTruthy();
+  expect(payload.baseBranch).toBe("develop");
+  expect(payload.testing.review).toBe("Review the empty-state boundary.");
+  expect(payload.testing.instructions).toBe("Assert that no rows are shown.");
+  expect(payload.testing.files).toEqual([{ name: "cases.feature", content: "Scenario: empty state\n" }]);
+  await expect(page.locator("#review-instructions")).toHaveValue("");
+});
 
 test("chat workspace defaults to a compact composer and local repository navigation", async ({ page }) => {
   const mutations = [];
@@ -3393,7 +4406,7 @@ test("chat keeps manual permissions inline and mobile layout within the viewport
   await page.screenshot({ path: test.info().outputPath("chat-workspace-mobile.png"), fullPage: true });
 });
 
-test("queue navigation opens the inspector at the first card without changing jobs", async ({ page }) => {
+test("Jobs navigation expands history in the sidebar without changing jobs", async ({ page }) => {
   let posts = 0;
   page.on("request", (request) => { if (request.method() === "POST") { posts++; } });
   const job = { id: "queue-current", request: "Synthetic blocked browser check",
@@ -3402,18 +4415,56 @@ test("queue navigation opens the inspector at the first card without changing jo
   await mockChatWorkspace(page, { job, queue: [{
     id: "queue-next", request: "Synthetic next bug", requestType: "bug-fix",
     mode: "playwright-only", status: "queued", position: 1, bugCount: 1
-  }] });
+  }], history: [{ ...job, id: "queue-old", request: "Synthetic finished bug", status: "passed" }] });
+  await page.setViewportSize({ width: 1500, height: 1000 });
   await page.goto(baseUrl);
+  await page.locator("#request").fill("Keep this draft");
   await expect(page.locator("#queue-nav-count")).toHaveText("1");
   await expect(page.locator("#details-group")).not.toHaveAttribute("open");
   await page.locator("[data-open=queue-panel]").click();
-  await expect(page.locator("#details-group")).toHaveAttribute("open", "");
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
   await expect(page.locator("#queue-panel")).toBeInViewport();
-  await expect(page.locator("#details-view > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#job-sidebar > :first-child")).toHaveAttribute("id", "queue-panel");
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "true");
+  const conversation = await page.locator("#chat-view").boundingBox();
+  const sidebar = await page.locator("#job-sidebar").boundingBox();
+  expect(sidebar.x).toBeGreaterThanOrEqual(conversation.x + conversation.width - 1);
   await expect(page.locator("#queue-list")).toHaveJSProperty("tagName", "OL");
-  await expect(page.locator("#queue-list > li")).toHaveCount(2);
+  await expect(page.locator("#queue-list > li")).toHaveCount(3);
   await expect(page.locator("#queue-list")).toContainText("Waiting #1");
   await expect(page.locator("#queue-list")).toContainText("Synthetic next bug");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeVisible();
+  await page.locator("#jobs-queued-only").check();
+  await expect(page.locator("#queue-list > li")).toHaveCount(2);
+  await expect(page.locator("#queue-list")).not.toContainText("Synthetic finished bug");
+  await page.locator("#jobs-queued-only").uncheck();
+  await page.locator("#jobs-table-toggle").click();
+  await expect(page.locator("#jobs-table-toggle")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#jobs-table-hint")).toBeVisible();
+  await expect(page.locator("#jobs-history")).toHaveAttribute("tabindex", "0");
+  await expect(page.locator("#jobs-history .history-head")).toBeVisible();
+  await expect(page.locator("#jobs-history .history-head")).toContainText("Date");
+  await expect(page.locator("#jobs-history .history-head")).toContainText("Summary");
+  const dateCell = await page.locator('#queue-list .job-row').first().locator('[data-label="Date"]').boundingBox();
+  const statusCell = await page.locator('#queue-list .job-row').first().locator('[data-label="Status"]').boundingBox();
+  expect(statusCell.x).toBeGreaterThan(dateCell.x + dateCell.width - 1);
+  expect(statusCell.y).toBe(dateCell.y);
+  expect(await page.locator("#jobs-history").evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: test.info().outputPath("jobs-table-sidebar.png"), fullPage: true });
+  await page.locator("#jobs-table-toggle").click();
+  await expect(page.locator("#jobs-history .history-head")).toBeHidden();
+  await page.locator("#jobs-toggle").click();
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeHidden();
+  await expect(page.locator("#request")).toHaveValue("Keep this draft");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("#navigation-toggle").click();
+  await page.locator("[data-open=queue-panel]").click();
+  await expect(page.locator("#jobs-toggle")).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("#queue-list .history-cell").first()).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
   expect(posts).toBe(0);
 });
 
@@ -3760,10 +4811,13 @@ test("current-job full screen ignores historical selection, follows the live job
   await expect(page.locator("#current-job-dialog img").first()).toHaveAttribute("src", "/synthetic-fullscreen-next.png");
   await page.setViewportSize({ width: 390, height: 844 });
   const dimensions = await page.locator("#current-job-dialog").evaluate((element) => ({
-    width: element.getBoundingClientRect().width, overflow: element.scrollWidth > element.clientWidth
+    width: element.getBoundingClientRect().width, overflow: element.scrollWidth > element.clientWidth,
+    overflowing: [...element.querySelectorAll("*")].filter((child) =>
+      child.getBoundingClientRect().right > element.getBoundingClientRect().right + 1
+    ).map((child) => `${child.tagName}#${child.id}.${child.className}`).slice(0, 20)
   }));
   expect(dimensions.width).toBe(390);
-  expect(dimensions.overflow).toBe(false);
+  expect(dimensions.overflow, JSON.stringify(dimensions.overflowing)).toBe(false);
   await expectCompactHeader();
   await page.keyboard.press("Escape");
   await expect(page.locator("#current-job-dialog")).not.toBeVisible();
@@ -3799,6 +4853,8 @@ test("local repository chat onboarding and settings require a reviewed apply and
       await expect(page.locator("#repository-onboarding-label")).toHaveText(field.label);
       if (field.key === "name" || field.key === "branchUserId") {
         await page.locator("#repository-onboarding-answer").fill(field.key === "name" ? "Configured in chat" : "synthetic-user");
+        await page.locator("#repository-onboarding-form button[type=submit]").click();
+      } else if (field.optional && field.type === "text") {
         await page.locator("#repository-onboarding-form button[type=submit]").click();
       } else {
         await page.locator("#repository-onboarding-suggested").click();

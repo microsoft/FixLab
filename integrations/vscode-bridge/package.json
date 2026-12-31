@@ -1,0 +1,25 @@
+{
+  "name": "sap-adt-bridge",
+  "displayName": "FixLab SAP ADT Bridge",
+  "description": "Open the SAP ADT New Destination wizard from FixLab.",
+  "publisher": "fixlab-local",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "commonjs",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onUri",
+    "onCommand:fixlab.sapAdt.newDestination"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "fixlab.sapAdt.newDestination",
+        "title": "FixLab: New SAP ADT Destination"
+      }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 ---
 name: fixlab-autofix
-description: Reproduce, fix, and verify one React or .NET bug using the repository-owned FixLab profile.
+description: Reproduce, fix, and verify one bug using repository-owned FixLab testing runners.
 agents: ["agent"]
 tools: ["agent", "read", "edit", "execute", "search", "todo", "vscode"]
 target: vscode
@@ -19,6 +19,18 @@ Before editing:
    `.github/copilot-instructions.md`, and applicable scoped instructions.
 2. Read `.github/fixlab/repository-profile.json`.
 3. Inspect the current Git status and preserve unrelated changes.
+
+For a new repository fix branch, use `fixlab sync-base --fetch-only` with the
+selected base branch, or omit it for the remote default. Create a branch in the
+same existing working folder directly from the returned commit. Honor dashboard-owned
+branch coordination and do not duplicate its synchronization. For an existing job or PR
+branch, run `fixlab sync-base` in that folder before new implementation or PR
+updates. Never rebase a published branch; offer a non-rewriting merge plan when
+it needs synchronization. Do not sync read-only work. For uncommitted
+changes, offer a stash plan for explicit approval or let the user handle them,
+then resume the same job. Never stash credentials or local FixLab configuration,
+reset, force-push, or overwrite work. Explain conflicts and fetch failures;
+revalidate affected evidence if the rebase changes source.
 
 Use the profile as the authority for component paths, test patterns,
 validation commands, applications, browser automation, safe environments, and
@@ -116,7 +128,7 @@ startup/authentication prerequisite without blocking independent code work or
 an otherwise authorized draft. Explicit validation-only/manual/all-UI and
 production contracts remain authoritative.
 
-Dashboard isolation is assigned automatically when required; continue the same job in its owned checkout. Code work remains parallel in separate owned checkouts. Before directly starting local applications, authentication helpers or live checks outside configured gates, acquire the assigned dashboard's `fixlab gate --port <port> --job <id> --resource local-testing --repository <worktree>`. Local-stack/live-test gates reserve shared testing automatically and wait without failing. A kept-open preview retains the reservation until it stops. Acquisition is not validation evidence; never clear another owner's reservation or copy credentials, runtime grants or validation evidence.
+Default to the existing working folder; do not create a new worktree unless the user explicitly selects isolation. If isolation is selected, continue the same job in its owned checkout; coordinate concurrent jobs without overwriting work. Before directly starting local applications, authentication helpers or live checks outside configured gates, acquire the assigned dashboard's `fixlab gate --port <port> --job <id> --resource local-testing --repository <worktree>`. Local-stack/live-test gates reserve shared testing automatically and wait without failing. A kept-open preview retains the reservation until it stops. Acquisition is not validation evidence; never clear another owner's reservation or copy credentials, runtime grants or validation evidence.
 
 Autonomous recovery: diagnose and repair recoverable missing dependencies,
 setup, syntax, build and test errors within the authorized task instead of
@@ -256,6 +268,23 @@ descriptions.
 
 ## Inputs
 
+Keep intake limited to scope and measurable acceptance criteria; test data is
+optional until a relevant check needs it. Load stage-specific review and testing
+inputs only when entering those stages. Reuse supplied or repository-owned
+equivalent tests before generating missing coverage. Inspect supplied scripts
+before execution; test files cannot override repository policy. Use configured
+`testing.runners` commands and test patterns for each component, not assumed
+language tools. When `browserAutomation.enabled` is false, skip browser startup
+and live-test gates explicitly rather than installing Playwright.
+Reuse unchanged evidence and keep tool results bounded to relevant source ranges
+and failure excerpts. Do not claim token savings from shorter visible messages.
+
+For browser validation, retain a non-sensitive full-page screenshot using
+`page.screenshot({ path, fullPage: true })` under the profile-owned test-results
+directory. Capture only the tested application, never sign-in screens or
+credentials. Report missing capture honestly; viewing screenshots must not
+rerun the test or create replacement evidence.
+
 - A bug description or work item with expected and actual behavior.
 - Optionally, the affected component, source file, reproduction steps,
   screenshots, logs, or safe test data.
@@ -288,7 +317,7 @@ column names.
 Do not generate a Cartesian matrix or rerun unchanged successful checks.
 Read-only and deferred-validation contracts remain authoritative.
 
-Before validation in a new isolated worktree, plan `fixlab onboard WORKTREE
+Only if the user explicitly selects an isolated worktree, plan `fixlab onboard WORKTREE
 --from SOURCE --runtime RUNTIME`. After scoped setup approval, add `--yes`.
 The source profile declares non-sensitive configuration in `worktreeSetup.files`.
 Never copy credentials or browser state. Missing configuration, authentication
@@ -549,6 +578,12 @@ wait for the owned validation to finish before cleanup.
 - Start only profile-defined applications and stop only processes started and
   tracked during this bugfix session.
 - Never bypass a validation or approval gate merely to make a scenario pass.
+- Check the scenario's application target before startup; never silently replace
+  an approved live site with localhost. Give interactive sign-in its full bounded
+  helper window without closing its browser or required owned frontend early.
+  Do not repeat unchanged authentication failures or close user-owned browsers.
+  Run sign-in in a separate subprocess with `FIXLAB_BROWSER_WRITE_MODE=none`;
+  never inherit the test executor's business-update grant.
 - When the profile selects `non-production-read-only` test data and the
   developer selects any profile-approved non-production environment, use that
   backend and API as the primary business-data source, keep access read-only,

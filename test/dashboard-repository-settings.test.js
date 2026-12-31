@@ -57,6 +57,32 @@ test("repository onboarding previews without writes and creates only missing rev
   }
 });
 
+test("reviewed SAP metadata is saved only after revision-bound approval", () => {
+  const repository = fixture();
+  try {
+    const preview = plan(repository, { sapProviderEnabled: true, sapSystem: "QAS",
+      sapConnectionRef: "approved/QAS", sapClient: "100" }, false);
+    const path = join(repository, SETUP_PROFILE_PATH);
+    assert.equal(existsSync(path), false);
+    assert.equal(preview.profile.workspaceType, "repository");
+    applyRepositorySettings(preview, "synthetic-settings-owner");
+    const saved = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(saved.sapDevelopmentEnabled, true);
+    assert.equal(saved.provider.connectionRef, "approved/QAS");
+    assert.equal(saved.provider.system, "QAS");
+    const stale = plan(repository, { sapClient: "200" }, false);
+    writeFileSync(path, JSON.stringify({ ...saved, externalChange: true }));
+    assert.throws(() => applyRepositorySettings(stale, "synthetic-settings-owner"), /changed after review/u);
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).provider.client, "100");
+    const disabled = plan(repository, { sapProviderEnabled: false }, false);
+    applyRepositorySettings(disabled, "synthetic-settings-owner");
+    const result = JSON.parse(readFileSync(path, "utf8"));
+    assert.equal(result.sapDevelopmentEnabled, false);
+    assert.equal(result.provider.connectionRef, "approved/QAS");
+    assert.equal(result.externalChange, true);
+  } finally { rmSync(repository, { recursive: true, force: true }); }
+});
+
 test("repository settings preserve undisplayed configuration and never expose environment values", () => {
   const repository = fixture();
   try {

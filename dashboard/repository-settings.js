@@ -10,6 +10,17 @@ import { apiAuthenticationConfiguration } from "./api-authentication.js";
 import { resolveLinkedApplications } from "./linked-applications.js";
 import { validationGates, stagedLiveValidationGates } from "./validation-gates.js";
 import { persistentDevApiConfiguration } from "./dev-post.js";
+import {
+  applyProfileModelPreferences,
+  inspectProfileModelPreferences,
+  MODEL_SETTING_FIELDS,
+  verifyProfileModelSelections
+} from "./model-preferences.js";
+import {
+  applyProviderSettings,
+  inspectProviderSettings,
+  PROVIDER_SETTING_FIELDS
+} from "./provider-settings.js";
 
 export { localRepository };
 
@@ -19,6 +30,8 @@ export const REPOSITORY_SETTING_FIELDS = [
   { key: "unitTestsAfterPr", label: "Run broader local unit tests after PR creation?", type: "boolean" },
   { key: "optionalBuilds", label: "Run optional builds after PR creation? Saved once, not asked each stage.", type: "boolean" },
   { key: "askBeforeLiveTests", label: "Ask before optional live tests after a draft PR? Off runs needed tests automatically within existing approved access.", type: "boolean" },
+  ...MODEL_SETTING_FIELDS,
+  ...PROVIDER_SETTING_FIELDS,
   { key: "name", label: "What should this repository be called?", type: "text" },
   { key: "frontendDirectory", label: "Where is the frontend? Use a repository-relative folder.", type: "text" },
   { key: "frontendCommand", label: "Which command starts the frontend?", type: "text" },
@@ -114,6 +127,8 @@ export function inspectRepositorySettings(repository) {
   const portal = p.linkedApplications?.find((link) => link.id === auth.linkedApplication) ?? {};
   const workflow = configuredWorkflow(p);
   const values = {
+    ...inspectProfileModelPreferences(p),
+    ...inspectProviderSettings(p),
     efficientWorkflow: workflow.mode === "efficient",
     readyPublication: workflow.publication === "ready",
     unitTestsAfterPr: workflow.unitTestsAfterPr,
@@ -177,7 +192,7 @@ function configuredProfile(root, original, values) {
     if (field.when && values[field.when] === false) { continue; }
     if (field.unless && values[field.unless] === true) { continue; }
     const value = values[field.key];
-    if (field.optional && value === "") { continue; }
+    if (field.optional && (value === "" || value === undefined)) { continue; }
     if (field.type === "boolean" ? typeof value !== "boolean"
       : field.type === "number" ? !Number.isInteger(value) || value < 1 || value > field.max
         : !safeRuntimeText(value, 2048) || !value.trim() ||
@@ -479,10 +494,17 @@ function configuredApiAuthentication(root, original, profile, values, apiOnly) {
   return profile;
 }
 
-export function planRepositorySettings({ repository, revision, values, install, packageRoot, validate }) {
+export function planRepositorySettings({
+  repository, revision, values, install, packageRoot, validate,
+  modelCatalog, validateModel, runtime
+}) {
   const info = readConfiguration(repository);
   if (revision !== info.revision) { throw new Error("Repository settings changed. Reload and review a new plan."); }
-  const profile = configuredProfile(info.root, info.profile, values);
+  const configured = configuredProfile(info.root, info.profile, values);
+  const { profile: modelProfile, modelSelections } = applyProfileModelPreferences(configured, values, {
+    catalog: modelCatalog, validateModel, runtime
+  });
+  const profile = applyProviderSettings(modelProfile, values);
   if (Buffer.byteLength(`${JSON.stringify(profile, null, 2)}\n`) > 65536) {
     throw new Error("The updated repository profile would exceed the 64 KiB settings limit.");
   }
@@ -501,10 +523,11 @@ export function planRepositorySettings({ repository, revision, values, install, 
     return false;
   }) : [];
   return { id: randomUUID(), createdAt: Date.now(), repository: info.root, revision,
-    values, profile, assets, files: [...assets.map((asset) => asset.name), SETUP_PROFILE_PATH] };
+    values, profile, modelSelections, assets, files: [...assets.map((asset) => asset.name), SETUP_PROFILE_PATH] };
 }
 
-export function applyRepositorySettings(plan, ownerId) {
+export function applyRepositorySettings(plan, ownerId, { modelCatalog, validateModel, runtime } = {}) {
+  verifyProfileModelSelections(plan.modelSelections ?? [], { catalog: modelCatalog, validateModel, runtime });
   const lease = createExecutorLease(plan.repository, ownerId).acquire(plan.id);
   let temporary = null;
   try {

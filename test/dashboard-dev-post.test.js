@@ -78,7 +78,7 @@ function approveWriteBase(state, environment = "DEV") {
   const key = environment.toLowerCase();
   const configuration = state.profile.browserAutomation.dataSafety[`${key}Write`];
   delete configuration.origins;
-  state.writeBase = `https://api.shared.example.test/fmdm/${key}/v1`;
+  state.writeBase = `https://api.shared.example.test/sample-app/${key}/v1`;
   configuration.baseUrls = [`${state.writeBase}/families`, `${state.writeBase}/hierarchy`];
   state.save();
   state.settings.postWriteApproval = (environment === "PPE" ? createPpeWriteApproval : createDevWriteApproval)(
@@ -804,12 +804,12 @@ test("path-scoped DEV grants share native and browser CRUD without granting sibl
   }
   for (const url of [
     `${base}/families-other/records`, `${base}/unrelated/records`,
-    "https://api.shared.example.test/fmdm/uat/v1/families/records",
-    "https://api.shared.example.test/fmdm/prod/v1/families/records",
+    "https://api.shared.example.test/sample-app/uat/v1/families/records",
+    "https://api.shared.example.test/sample-app/prod/v1/families/records",
     `${base}/families/%2f../unrelated`, `${base}/families/%5c../unrelated`,
     `${base}/families/%252f../unrelated`, `${base}/families/../unrelated`,
     `${base}/families/%2e%2e/unrelated`, `${base}/families/records#fragment`,
-    "https://api.shared.example.test.evil.invalid/fmdm/dev/v1/families/records"
+    "https://api.shared.example.test.evil.invalid/sample-app/dev/v1/families/records"
   ]) {
     await assert.rejects(tool.handler({ ...state.args, method: "PUT", url }), /approved DEV API bases/u);
   }
@@ -831,17 +831,17 @@ test("path-scoped setup rejects ambiguous, cross-environment and persistent gran
   const state = fixture(t);
   approveOrigins(state);
   const configuration = state.profile.browserAutomation.dataSafety.devWrite;
-  const valid = "https://api.shared.example.test/fmdm/dev/v1/families";
+  const valid = "https://api.shared.example.test/sample-app/dev/v1/families";
   configuration.baseUrls = [valid];
   state.save();
   assert.throws(() => createDevWriteApproval(state.repository, "DEV", state.settings.jobId), /not both/u);
   delete configuration.origins;
   for (const baseUrls of [
-    [], ["https://api.shared.example.test/fmdm/v1/families"],
-    ["https://api.shared.example.test/fmdm/uat/v1/families"],
-    ["https://api.prod.example.test/fmdm/dev/v1/families"],
-    ["https://api.shared.example.test/fmdm/dev/uat/v1/families"],
-    ["https://api.shared.example.test/fmdm/dev/v1/families/../unrelated"],
+    [], ["https://api.shared.example.test/sample-app/v1/families"],
+    ["https://api.shared.example.test/sample-app/uat/v1/families"],
+    ["https://api.prod.example.test/sample-app/dev/v1/families"],
+    ["https://api.shared.example.test/sample-app/dev/uat/v1/families"],
+    ["https://api.shared.example.test/sample-app/dev/v1/families/../unrelated"],
     [`${valid}/`], [`${valid}?record=test`], [`${valid}#fragment`],
     [valid.replace("https:", "http:")], Array(17).fill(valid)
   ]) {

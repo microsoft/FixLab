@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "Python pytest repository",
+  "architecture": "Python application with repository-owned pytest tests",
+  "components": [
+    {
+      "name": "python",
+      "paths": ["src"],
+      "testPatterns": ["tests/test_*.py", "tests/*_test.py"]
+    }
+  ],
+  "testing": {
+    "runners": [
+      {
+        "id": "python",
+        "framework": "pytest",
+        "workingDirectory": ".",
+        "command": {
+          "executable": "python",
+          "args": ["-m", "pytest", "-q"]
+        },
+        "testPatterns": ["tests/test_*.py", "tests/*_test.py"]
+      }
+    ]
+  },
+  "browserAutomation": {
+    "enabled": false
+  },
+  "environments": ["local"],
+  "pullRequests": {
+    "requireConfirmation": true
+  }
+}

@@ -131,6 +131,18 @@ test("discovery tolerates an empty scope removed during directory enumeration", 
   assert.equal(removed, true);
 });
 
+test("discovery removes empty scopes and keeps scopes that hold files", async () => {
+  const root = join(tmpdir(), "fixlab-dashboard-sessions");
+  const empty = join(root, "a".repeat(64));
+  const retained = join(root, "b".repeat(64));
+  mkdirSync(empty, { recursive: true });
+  mkdirSync(retained, { recursive: true });
+  writeFileSync(join(retained, "keep.txt"), "kept");
+  await createSessionRegistry(randomUUID()).repositories();
+  assert.equal(existsSync(empty), false);
+  assert.equal(readFileSync(join(retained, "keep.txt"), "utf8"), "kept");
+});
+
 test("session ownership rejects external URLs and arbitrary owner identifiers", async () => {
   const registry = createSessionRegistry(randomUUID());
   assert.throws(() => registry.register("https://example.com"), /invalid/);

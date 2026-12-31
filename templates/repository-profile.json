@@ -81,6 +81,9 @@
     "agentIdleTimeoutMinutes": 20,
     "blockerPolicy": "continue-on-owned-process-timeout"
   },
+  "testing": {
+    "runners": []
+  },
   "applications": {
     "frontend": {
       "workingDirectory": "frontend",

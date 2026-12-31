@@ -9,10 +9,202 @@ import { resolve, join } from "node:path";
 import { createInterface } from "node:readline";
 import { dashboardAudit, dashboardControl, dashboardConversation } from "./dashboard-client.js";
 import { conversationOperations } from "../dashboard/conversation-operations.js";
+import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
+import { migrateProfile } from "../onboarding/profile-migration.js";
+import { resolveGuidance } from "../integrations/guidance-resolver.js";
+import { publicProviderMetadata, publicSapContext } from "../dashboard/provider-settings.js";
+import { inspectProfileModelPreferences, safeModelText } from "../dashboard/model-preferences.js";
+import { containsCredential } from "../security/credential-policy.js";
+import { planRegression } from "../testing/regression-planner.js";
+import { spawnSync } from "node:child_process";
 
 const protocolVersion = "2024-11-05";
 let supportsApps = false;
 const tools = [
+  {
+    name: "fixlab_investigate_issue",
+    description: "Normalize an issue for read-only investigation without executing commands or changing source.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        issue: {
+          type: "object",
+          properties: {
+            id: { type: ["string", "number"] },
+            title: { type: "string" },
+            description: { type: "string" }
+          },
+          additionalProperties: false
+        }
+      },
+      required: ["repository", "issue"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_analyze_impact",
+    description: "Map changed repository paths to configured components for read-only impact analysis.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        changedPaths: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 500
+        }
+      },
+      required: ["repository", "changedPaths"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_generate_regression_plan",
+    description: "Generate a bounded regression plan from changed components and supplied scenarios.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        changedComponents: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 100
+        },
+        scenarios: {
+          type: "array",
+          items: { type: "object" },
+          maxItems: 100
+        }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_generate_tests",
+    description: "Return a proposed test plan without creating or modifying test files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        changedPaths: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: 500
+        },
+        framework: { type: "string", maxLength: 100 }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_run_validation",
+    description: "Report registered validation commands. This read-only tool never executes them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_validate_live_site",
+    description: "Read-only live-site validation contract. Execution requires the authorized dashboard or CLI.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        environment: { type: "string", maxLength: 100 }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_get_job_status",
+    description: "Retrieve sanitized status for a persisted local FixLab job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        jobId: { type: "string", maxLength: 128 }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_get_evidence_report",
+    description: "Retrieve sanitized persisted evidence for a local FixLab job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        jobId: { type: "string", maxLength: 128 }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_prepare_pull_request",
+    description: "Return PR-readiness information without publishing or changing a pull request.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: { type: "string" },
+        jobId: { type: "string", maxLength: 128 }
+      },
+      required: ["repository"],
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_discover_guidance",
+    description: "Resolve approved local and explicitly pinned guidance sources without executing or downloading them.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: {
+          type: "string",
+          description: "Absolute or current-directory-relative repository path."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_discover_repository",
+    description: "Discover repository components and manifests without executing commands.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: {
+          type: "string",
+          description: "Absolute or current-directory-relative repository path."
+        }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: "fixlab_get_repository_capabilities",
+    description: "Return normalized repository profile capabilities and legacy migration preview.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repository: {
+          type: "string",
+          description: "Absolute or current-directory-relative repository path."
+        }
+      },
+      additionalProperties: false
+    }
+  },
   {
     name: "fixlab_inspect_repository",
     annotations: { readOnlyHint: true },
@@ -121,6 +313,7 @@ const tools = [
   }
 ].map(tool => ({
   ...tool,
+  annotations: tool.annotations ?? { readOnlyHint: true },
   _meta: tool._meta ?? { ui: { visibility: ["model"] } }
 }));
 
@@ -212,8 +405,337 @@ function validationCommands(repositoryValue) {
   };
 }
 
+function readPersistedJobs(repository) {
+  const gitResult = spawnSync("git", ["rev-parse", "--absolute-git-dir"], {
+    cwd: repository,
+    encoding: "utf8",
+    shell: false
+  });
+  if (gitResult.status !== 0) {
+    return [];
+  }
+  let gitDirectory = gitResult.stdout.trim();
+  if (gitDirectory && !/^(?:[A-Za-z]:[\\/]|\/)/.test(gitDirectory)) {
+    gitDirectory = join(repository, gitDirectory);
+  }
+  const historyPath = join(gitDirectory, "fixlab", "dashboard-jobs.json");
+  if (!existsSync(historyPath)) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(historyPath, "utf8"));
+    return Array.isArray(parsed.jobs) ? parsed.jobs : [];
+  } catch {
+    return [];
+  }
+}
+
+function publicModel(value) {
+  return typeof value === "string" && value.length <= 128 && safeModelText(value) &&
+    !containsCredential(value) ? value : null;
+}
+
+function publicModelPreferences(ai) {
+  if (!ai || typeof ai !== "object" || Array.isArray(ai)) { return null; }
+  let defaultModel = null;
+  try {
+    defaultModel = publicModel(inspectProfileModelPreferences({
+      ai: { defaultModel: ai.defaultModel }
+    }).aiDefaultModel);
+  } catch {}
+  const taskModels = {};
+  const tasks = {
+    sapDevelopment: "aiSapDevelopmentModel",
+    browserValidation: "aiBrowserValidationModel",
+    securityRemediation: "aiSecurityRemediationModel"
+  };
+  if (ai.taskModels && typeof ai.taskModels === "object" && !Array.isArray(ai.taskModels)) {
+    for (const [task, field] of Object.entries(tasks)) {
+      try {
+        const preferences = inspectProfileModelPreferences({
+          ai: { taskModels: { [task]: ai.taskModels[task] } }
+        });
+        const model = publicModel(preferences[field]);
+        if (model) { taskModels[task] = model; }
+      } catch {}
+    }
+  }
+  return { defaultModel, taskModels };
+}
+function publicGuidanceSettings(repository, guidance) {
+  if (!guidance || typeof guidance !== "object" || Array.isArray(guidance)) { return null; }
+  const resolved = resolveGuidance(repository, { guidance });
+  return {
+    discoverLocalInstructions: guidance.discoverLocalInstructions !== false,
+    discoverInstalledSkills: guidance.discoverInstalledSkills !== false,
+    externalSkillSources: resolved.sources
+      .filter((source) => source.kind === "external-guidance")
+      .map(({ source, revision, approved }) => ({ url: source, revision, approved })),
+    allowGenericGuidance: resolved.allowGenericGuidance
+  };
+}
+
+function normalizeIssue(issue) {
+  if (!issue || typeof issue !== "object") {
+    throw new Error("issue must be an object");
+  }
+  return {
+    id: issue.id ?? null,
+    title: typeof issue.title === "string" ? issue.title.slice(0, 500) : "",
+    description:
+      typeof issue.description === "string"
+        ? issue.description.slice(0, 10000)
+        : ""
+  };
+}
+
+function analyzeImpact(repository, changedPaths) {
+  const profilePath = join(
+    repository,
+    ".github",
+    "fixlab",
+    "repository-profile.json"
+  );
+  const profile = existsSync(profilePath)
+    ? migrateProfile(JSON.parse(readFileSync(profilePath, "utf8")))
+    : null;
+  const components = profile?.components ?? [];
+  const affected = [];
+  for (const component of components) {
+    const paths = Array.isArray(component.paths)
+      ? component.paths
+      : component.path
+        ? [component.path]
+        : [];
+    if (
+      changedPaths.some((changedPath) =>
+        paths.some(
+          (componentPath) =>
+            componentPath === "." ||
+            changedPath === componentPath ||
+            changedPath.startsWith(`${componentPath}/`)
+        )
+      )
+    ) {
+      affected.push({
+        id: component.id ?? component.name ?? "component",
+        technology: component.technology ?? "unknown",
+        paths
+      });
+    }
+  }
+  return {
+    changedPaths,
+    affectedComponents: affected,
+    limitations:
+      affected.length === 0
+        ? ["No component mapping could be verified from the repository profile."]
+        : []
+  };
+}
+
 async function toolCall(params = {}) {
   const repository = params.arguments?.repository;
+  if (params.name === "fixlab_investigate_issue") {
+    const repositoryPath = resolveRepository(repository);
+    return textResult({
+      repository: repositoryPath,
+      issue: normalizeIssue(params.arguments?.issue),
+      execution: "read-only",
+      limitations: []
+    });
+  }
+  if (params.name === "fixlab_analyze_impact") {
+    const repositoryPath = resolveRepository(repository);
+    const changedPaths = Array.isArray(params.arguments?.changedPaths)
+      ? params.arguments.changedPaths
+          .filter((path) => typeof path === "string")
+          .slice(0, 500)
+      : [];
+    return textResult({
+      repository: repositoryPath,
+      ...analyzeImpact(repositoryPath, changedPaths)
+    });
+  }
+  if (params.name === "fixlab_generate_regression_plan") {
+    const repositoryPath = resolveRepository(repository);
+    const changedComponents = Array.isArray(
+      params.arguments?.changedComponents
+    )
+      ? params.arguments.changedComponents
+          .filter((component) => typeof component === "string")
+          .slice(0, 100)
+      : [];
+    const scenarios = Array.isArray(params.arguments?.scenarios)
+      ? params.arguments.scenarios.slice(0, 100)
+      : [];
+    return textResult({
+      repository: repositoryPath,
+      execution: "plan-only",
+      ...planRegression({
+        changedComponents,
+        scenarios
+      })
+    });
+  }
+  if (params.name === "fixlab_generate_tests") {
+    const repositoryPath = resolveRepository(repository);
+    const changedPaths = Array.isArray(params.arguments?.changedPaths)
+      ? params.arguments.changedPaths
+          .filter((path) => typeof path === "string")
+          .slice(0, 500)
+      : [];
+    return textResult({
+      repository: repositoryPath,
+      execution: "plan-only",
+      sourceModified: false,
+      framework:
+        typeof params.arguments?.framework === "string"
+          ? params.arguments.framework.slice(0, 100)
+          : null,
+      changedPaths,
+      testPlan:
+        changedPaths.length > 0
+          ? "Generate or select focused tests only for verified affected components."
+          : "Add changed paths to generate a bounded test plan.",
+      limitations: [
+        "No test files are created by this read-only MCP tool."
+      ]
+    });
+  }
+  if (params.name === "fixlab_run_validation") {
+    const repositoryPath = resolveRepository(repository);
+    return textResult({
+      repository: repositoryPath,
+      execution: "blocked",
+      status: "blocked",
+      reason:
+        "Validation execution requires the authorized FixLab CLI or dashboard.",
+      commands: validationCommands(repositoryPath).commands
+    });
+  }
+  if (params.name === "fixlab_validate_live_site") {
+    const repositoryPath = resolveRepository(repository);
+    return textResult({
+      repository: repositoryPath,
+      execution: "blocked",
+      status: "blocked",
+      environment:
+        typeof params.arguments?.environment === "string"
+          ? params.arguments.environment.slice(0, 100)
+          : null,
+      reason:
+        "Live-site execution requires an authorized local FixLab dashboard or CLI session."
+    });
+  }
+  if (
+    params.name === "fixlab_get_job_status" ||
+    params.name === "fixlab_get_evidence_report"
+  ) {
+    const repositoryPath = resolveRepository(repository);
+    const jobs = readPersistedJobs(repositoryPath);
+    const jobId =
+      typeof params.arguments?.jobId === "string"
+        ? params.arguments.jobId
+        : "";
+    const selected = jobId
+      ? jobs.find((job) => job.id === jobId)
+      : jobs[0] ?? null;
+    if (!selected) {
+      return textResult({
+        repository: repositoryPath,
+        status: "not-found",
+        evidence: [],
+        limitations: ["No matching sanitized local job record was found."]
+      });
+    }
+    const savedModel = publicModel(selected.model);
+    const requestedModel = publicModel(selected.requestedModel) ?? savedModel ?? "default";
+    const effectiveModel = publicModel(selected.effectiveModel) ?? savedModel ?? null;
+    if (params.name === "fixlab_get_job_status") {
+      return textResult({
+        repository: repositoryPath,
+        jobId: selected.id,
+        status: selected.status,
+        requestedModel,
+        effectiveModel,
+        stages: selected.stages,
+        canResume: false
+      });
+    }
+    return textResult({
+      repository: repositoryPath,
+      jobId: selected.id,
+      status: selected.status,
+      evidence:
+        selected.testEvidence
+          ? [selected.testEvidence]
+          : [],
+      requestedModel,
+      effectiveModel,
+      sapContext: publicSapContext(selected.sapContext),
+      limitations: []
+    });
+  }
+  if (params.name === "fixlab_prepare_pull_request") {
+    const repositoryPath = resolveRepository(repository);
+    return textResult({
+      repository: repositoryPath,
+      execution: "blocked",
+      status: "blocked",
+      reason:
+        "Pull-request preparation and publication require human authorization.",
+      sourceModified: false
+    });
+  }
+  if (params.name === "fixlab_discover_guidance") {
+    const repositoryPath = resolveRepository(repository);
+    const profilePath = join(
+      repositoryPath,
+      ".github",
+      "fixlab",
+      "repository-profile.json"
+    );
+    const profile = existsSync(profilePath)
+      ? migrateProfile(JSON.parse(readFileSync(profilePath, "utf8")))
+      : {};
+    return textResult(resolveGuidance(repositoryPath, profile));
+  }
+  if (params.name === "fixlab_discover_repository") {
+    return textResult(scanRepositoryCapabilities(resolveRepository(repository)));
+  }
+  if (params.name === "fixlab_get_repository_capabilities") {
+    const repositoryPath = resolveRepository(repository);
+    const profilePath = join(
+      repositoryPath,
+      ".github",
+      "fixlab",
+      "repository-profile.json"
+    );
+    if (!existsSync(profilePath)) {
+      return textResult({
+        repository: repositoryPath,
+        profileReady: false,
+        error: "repository profile is missing; run fixlab init"
+      });
+    }
+    const rawProfile = JSON.parse(readFileSync(profilePath, "utf8"));
+    const profile = migrateProfile(rawProfile);
+    return textResult({
+      repository: repositoryPath,
+      profileReady: true,
+      profilePath,
+      schemaVersion: profile.schemaVersion,
+      workspaceType: profile.workspaceType ?? "repository",
+      provider: publicProviderMetadata(profile.provider),
+      guidance: publicGuidanceSettings(repositoryPath, profile.guidance),
+      ai: publicModelPreferences(profile.ai),
+      componentCount: profile.components.length,
+      components: profile.components,
+      environments: profile.environments ?? [],
+      profileRequiresMigration: rawProfile.schemaVersion !== 2
+    });
+  }
   if (params.name === "fixlab_inspect_repository") {
     return textResult(inspectRepository(repository));
   }
@@ -271,7 +793,7 @@ async function handleMessage(message) {
       },
       serverInfo: {
         name: "fixlab",
-        version: "0.5.1"
+        version: "0.6.1"
       }
     });
     return;

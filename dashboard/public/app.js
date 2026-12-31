@@ -1,4 +1,7 @@
 import { workItemsRequest } from "./work-item-intake.js";
+import { buildAdoTestFile } from "./test-specifications.js";
+import { summaryText as recordedSummaryText } from "./job-summary.js";
+import { createJobWordDocument, relatedJobLinks } from "./office-documents.js";
 
 const stageNames = [
   "intake",
@@ -12,11 +15,7 @@ const stageNames = [
 ];
 
 function summaryText(value) {
-  const result = String(value ?? "").replace(/\s+/gu, " ").trim().slice(0, 2000);
-  if (/(?:password|passwd|secret|token|authorization|bearer|cookie|connection.?string|private.?key)/iu.test(result)) {
-    return "[Sensitive detail omitted]";
-  }
-  return result.replace(/https?:\/\/\S+/giu, "[Link omitted]") || "Not verified";
+  return String(value ?? "").trim() ? recordedSummaryText(value) : "Not verified";
 }
 
 function jobSummarySections(job) {
@@ -89,10 +88,14 @@ function jobSummarySections(job) {
 const form = document.querySelector("#job-form");
 const startButton = document.querySelector("#start-button");
 const formError = document.querySelector("#form-error");
+let jobSubmissionError = "";
+let dashboardAvailability = "unknown";
 const readinessElement = document.querySelector("#readiness");
 const modelControl = document.querySelector("#model-control");
 const modelSelect = document.querySelector("#model");
 let modelConfigured = false;
+let modelSelectionExplicit = false;
+modelSelect.addEventListener("change", () => { modelSelectionExplicit = true; });
 const stagesElement = document.querySelector("#stages");
 const validationPanel = document.querySelector("#validation-panel");
 const validationSummary = document.querySelector("#validation-summary");
@@ -135,6 +138,21 @@ async function controlValidation(action) {
 validationRunSelection.addEventListener("click", () => controlValidation("run"));
 validationComplete.addEventListener("click", () => controlValidation("complete"));
 const jobStatusElement = document.querySelector("#job-status");
+const jobUsageElement = document.querySelector("#job-usage");
+const testingRunnerSelect = document.querySelector("#testing-runner");
+const testFileInput = document.querySelector("#test-files");
+const adoTestSource = document.querySelector("#ado-test-source");
+const adoTestChildren = document.querySelector("#ado-test-children");
+const adoTestLoad = document.querySelector("#ado-test-load");
+const adoTestClear = document.querySelector("#ado-test-clear");
+const adoTestMessage = document.querySelector("#ado-test-message");
+const adoTestList = document.querySelector("#ado-test-cases");
+let importedTestCases = [];
+let importedTestReferences = [];
+let selectedTestCaseIds = new Set();
+let loadedTestSource = "";
+let importingTestCases = false;
+let submittingJob = false;
 const testEvidenceElement = document.querySelector("#test-evidence");
 const testEvidenceScenario = document.querySelector(
   "#test-evidence-scenario"
@@ -144,6 +162,8 @@ const testMutationMode = document.querySelector("#test-mutation-mode");
 const queuePanel = document.querySelector("#queue-panel");
 const queueCount = document.querySelector("#queue-count");
 const queueList = document.querySelector("#queue-list");
+const queuedOnly = document.querySelector("#jobs-queued-only");
+queuedOnly.addEventListener("change", () => { renderQueue(...latestQueueSnapshot); });
 const jobLifecycleStatus = document.querySelector("#job-lifecycle-status");
 const holdJobButton = document.querySelector("#hold-job");
 const resumeHeldJobButton = document.querySelector("#resume-held-job");
@@ -210,6 +230,22 @@ function updatePostRequestsOption() {
   plan.textContent = phases.length
     ? `Configured DEV sequence: ${phases.map(phase => `${phase.command} (in ${phase.workingDirectory})`).join(" → ")}. Business writes require a fresh synthetic pass and reviewed DEV access. Other environments and explicit read-only choices cannot run the write phase.`
     : "";
+  const hostedGuidance = document.querySelector("#hosted-browser-guidance");
+  const browserTarget = document.querySelector("#playwright-target")?.value;
+  const hosted = form.querySelector('[name="mode"]:checked')?.value === "playwright-only" &&
+    browserTarget && browserTarget !== "local";
+  hostedGuidance.hidden = !hosted;
+  if (hosted) {
+    const target = repositoryReadiness?.browserTargets?.find((item) => item.id === browserTarget);
+    const access = document.querySelector('[name="testMutationMode"]').value === "none"
+      ? "This run explicitly selects read-only."
+      : target?.writeMode === "approved-write"
+        ? "The saved target scope authorizes hosted browser-only updates within its API bases and methods without another per-job grant."
+        : target?.writeMode === "none"
+          ? "The saved target is read-only."
+          : "Review the saved target scope in Live-test access before starting.";
+    hostedGuidance.textContent = `${access} Stricter read-only policies, authentication, runtime permissions and organization restrictions still apply. The repository helper must enforce the scope; FixLab does not enforce network requests. Hosted jobs do not change repository source, configuration, branches or PRs; job-owned transient tests are separate.`;
+  }
   allowDevWritesInput.closest("label").hidden = persistentDevApi;
   allowPostRequestsInput.closest("label").hidden = persistentDevApi;
   const scope = repositoryReadiness?.postBaseEnvironments?.includes(environment) ? "base" : "endpoint";
@@ -261,6 +297,241 @@ allowDevWritesInput.addEventListener("change", () => {
 });
 targetEnvironmentSelect.addEventListener("change", updatePostRequestsOption);
 document.querySelector('[name="testMutationMode"]').addEventListener("change", updatePostRequestsOption);
+const liveAccessForm = document.querySelector("#live-access-form");
+const liveAccessEnvironments = document.querySelector("#live-access-environments");
+const liveAccessSave = document.querySelector("#live-access-save");
+const liveAccessMessage = document.querySelector("#live-access-message");
+let liveAccessRevision = null;
+
+function renderBrowserSettings(settings) {
+  liveAccessRevision = settings.revision;
+  liveAccessEnvironments.replaceChildren();
+  for (const environment of ["dev", "sit", "uat"]) {
+    const target = settings.targets.find((entry) => entry.environment.toLowerCase() === environment);
+    const scope = settings.writeScopes[environment];
+    const fieldset = document.createElement("fieldset");
+    fieldset.dataset.environment = environment;
+    fieldset.dataset.targetId = target?.id ?? "";
+    fieldset.dataset.methods = JSON.stringify(scope?.methods ?? ["POST", "PUT", "PATCH"]);
+    const legend = document.createElement("legend");
+    legend.textContent = environment.toUpperCase();
+    fieldset.append(legend);
+    const appendControl = (caption, control, name) => {
+      control.id = `live-${environment}-${name}`;
+      control.dataset.field = name;
+      const label = document.createElement("label");
+      label.htmlFor = control.id;
+      label.textContent = caption;
+      fieldset.append(label, control);
+    };
+    const url = document.createElement("input");
+    url.type = "url";
+    url.maxLength = 2000;
+    url.placeholder = "https://app.environment.example.test";
+    url.value = target?.url ?? "";
+    appendControl(`${environment.toUpperCase()} live UI address`, url, "url");
+    const access = document.createElement("select");
+    access.append(new Option("Read-only", "read-only"), new Option("Authorize scoped hosted updates", "updates"));
+    access.value = scope?.enabled ? "updates" : "read-only";
+    appendControl(`${environment.toUpperCase()} test access`, access, "access");
+    const bases = document.createElement("textarea");
+    bases.rows = 3;
+    bases.maxLength = 16000;
+    bases.placeholder = "https://api.environment.example.test/v1/";
+    bases.value = (scope?.baseUrls ?? []).join("\n");
+    appendControl(`${environment.toUpperCase()} approved API bases (one per line)`, bases, "bases");
+    const updateRequired = () => {
+      url.required = access.value === "updates";
+      bases.required = access.value === "updates";
+    };
+    access.addEventListener("change", updateRequired);
+    updateRequired();
+    const methods = document.createElement("p");
+    methods.className = "guidance";
+    methods.textContent = `Configured methods: ${JSON.parse(fieldset.dataset.methods).join(", ")}. Enabling this scope authorizes matching hosted browser-only updates unless a stricter read-only choice or policy applies. The repository helper must enforce the scope; FixLab does not enforce network requests. Leave an unused environment blank.`;
+    fieldset.append(methods);
+    liveAccessEnvironments.append(fieldset);
+  }
+  liveAccessSave.disabled = false;
+}
+
+async function refreshBrowserSettings() {
+  liveAccessSave.disabled = true;
+  try {
+    const settings = await fetchJson("/api/browser-settings");
+    renderBrowserSettings(settings);
+    liveAccessMessage.textContent = `Settings loaded. Changes apply only after saving.${settings.notice ? ` ${settings.notice}` : ""}`;
+    liveAccessMessage.className = "guidance";
+  } catch (error) {
+    liveAccessMessage.textContent = error.message;
+    liveAccessMessage.className = "error";
+  }
+}
+
+liveAccessForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const fieldsets = [...liveAccessEnvironments.querySelectorAll("fieldset")];
+  const environments = fieldsets.map((fieldset) => ({
+    environment: fieldset.dataset.environment,
+    targetId: fieldset.dataset.targetId,
+    url: fieldset.querySelector('[data-field="url"]').value.trim(),
+    allowUpdates: fieldset.querySelector('[data-field="access"]').value === "updates",
+    baseUrls: fieldset.querySelector('[data-field="bases"]').value.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
+    methods: JSON.parse(fieldset.dataset.methods)
+  }));
+  if (environments.some((environment) => environment.allowUpdates) &&
+      !window.confirm("Save these persistent DEV/SIT/UAT update scopes? They authorize matching hosted browser-only jobs to update the listed API bases and methods without another per-job grant, subject to read-only choices, authentication and stricter policies. The repository helper must enforce the scope; FixLab does not enforce network requests. No job will start now.")) {
+    return;
+  }
+  liveAccessSave.disabled = true;
+  fieldsets.forEach((fieldset) => { fieldset.disabled = true; });
+  try {
+    const settings = await fetchJson("/api/browser-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: liveAccessRevision, environments })
+    });
+    renderBrowserSettings(settings);
+    liveAccessMessage.textContent = `Live-test settings saved. Enabled scopes authorize matching hosted browser-only updates subject to read-only choices and stricter policies; repository helpers must enforce them.${settings.notice ? ` ${settings.notice}` : ""}`;
+    liveAccessMessage.className = "guidance";
+    await refresh();
+  } catch (error) {
+    liveAccessMessage.textContent = error.message;
+    liveAccessMessage.className = "error";
+  } finally {
+    fieldsets.forEach((fieldset) => { fieldset.disabled = false; });
+    liveAccessSave.disabled = false;
+  }
+});
+document.querySelector("#live-access-reload").addEventListener("click", refreshBrowserSettings);
+
+const liveConfigForm = document.querySelector("#live-config-form");
+const liveConfigMode = document.querySelector("#live-config-mode");
+const liveConfigMessage = document.querySelector("#live-config-message");
+const liveDiscoveryMessage = document.querySelector("#live-config-discovery-message");
+const liveConfigSave = document.querySelector("#live-config-save");
+const liveConfigFields = {
+  appDirectory: "#live-config-app-directory", appCommand: "#live-config-app-command",
+  port: "#live-config-port", healthUrl: "#live-config-health",
+  testDirectory: "#live-config-test-directory", testCommand: "#live-config-test-command",
+  authRequired: "#live-config-auth-required", authCommand: "#live-config-auth-command",
+  authPaths: "#live-config-auth-paths", proofCommand: "#live-config-proof", apiOrigins: "#live-config-origins"
+};
+const liveConfigDrafts = new Map();
+let liveConfigRevision = null;
+let liveConfigPreviousMode = "browser";
+let liveSuggestions = { applications: [], runners: [] };
+
+function liveConfigInput() {
+  const values = Object.fromEntries(Object.entries(liveConfigFields).map(([name, selector]) =>
+    [name, document.querySelector(selector).value.trim()]));
+  return {
+    ...values, mode: liveConfigMode.value,
+    authRequired: values.authRequired === "" ? null : values.authRequired === "yes",
+    authPaths: values.authPaths.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
+    apiOrigins: values.apiOrigins.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean)
+  };
+}
+
+function renderLiveConfigFields(configuration = {}) {
+  for (const [name, selector] of Object.entries(liveConfigFields)) {
+    let value = configuration[name] ?? "";
+    if (name === "authRequired") { value = value === true ? "yes" : value === false ? "no" : ""; }
+    if (Array.isArray(value)) { value = value.join("\n"); }
+    document.querySelector(selector).value = String(value);
+  }
+  document.querySelector("#live-config-auth-fields").hidden =
+    document.querySelector("#live-config-auth-required").value !== "yes";
+  document.querySelector("#live-config-api-fields").hidden = liveConfigMode.value !== "api";
+}
+
+function renderLiveSuggestions() {
+  for (const [selector, entries, placeholder] of [
+    ["#live-config-app-suggestion", liveSuggestions.applications, "Select an application"],
+    ["#live-config-runner-suggestion", liveSuggestions.runners, "Select a runner"]
+  ]) {
+    const select = document.querySelector(selector);
+    select.replaceChildren(new Option(placeholder, ""), ...entries.map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.kind === liveConfigMode.value || entry.kind === "both")
+      .map(({ entry, index }) => new Option(`${entry.directory} — ${entry.command} (${entry.source})`, String(index))));
+  }
+}
+
+async function refreshLiveConfig() {
+  liveConfigSave.disabled = true;
+  try {
+    const result = await fetchJson("/api/live-test-configuration");
+    liveConfigRevision = result.revision;
+    liveConfigMode.value = result.configuration.mode;
+    liveConfigPreviousMode = result.configuration.mode;
+    liveConfigDrafts.clear();
+    renderLiveConfigFields(result.configuration);
+    renderLiveSuggestions();
+    liveConfigSave.disabled = false;
+    const hidden = result.configuration.hidden;
+    liveConfigMessage.textContent = hidden?.length
+      ? `Saved value not shown for safety: ${hidden.join(", ")}. It is still in the repository profile; enter a replacement without secrets to save.`
+      : "Settings loaded. Changes are saved only when you choose Save.";
+    return true;
+  } catch (error) {
+    liveConfigMessage.textContent = error.message;
+    return false;
+  }
+}
+
+document.querySelector("#live-config-reload").addEventListener("click", refreshLiveConfig);
+document.querySelector("#live-config-auth-required").addEventListener("change", () => {
+  document.querySelector("#live-config-auth-fields").hidden =
+    document.querySelector("#live-config-auth-required").value !== "yes";
+});
+liveConfigMode.addEventListener("change", () => {
+  const previous = liveConfigInput();
+  previous.mode = liveConfigPreviousMode;
+  liveConfigDrafts.set(liveConfigPreviousMode, previous);
+  liveConfigPreviousMode = liveConfigMode.value;
+  renderLiveConfigFields(liveConfigDrafts.get(liveConfigMode.value));
+  renderLiveSuggestions();
+});
+document.querySelector("#live-config-discover").addEventListener("click", async () => {
+  try {
+    liveSuggestions = await fetchJson("/api/live-test-discovery");
+    renderLiveSuggestions();
+    liveDiscoveryMessage.textContent = `Found ${liveSuggestions.applications.length} applications and ${liveSuggestions.runners.length} runners. Review each choice.`;
+  } catch (error) { liveDiscoveryMessage.textContent = error.message; }
+});
+document.querySelector("#live-config-apply").addEventListener("click", () => {
+  const appIndex = document.querySelector("#live-config-app-suggestion").value;
+  const runnerIndex = document.querySelector("#live-config-runner-suggestion").value;
+  const app = appIndex === "" ? null : liveSuggestions.applications[Number(appIndex)];
+  const runner = runnerIndex === "" ? null : liveSuggestions.runners[Number(runnerIndex)];
+  if (!app && !runner) { liveDiscoveryMessage.textContent = "Select an application or runner first."; return; }
+  for (const [name, value] of Object.entries({
+    appDirectory: app?.directory, appCommand: app?.command, port: app?.port,
+    healthUrl: app?.healthUrl, testDirectory: runner?.directory, testCommand: runner?.command
+  })) {
+    const field = document.querySelector(liveConfigFields[name]);
+    if (!field.value && value !== undefined && value !== null) { field.value = String(value); }
+  }
+  liveDiscoveryMessage.textContent = "Suggestions filled empty fields only. Review all values and authentication.";
+});
+liveConfigForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  liveConfigSave.disabled = true;
+  try {
+    const result = await fetchJson("/api/live-test-configuration", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision: liveConfigRevision, configuration: liveConfigInput() })
+    });
+    liveConfigRevision = result.revision;
+    renderLiveConfigFields(result.configuration);
+    liveConfigMessage.textContent = result.configuration.mode === "api"
+      ? "API settings saved. No API checks were run; review the applicable readiness and validation gates."
+      : "Live-test setup saved for this repository. No sign-in or tests were run.";
+    await refresh();
+  } catch (error) { liveConfigMessage.textContent = error.message; }
+  finally { liveConfigSave.disabled = false; }
+});
+
 const jobInputPanel = document.querySelector("#job-input-panel");
 const jobInputTitle = document.querySelector("#job-input-title");
 const jobInputCount = document.querySelector("#job-input-count");
@@ -399,6 +670,111 @@ workspaceRecoveryStart.addEventListener("click", async () => {
     workspaceRecoveryReview.disabled = false;
     workspaceRecoveryCancel.disabled = false;
   }
+});
+
+const dirtyWorkPanel = document.querySelector("#dirty-work-panel");
+const dirtyWorkReview = document.querySelector("#dirty-work-review");
+const dirtyWorkPlan = document.querySelector("#dirty-work-plan");
+const dirtyWorkCancel = document.querySelector("#dirty-work-cancel");
+const dirtyWorkMessage = document.querySelector("#dirty-work-message");
+const dirtyWorkResult = document.querySelector("#dirty-work-result");
+let dirtyWorkSelection = null;
+let dirtyWorkBusy = false;
+let dirtyWorkDiscarded = null;
+
+function clearDirtyWorkPlan() {
+  dirtyWorkSelection = null;
+  dirtyWorkPlan.hidden = true;
+}
+
+function renderDirtyWork(job, isActive) {
+  const available = isActive && job?.status === "blocked" &&
+    job.branchSyncIssue === "uncommitted" && !job.executorStopping;
+  dirtyWorkPanel.hidden = !available;
+  if (!available || (dirtyWorkSelection &&
+      (dirtyWorkSelection.jobId !== job.id || dirtyWorkSelection.instanceId !== dashboardInstanceId))) {
+    clearDirtyWorkPlan();
+  }
+  dirtyWorkReview.disabled = dirtyWorkBusy;
+  dirtyWorkCancel.disabled = dirtyWorkBusy;
+  dirtyWorkResult.hidden = !isActive || dirtyWorkDiscarded?.jobId !== job?.id ||
+    dirtyWorkDiscarded?.instanceId !== dashboardInstanceId;
+  dirtyWorkResult.textContent = dirtyWorkResult.hidden ? "" :
+    "Reviewed changes were deleted; existing stashes were not changed.";
+}
+
+dirtyWorkReview.addEventListener("click", async () => {
+  clearDirtyWorkPlan();
+  const jobId = activeJob?.id;
+  const instanceId = dashboardInstanceId;
+  if (!jobId || !instanceId) {
+    dirtyWorkMessage.textContent = "The job or dashboard changed. Refresh before reviewing.";
+    return;
+  }
+  dirtyWorkBusy = true;
+  dirtyWorkReview.disabled = true;
+  dirtyWorkMessage.textContent = "Reviewing files; nothing has been changed...";
+  try {
+    const plan = await fetchJson("/api/job/dirty-plan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, jobId })
+    });
+    if (activeJob?.id !== jobId || dashboardInstanceId !== instanceId ||
+        plan.jobId !== jobId || plan.instanceId !== instanceId ||
+        typeof plan.repository !== "string" || typeof plan.branch !== "string" ||
+        typeof plan.head !== "string" || typeof plan.baseBranch !== "string" ||
+        !Array.isArray(plan.files) || !plan.files.every((file) => typeof file === "string")) {
+      throw new Error("The job changed or the deletion plan was incomplete. Review again.");
+    }
+    dirtyWorkSelection = plan;
+    dirtyWorkPlan.textContent = `Repository: ${plan.repository}\nBranch: ${plan.branch}\nHEAD: ${plan.head}\nBase: ${plan.baseBranch}\nJob: ${plan.jobId}\nFiles to delete:\n${plan.files.length ? plan.files.join("\n") : "None"}`;
+    dirtyWorkPlan.hidden = false;
+    if (!plan.available) {
+      dirtyWorkMessage.textContent = plan.reason || "This plan cannot be applied. Handle the changes manually.";
+      return;
+    }
+    if (!window.confirm(
+      `Permanently delete these uncommitted changes?\n\n${dirtyWorkPlan.textContent}\n\nNo stash will be created. FixLab will retry preparing a new job branch from the selected base. Existing stashes and protected local files will not be deleted.`
+    )) {
+      clearDirtyWorkPlan();
+      dirtyWorkMessage.textContent = "No files changed.";
+      return;
+    }
+    const result = await fetchJson("/api/job/dirty-apply", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, jobId, planId: plan.planId, confirmed: true })
+    });
+    if (result.status !== "discarded") {
+      throw new Error("Deletion result was unclear. Inspect the repository before retrying.");
+    }
+    dirtyWorkDiscarded = { instanceId, jobId };
+    dirtyWorkResult.textContent = "Reviewed changes were deleted; existing stashes were not changed.";
+    dirtyWorkResult.hidden = false;
+    clearDirtyWorkPlan();
+    try {
+      await fetchJson("/api/job/input", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedInstanceId: instanceId, expectedJobId: jobId, action: "retry",
+          details: "The reviewed uncommitted changes were deleted. Retry preparing this job's branch." })
+      });
+      dirtyWorkMessage.textContent = "Changes deleted; the same job is retrying.";
+    } catch (error) {
+      dirtyWorkMessage.textContent = `Changes were deleted, but the job did not resume: ${error.message}`;
+    }
+    await refresh();
+  } catch (error) {
+    clearDirtyWorkPlan();
+    dirtyWorkMessage.textContent = `${error.message} You can handle the changes manually before resuming.`;
+  } finally {
+    dirtyWorkBusy = false;
+    dirtyWorkReview.disabled = false;
+  }
+});
+
+dirtyWorkCancel.addEventListener("click", () => {
+  if (dirtyWorkBusy) { return; }
+  clearDirtyWorkPlan();
+  dirtyWorkMessage.textContent = "No files changed. Handle the changes manually before resuming.";
 });
 
 let runtimeHelperDirectory = "";
@@ -1102,6 +1478,7 @@ const playwrightCheck = document.querySelector("#playwright-check");
 const playwrightConnect = document.querySelector("#playwright-connect");
 const playwrightTarget = document.querySelector("#playwright-target");
 let selectedAuthenticationReady = false;
+let playwrightTargetChosen = false;
 const frontendStatusBadge = document.querySelector("#frontend-status");
 const frontendGuidance = document.querySelector("#frontend-guidance");
 const frontendStart = document.querySelector("#frontend-start");
@@ -1185,10 +1562,11 @@ const summaryButton = document.querySelector("#job-summary-open");
 const summaryDialog = document.querySelector("#job-summary-dialog");
 const summaryContent = document.querySelector("#job-summary-content");
 let summarySelection = null;
+let detailsDocumentSelection = null;
 
 function renderSummary() {
   summaryContent.replaceChildren();
-  const job = summarySelection?.instanceId === dashboardInstanceId
+  const job = summarySelection?.instanceId === dashboardInstanceId && summarySelection.repository === dashboardRepository
     ? observedJobs.get(summarySelection.jobId) : null;
   if (!job) {
     summaryContent.textContent = "This job's evidence is unavailable or the dashboard changed. Close and reopen the summary for the selected job.";
@@ -1205,19 +1583,119 @@ function renderSummary() {
     }
     summaryContent.append(heading, list);
   }
+  const links = relatedJobLinks(job);
+  const heading = document.createElement("h3");
+  heading.textContent = "Related work items and pull requests";
+  summaryContent.append(heading);
+  if (!links.length) {
+    const missing = document.createElement("p");
+    missing.textContent = "No work-item or pull-request links were recorded.";
+    summaryContent.append(missing);
+  }
+  for (const link of links) {
+    const paragraph = document.createElement("p");
+    const anchor = document.createElement("a");
+    anchor.href = link.url;
+    anchor.textContent = link.label;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    paragraph.append(anchor);
+    summaryContent.append(paragraph);
+  }
 }
 
-summaryButton.addEventListener("click", () => {
-  if (draftingConversation || !observedJobs.has(selectedJobId)) {return;}
-  summarySelection = { instanceId: dashboardInstanceId, jobId: selectedJobId };
+let summaryReturnFocus = null;
+function openJobSummary(jobId) {
+  if (!observedJobs.has(jobId)) {return;}
+  summaryReturnFocus = {
+    element: document.activeElement,
+    reportJobId: document.activeElement.dataset.reportJobId
+  };
+  selectJob(jobId);
+  summarySelection = { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId };
   renderSummary();
-  summaryDialog.showModal();
+  if (!summaryDialog.open) {summaryDialog.showModal();}
+}
+summaryButton.addEventListener("click", () => {
+  if (!draftingConversation) {openJobSummary(selectedJobId);}
+});
+function documentEvidenceJob(job) {
+  const detail = job.engineeringSummary;
+  const gates = Array.isArray(job.validation?.gates) ? job.validation.gates : [];
+  const stages = { ...job.stages };
+  const append = (name, lines) => {
+    const recorded = stages[name] ?? {};
+    const values = [...lines, ...(recorded.message ? [`Recorded stage message: ${recorded.message}`] : [])];
+    const bounded = values.slice(0, 7).map((value) => {
+      const text = summaryText(value);
+      return text.length > 230 ? `${text.slice(0, 227)}...` : text;
+    });
+    if (values.length > bounded.length) {bounded.push("Additional recorded details omitted; review the job summary.");}
+    stages[name] = {
+      ...recorded,
+      message: bounded.join(" | ")
+    };
+  };
+  append("diagnosis", detail ? [
+    `Recorded engineering explanation source: ${summaryText(job.engineeringSummaryOrigin)}`,
+    `Problem: ${summaryText(detail.problem)}`,
+    `Expected behavior: ${summaryText(detail.expectedBehavior)}`,
+    `Actual behavior: ${summaryText(detail.actualBehavior)}`,
+    `Root cause: ${summaryText(detail.rootCause)}`
+  ] : ["Detailed engineering explanation was not recorded."]);
+  append("fix", detail ? [
+    `Code fix: ${summaryText(detail.codeFix)}`,
+    ...(Array.isArray(detail.changedFiles) ? detail.changedFiles.map((file) => `Changed file: ${summaryText(file)}`) : []),
+    `Commit reference: ${summaryText(detail.commit)}`
+  ] : ["Detailed code changes were not recorded."]);
+  append("review", detail ? [
+    ...(Array.isArray(detail.workarounds) ? detail.workarounds.map((item) => `Workaround: ${summaryText(item)}`) : []),
+    ...(Array.isArray(detail.risks) ? detail.risks.map((item) => `Risk: ${summaryText(item)}`) : []),
+    ...(Array.isArray(detail.regression) ? detail.regression.map((item) => `Regression: ${summaryText(item)}`) : [])
+  ] : []);
+  append("live-test", [
+    `Configured gate scope: ${summaryText(job.validation?.scope)}`,
+    ...(gates.length ? gates.map((gate) =>
+      `Gate ${summaryText(gate.id)}: ${summaryText(gate.status)} (${gate.required ? "required" : "optional or not applicable"})${gate.summary ? ` - ${summaryText(gate.summary)}` : ""}${gate.reason ? ` - ${summaryText(gate.reason)}` : ""}`)
+      : ["No executor-backed gate results recorded."])
+  ]);
+  return { ...job, stages };
+}
+
+function downloadJobDocument(jobId, kind) {
+  const job = observedJobs.get(jobId);
+  if (!job) {return;}
+  const evidence = documentEvidenceJob(job);
+  const file = createJobWordDocument(evidence, stageNames, kind);
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `fixlab-${kind === "spec" ? "summary" : kind}-${String(job.id).replace(/[^a-z0-9_-]/giu, "").slice(0, 100)}.docx`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+document.querySelector("#job-report-download").addEventListener("click", () => {
+  if (summarySelection?.instanceId === dashboardInstanceId && summarySelection.repository === dashboardRepository) {
+    downloadJobDocument(summarySelection.jobId, "report");
+  }
+});
+document.querySelector("#job-spec-download").addEventListener("click", () => {
+  if (detailsDocumentSelection?.instanceId === dashboardInstanceId &&
+      detailsDocumentSelection.repository === dashboardRepository) {
+    downloadJobDocument(detailsDocumentSelection.jobId, "spec");
+  }
 });
 document.querySelector("#job-summary-close").addEventListener("click", () => summaryDialog.close());
 summaryDialog.addEventListener("close", () => {
   summarySelection = null;
   summaryContent.replaceChildren();
-  summaryButton.focus();
+  const replacement = summaryReturnFocus?.reportJobId
+    ? [...queueList.querySelectorAll("[data-report-job-id]")].find(
+      (button) => button.dataset.reportJobId === summaryReturnFocus.reportJobId
+    )
+    : null;
+  (summaryReturnFocus?.element.isConnected ? summaryReturnFocus.element : replacement ?? summaryButton).focus();
+  summaryReturnFocus = null;
 });
 const auditButton = document.querySelector("#job-audit-open");
 const diagnosticsDownload = document.querySelector("#job-diagnostics-download");
@@ -1311,10 +1789,36 @@ const expandedJobIds = new Set();
 let renderedEvidenceJobId = null;
 let playwrightEvidenceRequestId = 0;
 let repositoryCatalog = [];
+let savedWorkspaces = [];
 let workspaceSignature = "";
 let memorySignature = "";
 let draftingConversation = false;
+let showEmptyDetails = false;
 const chatThread = document.querySelector("#chat-thread");
+const conversationPanel = document.querySelector("#chat-view");
+const conversationFullscreen = document.querySelector("#conversation-fullscreen");
+const conversationDialog = document.querySelector("#conversation-dialog");
+const conversationHome = conversationPanel.parentElement;
+const conversationNextSibling = conversationPanel.nextElementSibling;
+let conversationReturnFocus = conversationFullscreen;
+
+conversationFullscreen.addEventListener("click", () => {
+  if (conversationDialog.open) {
+    conversationDialog.close();
+    return;
+  }
+  conversationReturnFocus = conversationFullscreen;
+  conversationDialog.append(conversationPanel);
+  conversationFullscreen.textContent = "Exit full screen";
+  conversationDialog.showModal();
+});
+conversationDialog.addEventListener("close", () => {
+  conversationHome.insertBefore(conversationPanel, conversationNextSibling);
+  conversationFullscreen.textContent = "Expand conversation to full screen";
+  if (conversationReturnFocus.getClientRects().length) {
+    conversationReturnFocus.focus();
+  }
+});
 const conversationTitle = document.querySelector("#conversation-state-title");
 const conversationDetail = document.querySelector("#conversation-state-detail");
 const needsResponse = document.querySelector("#needs-response");
@@ -1335,13 +1839,45 @@ for (const panel of document.querySelectorAll("[data-area]")) {
   document.getElementById(panel.dataset.area).append(panel);
 }
 document.querySelector("#chat-panels").append(document.querySelector("#new-job-panel"));
-document.querySelector("#details-view").prepend(queuePanel);
-chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel);
+const jobSidebar = document.querySelector("#job-sidebar");
+jobSidebar.append(queuePanel);
+const jobsToggle = document.querySelector("#jobs-toggle");
+const jobsTableToggle = document.querySelector("#jobs-table-toggle");
+function setJobsTableView(table) {
+  jobSidebar.classList.toggle("jobs-table", table);
+  jobsTableToggle.setAttribute("aria-pressed", String(table));
+  jobsTableToggle.textContent = table ? "Card view" : "Table view";
+  document.querySelector("#jobs-table-hint").hidden = !table;
+  document.querySelector("#jobs-history").tabIndex = table ? 0 : -1;
+}
+function setJobsExpanded(expanded) {
+  jobSidebar.classList.toggle("jobs-expanded", expanded);
+  document.querySelector(".workspace").classList.toggle("jobs-expanded", expanded);
+  jobsToggle.setAttribute("aria-expanded", String(expanded));
+  jobsToggle.textContent = expanded ? "Show less" : "Show history details";
+  jobsTableToggle.hidden = !expanded;
+  if (!expanded) { setJobsTableView(false); }
+}
+jobsToggle.addEventListener("click", () => {
+  setJobsExpanded(jobsToggle.getAttribute("aria-expanded") !== "true");
+});
+jobsTableToggle.addEventListener("click", () => {
+  setJobsTableView(jobsTableToggle.getAttribute("aria-pressed") !== "true");
+});
+chatThread.before(runtimePanel, runtimeBatchResult, permissionPanel, sourceEditReviewPanel);
 
 export function openWorkspaceSection(id) {
+  if (!document.querySelector("#setup-dialog").hidden) { setDashboardMode("workspace"); }
+  if (id === "queue-panel") {
+    setJobsExpanded(true);
+  }
   const section = document.getElementById(id);
   if (!section) {
     throw new Error(`Unknown workspace section: ${id}`);
+  }
+  if (id === "details-group") {
+    showEmptyDetails = true;
+    section.hidden = false;
   }
   if (workspaceTools.contains(section)) {
     workspaceTools.hidden = false;
@@ -1351,8 +1887,8 @@ export function openWorkspaceSection(id) {
       ancestor.open = true;
     }
   }
-  const navigationId = workspaceTools.contains(section)
-    ? id === "queue-panel" ? id : section.closest(".inspector-group")?.id
+  const navigationId = id === "details-group" || id === "queue-panel" ? id : workspaceTools.contains(section)
+    ? section.closest(".inspector-group")?.id
     : "chat-view";
   for (const button of document.querySelectorAll(".workspace-navigation [data-open]")) {
     if (button.dataset.open === navigationId) {
@@ -1388,12 +1924,20 @@ document.querySelector("#add-local-repository").addEventListener("click", () => 
   setNavigationExpanded(false);
 });
 document.querySelectorAll("[data-open]").forEach((button) => {
-  button.addEventListener("click", () => openWorkspaceSection(button.dataset.open));
+  button.addEventListener("click", () => {
+    if (button.dataset.open === "chat-view" && approvalCount(activeJob)) {
+      selectJob(activeJob.id);
+      openWorkspaceSection("chat-view");
+      focusPendingApproval();
+    } else { openWorkspaceSection(button.dataset.open); }
+  });
 });
 document.querySelector("#new-conversation").addEventListener("click", () => {
+  jobSubmissionError = "";
   pendingWatcherHandoff = null;
   document.querySelector("#watcher-handoff-notice").hidden = true;
   draftingConversation = true;
+  showEmptyDetails = false;
   renderJob(null, activeJob);
   openWorkspaceSection("new-job-panel");
   requestInput.focus();
@@ -1409,14 +1953,36 @@ document.querySelectorAll("[data-suggestion]").forEach((button) => {
     requestInput.focus();
   });
 });
-needsResponse.addEventListener("click", () => {
-  const panel = [runtimePanel, permissionPanel, jobInputPanel].find((element) => !element.hidden);
+function focusPendingApproval() {
+  const panel = [runtimePanel, permissionPanel, sourceEditReviewPanel, workspaceRecoveryPanel, jobInputPanel]
+    .find((element) => !element.hidden);
   if (panel) {
-    openWorkspaceSection("chat-view");
     panel.scrollIntoView({ behavior: "smooth", block: "center" });
     panel.querySelector("button:not([hidden]):not(:disabled), textarea:not([hidden])")?.focus();
   }
+}
+needsResponse.addEventListener("click", () => {
+  openWorkspaceSection("chat-view");
+  focusPendingApproval();
 });
+
+function approvalCount(job) {
+  if (!job) { return 0; }
+  const requests = job.runtimeRequests ?? [];
+  return requests.length + Number(Boolean(job.permissionRequest)) +
+    Number(Boolean(job.sourceEditReview && !requests.some((request) => request.id === job.sourceEditReview.requestId))) +
+    Number(Boolean(job.workspaceReview));
+}
+
+function renderApprovalIndicator(job) {
+  const count = approvalCount(job);
+  for (const id of ["chat-approval-badge", "menu-approval-badge"]) {
+    const badge = document.getElementById(id);
+    badge.hidden = count === 0;
+    badge.textContent = count ? `Approval needed (${count})` : "";
+  }
+  document.title = count ? `(${count}) Approval needed - FixLab` : "FixLab";
+}
 
 function renderRepositoryCatalog() {
   const list = document.querySelector("#repository-list");
@@ -1448,6 +2014,27 @@ function renderRepositoryCatalog() {
     link.append(name, status);
     list.append(link);
   }
+  const listed = new Set([...repositories.keys()].map((path) => path.toLowerCase()));
+  for (const saved of savedWorkspaces) {
+    if (listed.has(saved.path.toLowerCase())) { continue; }
+    const item = document.createElement(saved.current ? "a" : "button");
+    item.className = "repository-link";
+    item.title = saved.path;
+    const name = document.createElement("strong");
+    name.textContent = saved.name;
+    const status = document.createElement("small");
+    status.textContent = saved.current ? "Current workspace" : "Saved, open on demand";
+    item.append(name, status);
+    if (saved.current) {
+      item.href = "/";
+      item.setAttribute("aria-current", "page");
+      list.prepend(item);
+    } else {
+      item.type = "button";
+      item.addEventListener("click", () => openWorkspace(saved.path, item));
+      list.append(item);
+    }
+  }
 }
 
 async function refreshRepositories() {
@@ -1455,6 +2042,9 @@ async function refreshRepositories() {
   const message = document.querySelector("#repositories-message");
   button.disabled = true;
   try {
+    const saved = await fetchJson("/api/workspaces").catch(() => null);
+    savedWorkspaces = saved?.available ? saved.workspaces : [];
+    renderRepositoryCatalog();
     const body = await fetchJson("/api/repositories");
     repositoryCatalog = body.repositories;
     renderRepositoryCatalog();
@@ -1470,10 +2060,12 @@ async function refreshRepositories() {
 document.querySelector("#repositories-refresh").addEventListener("click", refreshRepositories);
 
 function renderConversation(job, isActive) {
+  document.querySelector("#details-group").hidden = !job && !showEmptyDetails;
   document.querySelector("#chat-welcome").hidden = Boolean(job);
   document.querySelector("#conversation-state").hidden = !job;
   const pending = isActive ? job?.runtimeRequests?.[0] : null;
   const waiting = Boolean(pending || (isActive && (job?.permissionRequest ||
+    job?.sourceEditReview || job?.workspaceReview ||
     job?.status === "blocked" || job?.status === "failed")));
   document.querySelector("#conversation-state").classList.toggle("waiting", waiting);
   needsResponse.hidden = !waiting;
@@ -1543,9 +2135,7 @@ function renderRepositoryMemory() {
   }
   memorySignature = signature;
   const list = document.querySelector("#repository-memory-list");
-  const conversations = document.querySelector("#sidebar-conversations");
   list.replaceChildren();
-  conversations.replaceChildren();
   document.querySelector("#repository-memory-empty").hidden = jobs.length > 0;
   for (const job of jobs) {
     const item = document.createElement("li");
@@ -1564,18 +2154,6 @@ function renderRepositoryMemory() {
     });
     item.append(button);
     list.append(item);
-    if (conversations.childElementCount < 6) {
-      const recent = document.createElement("button");
-      recent.type = "button";
-      recent.className = "recent-conversation";
-      recent.textContent = job.request;
-      recent.title = `${job.status}: ${job.request}`;
-      recent.addEventListener("click", () => {
-        selectJob(job.id);
-        openWorkspaceSection("chat-view");
-      });
-      conversations.append(recent);
-    }
   }
 }
 
@@ -1639,7 +2217,7 @@ function renderReadiness(readiness) {
   const authenticationPending = readiness.configurationReady === true && !readiness.profileReady && !hostedReady;
   const apiOnly = readiness.playwrightMode === "api";
   const unitTestsOnly = readiness.unitTestsOnly === true;
-  const noUi = apiOnly || unitTestsOnly;
+  const noUi = apiOnly || unitTestsOnly || readiness.skipLiveTest === true;
   postUiBlocked = noUi || hostedSelected;
   for (const name of ["prestartFrontend", "manualLocalhostTest", "recordPlaywrightVideo", "runAllUiScenarios"]) {
     const input = document.querySelector(`[name="${name}"]`);
@@ -1651,9 +2229,9 @@ function renderReadiness(readiness) {
   }
   const mutationSelect = document.querySelector('[name="testMutationMode"]');
   if (mutationSelect) {
-    mutationSelect.disabled = unitTestsOnly || hostedSelected;
+    mutationSelect.disabled = unitTestsOnly;
     if (unitTestsOnly) { mutationSelect.value = ""; }
-    if (hostedSelected) { mutationSelect.value = "none"; }
+    if (hostedSelected && mutationSelect.value === "intercepted") { mutationSelect.value = "none"; }
   }
   const browserOnlyMode = document.querySelector('[name="mode"][value="playwright-only"]');
   if (browserOnlyMode) {
@@ -1664,7 +2242,7 @@ function renderReadiness(readiness) {
     }
   }
   const interceptedOption = mutationSelect?.querySelector('option[value="intercepted"]');
-  if (interceptedOption) { interceptedOption.disabled = apiOnly; }
+  if (interceptedOption) { interceptedOption.disabled = apiOnly || hostedSelected; }
   if (apiOnly && mutationSelect?.value === "intercepted") {
     mutationSelect.value = "";
   }
@@ -1680,7 +2258,7 @@ function renderReadiness(readiness) {
     : ready
     ? "Ready"
     : `Not ready: ${readiness.error}`;
-  startButton.disabled = !ready;
+  startButton.disabled = !ready || submittingJob || importingTestCases;
   const selectedEnvironment = targetEnvironmentSelect.value;
   const environments = Array.isArray(readiness.environments)
     ? readiness.environments
@@ -1714,6 +2292,10 @@ function renderRuntime(runtime) {
   if (!supported) {
     modelSelect.value = "";
     modelConfigured = false;
+    modelSelectionExplicit = false;
+    useModelPreference.checked = false;
+    useModelPreference.disabled = true;
+    taskTypeSelect.disabled = true;
     return;
   }
   if (!modelConfigured) {
@@ -1773,6 +2355,7 @@ function inferActiveStageFromLogs(logs = []) {
 }
 
 function renderJob(job, currentActiveJob = job) {
+  renderApprovalIndicator(currentActiveJob);
   if (job && job.id === currentActiveJob?.id && job.workspace?.jobId === job.id && job.workspace.url) {
     const workspace = new URL(job.workspace.url);
     if (workspace.protocol === "http:" && workspace.hostname === "127.0.0.1" &&
@@ -1782,6 +2365,9 @@ function renderJob(job, currentActiveJob = job) {
     }
   }
   summaryButton.disabled = !job;
+  detailsDocumentSelection = job?.id
+    ? { instanceId: dashboardInstanceId, repository: dashboardRepository, jobId: job.id } : null;
+  document.querySelector("#job-spec-download").disabled = !job?.id;
   auditButton.disabled = !job;
   auditButton.hidden = !job;
   diagnosticsDownload.hidden = !job?.diagnosticsCaptured;
@@ -1802,13 +2388,14 @@ function renderJob(job, currentActiveJob = job) {
   renderBudget(job, isActive);
   renderFileAccess(job, isActive);
   renderWorkspaceRecovery(job, isActive);
+  renderDirtyWork(job, isActive);
   const activeNeedsQueue =
     currentActiveJob &&
     ["running", "blocked", "failed"].includes(currentActiveJob.status);
   document.querySelector(".composer-heading span").textContent = activeNeedsQueue
     ? "Queues a new job"
     : "New job";
-  startButton.disabled = readinessElement.classList.contains("blocked");
+  startButton.disabled = readinessElement.classList.contains("blocked") || submittingJob || importingTestCases;
   startButton.textContent =
     activeNeedsQueue
       ? "Add to queue"
@@ -1828,6 +2415,15 @@ function renderJob(job, currentActiveJob = job) {
       }`
     : "Not started";
   jobStatusElement.className = `badge ${job?.status ?? ""}`;
+  document.querySelector("#job-application-target").textContent = job
+    ? `Application: ${job.browserTarget && job.browserTarget !== "local"
+      ? `${job.browserTarget} (deployed site; not localhost)` : "Local frontend"}.`
+    : "";
+  jobUsageElement.textContent = !job
+    ? ""
+    : `${job.usage?.reported
+      ? `Runtime-reported tokens: ${job.usage.inputTokens.toLocaleString()} input, ${job.usage.outputTokens.toLocaleString()} output; ${job.usage.cachedInputTokens.toLocaleString()} cached input.`
+      : "Token usage unavailable until the runtime reports it; not zero."} Initial job prompt: ${job.promptBytes?.toLocaleString() ?? "unknown"} bytes (not a token estimate). Supplied test files: ${job.testingSummary?.fileCount ?? 0}.`;
   const testEvidence = job?.testEvidence;
   testEvidenceElement.hidden = !job;
   testEvidenceElement.classList.toggle(
@@ -1836,7 +2432,11 @@ function renderJob(job, currentActiveJob = job) {
   );
   testEvidenceScenario.textContent =
     testEvidence?.scenario ||
-    "FixLab will synthesize the smallest focused Playwright scenario from the expected behavior.";
+    (testEvidence?.enabled === false
+      ? "Browser automation is disabled. Repository test runner results appear in stage evidence."
+      : "FixLab will reuse an equivalent test or generate only the missing focused Playwright coverage.");
+  testDataSource.hidden = testEvidence?.enabled === false;
+  testMutationMode.hidden = testEvidence?.enabled === false;
   testDataSource.textContent =
     `Data: ${labelTestEvidence(testEvidence?.source)}`;
   testMutationMode.textContent =
@@ -1847,8 +2447,10 @@ function renderJob(job, currentActiveJob = job) {
       : job?.request
         ? escapeText(job.request).slice(0, 80)
         : "Selected job";
-  if (renderedEvidenceJobId !== job?.id) {
-    renderedEvidenceJobId = job?.id ?? null;
+  const evidenceKey = job ? `${job.id}:${job.browserAttempt ?? 0}` : null;
+  if (renderedEvidenceJobId !== evidenceKey) {
+    renderedEvidenceJobId = evidenceKey;
+    playwrightEvidenceRequestId += 1;
     playwrightEvidenceTitle.textContent =
       `${bugIdentity} · Playwright evidence`;
     playwrightEvidenceGuidance.textContent = job?.id
@@ -1999,7 +2601,7 @@ function renderJob(job, currentActiveJob = job) {
   logsElement.textContent =
     logLines?.length > 0 ? logLines.join("\n") : "No job output yet.";
   logsElement.scrollTop = logsElement.scrollHeight;
-  formError.textContent = job?.error ?? "";
+  formError.textContent = jobSubmissionError || (draftingConversation ? "" : job?.error ?? "");
 
   renderPermission(job, isActive);
   renderRuntimeRequest(job, isActive);
@@ -2465,7 +3067,10 @@ function selectJob(jobId) {
   }
 }
 
+let latestQueueSnapshot = [];
+let renderedQueueSignature = "";
 function renderQueue(currentJob, queue = [], held = [], history = []) {
+  latestQueueSnapshot = [currentJob, queue, held, history];
   const visibleIds = new Set([
     currentJob?.id,
     ...queue.map((job) => job.id),
@@ -2489,9 +3094,7 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     rememberJob(job);
   }
   for (const job of queue) {
-    if (!observedJobs.has(job.id)) {
-      observedJobs.set(job.id, queuedJobView(job));
-    }
+    observedJobs.set(job.id, queuedJobView({ ...observedJobs.get(job.id), ...job }));
   }
   const queuedIds = new Set(queue.map((job) => job.id));
   const heldIds = new Set(held.map((job) => job.id));
@@ -2509,8 +3112,10 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
       job: observedJobs.get(job.id),
       label: `Waiting #${job.position}`
     })),
-    ...held.map((job) => ({ job, label: "Held" })),
-    ...recentJobs.map((job) => ({ job, label: "Recent" }))
+    ...(queuedOnly.checked ? [] : [
+      ...held.map((job) => ({ job, label: "Held" })),
+      ...recentJobs.map((job) => ({ job, label: "Recent" }))
+    ])
   ];
 
   queuePanel.hidden = false;
@@ -2520,6 +3125,14 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     `${queue.length} waiting · ${held.length} held · ${recentJobs.length} recent`;
   jobLifecycleStatus.textContent =
     `${queue.length} waiting · ${held.length} held · ${recentJobs.length} recent`;
+  renderRepositoryMemory();
+  const signature = JSON.stringify([selectedJobId, queuedOnly.checked, entries.map(({ job, label }) => [
+    label, job.id, job.status, job.requestType, job.model, job.request, job.bugCount,
+    job.startedAt, job.createdAt, job.stages?.fix?.message, job.stages?.diagnosis?.message,
+    job.bugs, job.workItem, job.workItems, job.pullRequestLinks
+  ])]);
+  if (renderedQueueSignature === signature) {return;}
+  renderedQueueSignature = signature;
   queueList.replaceChildren();
   for (const { job, label } of entries) {
     const item = document.createElement("li");
@@ -2544,11 +3157,60 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     button.append(summary, details);
     button.addEventListener("click", () => {
       selectJob(job.id);
-      renderQueue(currentJob, queue, held, history);
+      renderQueue(...latestQueueSnapshot);
     });
 
     item.append(button);
-    if (job.request.length > 160) {
+    const date = new Date(job.startedAt ?? job.createdAt ?? NaN);
+    const links = relatedJobLinks(job);
+    for (const [label, value] of [
+      ["Date", Number.isNaN(date.getTime()) ? "Not recorded" : date.toLocaleString()],
+      ["Status", job.status || "Not recorded"],
+      ["ADO", links.filter((link) => link.label.startsWith("Azure"))],
+      ["PR", links.filter((link) => link.label === "Pull request")],
+      ["Summary", recordedSummaryText(job.stages?.fix?.message || job.stages?.diagnosis?.message || job.bugs?.find((bug) => bug.summary)?.summary)]
+    ]) {
+      const cell = document.createElement("div");
+      cell.className = "history-cell";
+      cell.dataset.label = label;
+      cell.setAttribute("role", "group");
+      cell.setAttribute("aria-label", label);
+      if (Array.isArray(value) && value.length) {
+        for (const link of value) {
+          const anchor = document.createElement("a");
+          anchor.href = link.url;
+          anchor.textContent = link.label;
+          anchor.target = "_blank";
+          anchor.rel = "noopener noreferrer";
+          cell.append(anchor);
+        }
+      } else {
+        cell.textContent = typeof value === "string" ? value : "Not recorded";
+      }
+      item.append(cell);
+    }
+    const actions = document.createElement("div");
+    actions.className = "history-actions";
+    const reportButton = document.createElement("button");
+    reportButton.type = "button";
+    reportButton.className = "secondary";
+    reportButton.textContent = "View report";
+    reportButton.dataset.reportJobId = job.id;
+    reportButton.setAttribute("aria-label", `View report for ${job.request}`);
+    reportButton.addEventListener("click", () => openJobSummary(job.id));
+    actions.append(reportButton);
+    const openDetails = document.createElement("button");
+    openDetails.type = "button";
+    openDetails.className = "secondary";
+    openDetails.textContent = "Open details";
+    openDetails.setAttribute("aria-label", `Open details for ${job.request}`);
+    openDetails.addEventListener("click", () => {
+      selectJob(job.id);
+      openWorkspaceSection("details-group");
+    });
+    actions.append(openDetails);
+    item.append(actions);
+    if ((job.request ?? "").length > 160) {
       const expandButton = document.createElement("button");
       const expanded = expandedJobIds.has(job.id);
       expandButton.type = "button";
@@ -2578,7 +3240,6 @@ function renderQueue(currentJob, queue = [], held = [], history = []) {
     }
     queueList.append(item);
   }
-  renderRepositoryMemory();
 }
 
 function renderMetrics(metrics, warning) {
@@ -2596,12 +3257,57 @@ function renderMetrics(metrics, warning) {
 }
 
 export async function fetchJson(url, options) {
+  if (dashboardAvailability !== "attached" &&
+      !["/api/status", "/api/setup/readiness", "/api/setup/workspace", "/api/workspaces"].includes(url)) {
+    throw new Error("Choose a configured repository before using this feature.");
+  }
   const response = await fetch(url, options);
   const body = await response.json();
   if (!response.ok) {
-    throw new Error(body.error || `Request failed (${response.status})`);
+    const error = new Error(body.error || `Request failed (${response.status})`);
+    error.code = body.code;
+    throw error;
   }
   return body;
+}
+
+async function submitJobWithBranchReview(jobRequest) {
+  const post = (url, body) => fetchJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  try {
+    return await post("/api/jobs", jobRequest);
+  } catch (error) {
+    if (error.code !== "FIXLAB_BRANCH_REVIEW_REQUIRED" ||
+        jobRequest.mode !== "fix-and-validate") {
+      throw error;
+    }
+    if (!window.confirm(
+      `${error.message}\n\nExisting branches and PRs cannot be reused through this choice. Cancel to preserve the current work and use the separately reviewed shared-worktree workflow. If this is genuinely new work, choose OK to review a new-branch plan.`
+    )) {
+      throw new Error("No job was started. Existing work was not changed.");
+    }
+    const reviewedRequest = { ...jobRequest, branchAction: "new" };
+    const plan = await post("/api/jobs/branch-review", reviewedRequest);
+    if (plan.action !== "new" || !plan.planId || !plan.instanceId || !plan.jobId ||
+        typeof plan.repository !== "string" || typeof plan.baseBranch !== "string" ||
+        typeof plan.sourceBranch !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/iu.test(plan.sourceTip) ||
+        typeof plan.implications !== "string" ||
+        (dashboardInstanceId && plan.instanceId !== dashboardInstanceId)) {
+      throw new Error("The branch review was incomplete or the dashboard changed. No job was started.");
+    }
+    if (!window.confirm(
+      `Review this server-generated plan for a NEW job:\n\nRequest: ${jobRequest.request}\nRepository: ${plan.repository}\nCurrent branch: ${plan.sourceBranch || "(detached)"}\nCurrent commit: ${plan.sourceTip}\nBase branch: ${plan.baseBranch}\nAction: ${plan.action}\nJob ID: ${plan.jobId}\nDashboard instance: ${plan.instanceId}\n\n${plan.implications}\n\nDirty or conflicting work may still block the job; no stash or branch reuse is automatic. Approve this exact plan?`
+    )) {
+      throw new Error("Branch plan not approved. No job was started.");
+    }
+    return post("/api/jobs", {
+      ...reviewedRequest, branchPlanId: plan.planId,
+      branchPlanInstanceId: plan.instanceId, branchPlanConfirmed: true
+    });
+  }
 }
 
 function selectedIntakeSource() {
@@ -2637,6 +3343,99 @@ function workItemInputs(value) {
     )
   ];
 }
+
+function testSourceKey() {
+  return JSON.stringify([adoTestSource.value.trim(), adoTestChildren.checked]);
+}
+
+function clearAdoTestCases() {
+  importedTestCases = [];
+  importedTestReferences = [];
+  selectedTestCaseIds = new Set();
+  loadedTestSource = "";
+  adoTestList.replaceChildren();
+  adoTestMessage.textContent = "";
+  adoTestMessage.className = "guidance";
+}
+
+async function readAdoTestCases() {
+  if (importingTestCases) {
+    throw new Error("Wait for the current ADO test-case import to finish.");
+  }
+  const source = adoTestSource.value.trim();
+  if (!source) {
+    throw new Error("Enter an ADO test-case ID or test-suite link.");
+  }
+  clearAdoTestCases();
+  importingTestCases = true;
+  adoTestLoad.disabled = true;
+  adoTestClear.disabled = true;
+  adoTestSource.disabled = true;
+  adoTestChildren.disabled = true;
+  startButton.disabled = true;
+  adoTestMessage.textContent = "Reading test specifications using your existing ADO sign-in…";
+  try {
+    const body = await fetchJson("/api/azure-devops/test-cases", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source, includeChildSuites: adoTestChildren.checked })
+    });
+    importedTestCases = body.cases;
+    importedTestReferences = body.references ?? [];
+    selectedTestCaseIds = new Set(importedTestCases.map((item) => item.id));
+    loadedTestSource = testSourceKey();
+    const updateSummary = () => {
+      adoTestMessage.textContent =
+        `${importedTestCases.length} case(s) read; ${selectedTestCaseIds.size} selected for the testing stage. No tests executed. ${(body.warnings ?? []).join(" ")}`;
+    };
+    for (const item of importedTestCases) {
+      const row = document.createElement("li");
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = true;
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) {
+          selectedTestCaseIds.add(item.id);
+        } else {
+          selectedTestCaseIds.delete(item.id);
+        }
+        updateSummary();
+      });
+      label.append(checkbox, ` #${item.id} ${item.title}`);
+      row.append(label);
+      adoTestList.append(row);
+    }
+    updateSummary();
+  } catch (error) {
+    clearAdoTestCases();
+    adoTestMessage.textContent = error.message;
+    adoTestMessage.className = "error";
+    throw error;
+  } finally {
+    importingTestCases = false;
+    adoTestLoad.disabled = false;
+    adoTestClear.disabled = false;
+    adoTestSource.disabled = false;
+    adoTestChildren.disabled = false;
+    startButton.disabled = readinessElement.classList.contains("blocked") || submittingJob;
+  }
+}
+
+adoTestLoad.addEventListener("click", async () => {
+  formError.textContent = "";
+  try {
+    await readAdoTestCases();
+  } catch (error) {
+    formError.textContent = error.message;
+  }
+});
+adoTestClear.addEventListener("click", () => {
+  adoTestSource.value = "";
+  clearAdoTestCases();
+});
+adoTestSource.addEventListener("input", clearAdoTestCases);
+adoTestChildren.addEventListener("change", clearAdoTestCases);
 
 function validateSelectedScreenshots() {
   const files = selectedScreenshots;
@@ -2865,6 +3664,18 @@ document.addEventListener("paste", async (event) => {
 async function refresh() {
   try {
     const body = await fetchJson("/api/status");
+    if (body.setupOnly === true) {
+      if (typeof body.instanceId !== "string" || !body.instanceId) {
+        throw new Error("The setup host did not provide an instance identity.");
+      }
+      dashboardInstanceId = body.instanceId;
+      setDashboardAvailability("setup-only", body);
+      return;
+    }
+    if (body.workspaceSelected === false || !body.readiness || !Array.isArray(body.queue)) {
+      throw new Error("The dashboard status is incomplete. Retry the connection.");
+    }
+    const enteredAttached = setDashboardAvailability("attached", body);
     const instanceChanged = dashboardInstanceId !== body.instanceId;
     dashboardInstanceId = body.instanceId;
     if (pendingAuditLink) {
@@ -2898,14 +3709,31 @@ async function refresh() {
       selectedJobId = activeJob?.id ?? null;
     }
     renderRuntime(body.runtime);
-    renderReadiness(body.readiness);
+    renderReadiness({ ...body.readiness, skipLiveTest: body.skipLiveTest });
+    const runnerValue = testingRunnerSelect.value;
+    const runnerOptions = (body.readiness.testRunners ?? []).filter((runner) => !body.skipLiveTest || runner.framework !== "playwright");
+    if (JSON.stringify(runnerOptions) !== testingRunnerSelect.dataset.runners) {
+      testingRunnerSelect.replaceChildren(new Option("Select from relevant repository tests", ""));
+      for (const runner of runnerOptions) {
+        testingRunnerSelect.add(new Option(`${runner.id} (${runner.framework})`, runner.id));
+      }
+      testingRunnerSelect.value = runnerValue;
+      testingRunnerSelect.dataset.runners = JSON.stringify(runnerOptions);
+    }
     renderJob(draftingConversation ? null : observedJobs.get(selectedJobId) ?? activeJob, activeJob);
     renderQueue(activeJob, body.queue, body.held, body.history);
     const memoryEmpty = document.querySelector("#repository-memory-empty");
     memoryEmpty.hidden = !body.historyWarning && document.querySelector("#repository-memory-list").childElementCount > 0;
     memoryEmpty.textContent = body.historyWarning || "Completed work will appear here for this repository.";
+    if (enteredAttached) { startRepositoryServices(); }
   } catch (error) {
-    formError.textContent = error.message;
+    if (dashboardAvailability === "attached") {
+      formError.textContent = error.message;
+    } else {
+      document.querySelector("#setup-only-status").textContent =
+        `Dashboard unavailable: ${error.message}`;
+      document.querySelector("#setup-only-retry").hidden = false;
+    }
   }
 }
 
@@ -3224,6 +4052,11 @@ metricsPeriod.addEventListener("change", refreshMetrics);
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (submittingJob || importingTestCases) {
+    return;
+  }
+  submittingJob = true;
+  jobSubmissionError = "";
   formError.textContent = "";
   startButton.disabled = true;
   const replySelection = composerQuestionSelection;
@@ -3263,21 +4096,51 @@ form.addEventListener("submit", async (event) => {
     if (intakeSource === "azure-devops" && loadedWorkItems.length === 0) {
       throw new Error("Load one or more Azure DevOps work items before starting.");
     }
+    if (adoTestSource.value.trim() && loadedTestSource !== testSourceKey()) {
+      await readAdoTestCases();
+    }
+    const selectedCases = importedTestCases.filter((item) => selectedTestCaseIds.has(item.id));
+    if (adoTestSource.value.trim() && !selectedCases.length) {
+      throw new Error("Select at least one ADO test case or clear the optional ADO test source.");
+    }
     const screenshots = await Promise.all(
       validateSelectedScreenshots().map(fileBase64)
     );
+    const paths = String(data.get("testPaths") ?? "").split(/\r?\n/u).map((path) => path.trim()).filter(Boolean);
+    const uploads = [...testFileInput.files];
+    if (paths.length + uploads.length + (selectedCases.length ? 1 : 0) > 5) {
+      throw new Error("Select at most five test files and repository references combined, including imported ADO cases.");
+    }
+    const files = await Promise.all(uploads.map(async (file) => {
+      if (file.size > 64 * 1024) {throw new Error("Each test file must be at most 64 KiB.");}
+      return { name: file.name, content: new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer()) };
+    }));
+    if (selectedCases.length) {files.push(buildAdoTestFile(selectedCases, importedTestReferences));}
     if (data.get("allowPostRequests") === "on" &&
         (reviewedPostEnvironment !== postCheckboxEnvironment || reviewedPostScope !== postCheckboxScope ||
           allowPostRequestsInput.disabled || !allowPostRequestsInput.checked)) {
       throw new Error("The POST approval scope changed. Review the current environment and approve it again.");
     }
-    const body = await fetchJson("/api/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const body = await submitJobWithBranchReview({
         request: data.get("request"),
         requestType: data.get("requestType"),
-        model: data.get("model") ?? "",
+        ...(useModelPreference.checked
+          ? {
+            useModelPreference: true,
+            ...(modelSelectionExplicit ? { model: data.get("model") ?? "" } : {}),
+            ...(!taskTypeSelect.disabled && data.get("taskType") ? { taskType: data.get("taskType") } : {})
+          }
+          : { model: data.get("model") ?? "" }),
+        ...(sapJobAvailable && jobTargetSelect.value === "sap" ? {
+          jobTarget: "sap",
+          sapContext: {
+            system: data.get("sapSystem") || "",
+            client: data.get("sapClient") || "",
+            package: data.get("sapPackage") || "",
+            transport: data.get("sapTransport") || "",
+            objectRef: data.get("sapObject") || ""
+          }
+        } : {}),
         mode: data.get("mode"),
         validationIntent: data.get("validationIntent") || undefined,
         deferValidation: data.get("deferValidation") === "on",
@@ -3293,8 +4156,11 @@ form.addEventListener("submit", async (event) => {
         runAllUiScenarios: data.get("runAllUiScenarios") === "on",
         targetEnvironment: data.get("mode") === "playwright-only" && playwrightTarget.value !== "local"
           ? authenticationSelection().targetEnvironment : data.get("targetEnvironment"),
+        baseBranch: data.get("baseBranch") || "",
         ...(data.get("mode") === "playwright-only"
-          ? { browserTarget: playwrightTarget.value } : {}),
+          ? { browserTarget: playwrightTarget.value,
+            ...(!playwrightTargetChosen && playwrightTarget.value === "local" ? { browserTargetDefaulted: true } : {}) }
+          : {}),
         testMutationMode: data.get("testMutationMode") ?? "",
         allowPostRequests: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
         postWriteApprovalConfirmed: !allowPostRequestsInput.disabled && data.get("allowPostRequests") === "on",
@@ -3311,13 +4177,27 @@ form.addEventListener("submit", async (event) => {
         intakeSource,
         ...(pendingWatcherHandoff ? { watcherHandoff: pendingWatcherHandoff } : {}),
         workItems: intakeSource === "azure-devops" ? loadedWorkItems : [],
+        testing: {
+          review: data.get("reviewInstructions"),
+          instructions: data.get("testingInstructions"),
+          runnerId: data.get("testingRunner"),
+          files: [...paths.map((path) => ({ path })), ...files]
+        },
         screenshots
-      })
     });
     requestInput.value = "";
+    for (const name of ["reviewInstructions", "testingInstructions", "testPaths"]) {
+      form.elements.namedItem(name).value = "";
+    }
+    testFileInput.value = "";
+    adoTestSource.value = "";
+    clearAdoTestCases();
     pendingWatcherHandoff = null;
     document.querySelector("#watcher-handoff-notice").hidden = true;
     form.querySelector('[name="allowAllTools"]').checked = false;
+    useModelPreference.checked = false;
+    taskTypeSelect.value = "";
+    taskTypeSelect.disabled = true;
     for (const name of ["deferValidation", "skipLiveTests", "useDeployedBackend"]) {
       form.querySelector(`[name="${name}"]`).checked = false;
     }
@@ -3337,13 +4217,24 @@ form.addEventListener("submit", async (event) => {
     renderQueue(activeJob, body.queue, body.held, body.history);
     await refreshMetrics();
   } catch (error) {
-    formError.textContent = error.message;
+    jobSubmissionError = error.message;
+    formError.textContent = jobSubmissionError;
     if (replySelection) {
       composerReplyResult.textContent = error.message;
       composerReplyResult.classList.add("error");
       composerReplyResult.hidden = false;
     }
     startButton.disabled = composerQuestionSelection?.allowFreeform === false;
+  } finally {
+    submittingJob = false;
+    renderJob(draftingConversation ? null : observedJobs.get(selectedJobId) ?? activeJob, activeJob);
+  }
+});
+
+form.addEventListener("input", () => {
+  if (jobSubmissionError) {
+    jobSubmissionError = "";
+    formError.textContent = "";
   }
 });
 
@@ -3470,7 +4361,7 @@ restartJobButton.addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ jobId: selectedJob.id })
     });
-    selectedJobId = body.restartedJob?.id ?? body.job?.id ?? null;
+    selectedJobId = body.restartedJobId ?? body.restartedJob?.id ?? body.job?.id ?? null;
     jobControlsMessage.textContent = body.queued
       ? "Restarted job added to the waiting queue."
       : "Restarted job is running from intake.";
@@ -3555,11 +4446,32 @@ jobInputSubmit.addEventListener("click", async () => {
       body.queued
         ? "Comment queued for the current session."
         : "Input accepted. FixLab resumed the same session.";
+    if (!body.queued && body.job) {
+      activeJob = body.job;
+      rememberJob(body.job);
+      targetEnvironmentSelect.value = body.job.targetEnvironment ?? "";
+    }
     renderJob(body.job);
   } catch (error) {
     formError.textContent = error.message;
     jobInputSubmit.disabled = false;
   }
+});
+
+document.querySelector("#branch-recovery-use").addEventListener("click", () => {
+  const choice = document.querySelector("#branch-recovery-choice").value;
+  const plans = {
+    "stash-plan": "Show me the uncommitted files and a precise stash, rebase, and restore plan for approval. Do not stash or change anything until I explicitly approve the plan.",
+    manual: "I will commit or stash the uncommitted changes myself. Do not modify or stash them; wait for me to confirm before retrying.",
+    retry: "I have handled the uncommitted changes. Verify the working folder and retry rebasing onto the selected base."
+  };
+  if (!plans[choice]) {
+    jobInputMessage.textContent = "Select a plan first.";
+    return;
+  }
+  jobInputDetails.value = plans[choice];
+  jobInputAction.value = "continue";
+  jobInputMessage.textContent = "Review the plan below, then select Resume FixLab.";
 });
 
 dismissFailedJobButton.addEventListener("click", async () => {
@@ -3752,6 +4664,7 @@ approvePullRequestButton.addEventListener("click", async () => {
 
 playwrightCheck.addEventListener("click", refreshPlaywrightStatus);
 playwrightTarget.addEventListener("change", () => {
+  playwrightTargetChosen = true;
   selectedAuthenticationReady = false;
   if (repositoryReadiness) { renderReadiness(repositoryReadiness); }
   void refreshPlaywrightStatus();
@@ -3801,19 +4714,1041 @@ onboardingSave.addEventListener("click", async () => {
   }
 });
 
-refresh();
-refreshMetrics();
-refreshPlaywrightStatus();
-refreshFrontendStatus();
-refreshPlaywrightEvidence();
-refreshOnboarding();
-void refreshRepositories();
+const setupStepTitle = document.querySelector("#setup-step-title");
+const setupProgress = document.querySelector("#setup-progress");
+const setupProgressBar = document.querySelector("#setup-progress-bar");
+const setupStepList = document.querySelector("#setup-step-list");
+const setupBack = document.querySelector("#setup-back");
+const setupContinue = document.querySelector("#setup-continue");
+const setupReadinessList = document.querySelector("#setup-readiness-list");
+const setupReadinessMessage = document.querySelector("#setup-readiness-message");
+const setupAiStatus = document.querySelector("#setup-ai-status");
+const setupRefreshModels = document.querySelector("#setup-refresh-models");
+const setupWorkspacePath = document.querySelector("#setup-workspace-path");
+const setupLocalPath = document.querySelector("#setup-local-path");
+const setupConnectionRef = document.querySelector("#setup-connection-ref");
+const connectedSystemFields = document.querySelector("#connected-system-fields");
+const setupSapAdtStatus = document.querySelector("#setup-sap-adt-status");
+const setupInstallVscode = document.querySelector("#setup-install-vscode");
+const setupInstallSapAdt = document.querySelector("#setup-install-sap-adt");
+const setupSapAdtCommand = document.querySelector("#setup-sap-adt-command");
+const setupCheckSapAdt = document.querySelector("#setup-check-sap-adt");
+const setupSapLogonSystem = document.querySelector("#setup-sap-logon-system");
+const setupSapWorkflow = document.querySelector("#setup-sap-workflow");
+const setupLoadSapLogon = document.querySelector("#setup-load-sap-logon");
+const setupSapLogonStatus = document.querySelector("#setup-sap-logon-status");
+const setupSystem = document.querySelector("#setup-system");
+const setupClient = document.querySelector("#setup-client");
+const setupPackage = document.querySelector("#setup-package");
+const setupTransport = document.querySelector("#setup-transport");
+const setupObject = document.querySelector("#setup-object");
+const setupWorkspaceMessage = document.querySelector("#setup-workspace-message");
+const setupSelectWorkspace = document.querySelector("#setup-select-workspace");
+const setupDiscoverySummary = document.querySelector("#setup-discovery-summary");
+const setupLiveKind = document.querySelector("#setup-live-kind");
+const setupLiveFields = document.querySelector("#setup-live-fields");
+const setupLiveAuth = document.querySelector("#setup-live-auth");
+const setupLiveMessage = document.querySelector("#setup-live-message");
+const setupLiveAppSuggestion = document.querySelector("#setup-live-app-suggestion");
+const setupLiveRunnerSuggestion = document.querySelector("#setup-live-runner-suggestion");
+const setupLiveSuggestionMessage = document.querySelector("#setup-live-suggestion-message");
+let setupLiveSuggestions = { applications: [], runners: [] };
+const setupDefaultModel = document.querySelector("#setup-default-model");
+const setupSapModel = document.querySelector("#setup-sap-model");
+const setupSapModelField = document.querySelector("#setup-sap-model-field");
+const setupModelMessage = document.querySelector("#setup-model-message");
+const setupProfileReview = document.querySelector("#setup-profile-review");
+const setupReviewMessage = document.querySelector("#setup-review-message");
+const setupApproveProfile = document.querySelector("#setup-approve-profile");
+
+const setupStepNames = ["Readiness", "AI connection", "Workspace", "Discovery", "Models", "Review"];
+let setupStep = 0;
+let setupWorkspaceTypeValue = "local-repository";
+let setupSapTechnologyDetected = false;
+function escapeSetupHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/gu, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+}
+function setDashboardMode(mode) {
+  const setup = document.querySelector("#setup-dialog");
+  setup.hidden = mode !== "setup";
+  document.querySelector(".workspace").classList.toggle("setup-active", mode === "setup");
+}
+document.querySelector(".workspace").prepend(document.querySelector("#setup-dialog"));
+function localWorkspaceUrl(value) {
+  const url = new URL(value);
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
+      url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("The workspace address is not local.");
+  }
+  return url;
+}
+
+async function openWorkspace(path, button) {
+  const message = document.querySelector("#repositories-message");
+  button.disabled = true;
+  message.textContent = "Opening repository…";
+  try {
+    const workspace = await fetchJson("/api/workspaces/open", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path })
+    });
+    const url = localWorkspaceUrl(workspace.url);
+    window.location.assign(url.href);
+  } catch (error) {
+    message.textContent = error.message;
+    button.disabled = false;
+  }
+}
+
+
+function renderSetupStep() {
+  setupStepTitle.textContent = setupStepNames[setupStep];
+  setupProgress.textContent = `Step ${setupStep + 1} of 6`;
+  setupProgressBar.setAttribute("aria-valuenow", String(setupStep + 1));
+  setupProgressBar.style.setProperty(
+    "--setup-progress",
+    `${((setupStep + 1) / 6) * 100}%`
+  );
+  setupBack.disabled = setupStep === 0;
+  setupContinue.textContent =
+    setupStep === 5 ? "Finish setup" : "Continue";
+  for (const item of setupStepList.querySelectorAll("[data-step]")) {
+    const step = Number(item.dataset.step);
+    item.classList.toggle("active", step === setupStep);
+  }
+  const setupStepIds = [
+    "setup-step-readiness",
+    "setup-step-ai",
+    "setup-step-workspace",
+    "setup-step-discovery",
+    "setup-step-models",
+    "setup-step-review"
+  ];
+  setupStepIds.forEach((id, index) => {
+    document.querySelector(`#${id}`).hidden = index !== setupStep;
+  });
+}
+
+async function refreshSetupReadiness() {
+  try {
+    const result = await fetchJson("/api/setup/readiness");
+    if (!setupWorkspacePath.value) {
+      setupWorkspacePath.value = result.workspace.repository || "";
+    }
+    const statuses = [
+      ["FixLab", true, result.fixlab.detail],
+      ["Node.js", result.node.available && result.node.compatible !== false, result.node.version || "Not detected"],
+      ["npm", result.npm, result.npm ? "Available" : "Not detected"],
+      ["Git", result.git, "Available"],
+      ["PowerShell 7", result.powershell, "Available"],
+      ["Copilot runtime", result.runtime.available, result.runtime.name],
+      ["Workspace", result.workspace.repositoryReady, result.workspace.repository]
+    ];
+    setupReadinessList.replaceChildren(
+      ...statuses.map(([name, ready, detail]) => {
+        const card = document.createElement("article");
+        card.className = `setup-status-card ${ready ? "ready" : "blocked"}`;
+        card.innerHTML = `<strong>${escapeSetupHtml(name)}</strong><span>${ready ? "Ready" : "Action needed"}</span><small>${escapeSetupHtml(detail)}</small>`;
+        return card;
+      })
+    );
+    setupReadinessMessage.textContent =
+      statuses.every((status) => status[1])
+        ? "Core prerequisites detected."
+        : "Some capabilities are unavailable. Setup can continue when the remaining items are not required.";
+  } catch (error) {
+    setupReadinessMessage.textContent = error.message;
+  }
+}
+
+async function refreshSetupModels() {
+  try {
+    const result = await fetchJson("/api/models");
+    const options = [
+      { id: "default", name: "Copilot default" },
+      ...(Array.isArray(result.models) ? result.models : [])
+        .filter((model) => model.id !== "default")
+    ];
+    setupDefaultModel.replaceChildren(
+      ...options.map((model) => new Option(model.name, model.id))
+    );
+    setupSapModel.replaceChildren(
+      new Option("Inherit default", ""),
+      ...options
+        .filter((model) => model.id !== "default")
+        .map((model) => new Option(model.name, model.id))
+    );
+    setupAiStatus.textContent = result.warning
+      ? `Copilot not ready: ${result.warning}`
+      : "Copilot model discovery ready.";
+    setupModelMessage.textContent =
+      options.length > 1
+        ? "Task and default model preferences are optional."
+        : "Copilot default is available.";
+  } catch (error) {
+    setupAiStatus.textContent =
+      `Model discovery unavailable: ${error.message}`;
+  }
+}
+
+function updateSetupSapModelVisibility() {
+  const applicable =
+    setupSapTechnologyDetected ||
+    (setupWorkspaceTypeValue !== "local-repository" && setupSapWorkflow.checked);
+  setupSapModelField.hidden = !applicable;
+  setupSapModel.disabled = !applicable;
+}
+
+function updateSetupLiveTestFields() {
+  const api = setupLiveKind.value === "api";
+  setupLiveFields.hidden = !setupLiveKind.value;
+  document.querySelector("#setup-live-api-warning").hidden = !api;
+  document.querySelector("#setup-live-api-fields").hidden = !api;
+  document.querySelector("#setup-live-auth-fields").hidden = setupLiveAuth.value !== "required";
+  document.querySelector("#setup-live-api-proof-field").hidden = !api;
+  setupLiveMessage.textContent = "";
+  renderSetupLiveSuggestions();
+}
+
+function renderSetupLiveSuggestions() {
+  const kind = setupLiveKind.value;
+  for (const [select, entries, placeholder] of [
+    [setupLiveAppSuggestion, setupLiveSuggestions.applications, "Select an application"],
+    [setupLiveRunnerSuggestion, setupLiveSuggestions.runners, "Select a runner"]
+  ]) {
+    const previous = select.value;
+    select.replaceChildren(new Option(placeholder, ""),
+      ...entries.map((entry, index) => ({ entry, index }))
+        .filter(({ entry }) => entry.kind === kind || entry.kind === "both")
+        .map(({ entry, index }) => new Option(
+          `${entry.directory || "Unspecified directory"} — ${entry.command || "command not identified"} (${entry.source})`,
+          String(index)
+        )));
+    if ([...select.options].some((option) => option.value === previous)) {
+      select.value = previous;
+    }
+  }
+}
+
+async function refreshSetupLiveSuggestions() {
+  setupLiveSuggestionMessage.textContent = "Checking repository files…";
+  try {
+    const result = await fetchJson("/api/setup/discovery");
+    setupLiveSuggestions = result.liveTestSuggestions ?? { applications: [], runners: [] };
+    renderSetupLiveSuggestions();
+    setupLiveSuggestionMessage.textContent =
+      `${setupLiveSuggestions.applications.length} application and ${setupLiveSuggestions.runners.length} runner suggestion(s) found. Authentication and health checks still need review.`;
+  } catch (error) {
+    setupLiveSuggestions = { applications: [], runners: [] };
+    renderSetupLiveSuggestions();
+    setupLiveSuggestionMessage.textContent = `Discovery unavailable: ${error.message}`;
+  }
+}
+
+document.querySelector("#setup-live-apply-suggestions").addEventListener("click", () => {
+  const app = setupLiveAppSuggestion.value === ""
+    ? null : setupLiveSuggestions.applications[Number(setupLiveAppSuggestion.value)];
+  const runner = setupLiveRunnerSuggestion.value === ""
+    ? null : setupLiveSuggestions.runners[Number(setupLiveRunnerSuggestion.value)];
+  if (!app && !runner) {
+    setupLiveSuggestionMessage.textContent = "Select an application or runner first.";
+    return;
+  }
+  for (const [id, value] of [
+    ["setup-live-app-dir", app?.directory],
+    ["setup-live-app-command", app?.command],
+    ["setup-live-port", app?.port],
+    ["setup-live-health", app?.healthUrl],
+    ["setup-live-test-dir", runner?.directory],
+    ["setup-live-test-command", runner?.command]
+  ]) {
+    const field = document.querySelector(`#${id}`);
+    if (!field.value && value !== null && value !== undefined) {
+      field.value = String(value);
+    }
+  }
+  setupLiveSuggestionMessage.textContent =
+    "Suggestions filled empty fields only. Review all values and choose authentication explicitly.";
+});
+
+let previousSetupLiveKind = "";
+const setupLiveDrafts = new Map();
+const setupLiveDraftFields = [
+  "setup-live-app-dir", "setup-live-app-command", "setup-live-port", "setup-live-health",
+  "setup-live-test-dir", "setup-live-test-command", "setup-live-auth",
+  "setup-live-auth-command", "setup-live-auth-paths", "setup-live-api-proof",
+  "setup-live-api-origins"
+];
+setupLiveKind.addEventListener("change", () => {
+  if (previousSetupLiveKind) {
+    setupLiveDrafts.set(previousSetupLiveKind, Object.fromEntries(
+      setupLiveDraftFields.map((id) => [id, document.getElementById(id).value])
+    ));
+  }
+  const draft = setupLiveDrafts.get(setupLiveKind.value) ?? {};
+  for (const id of setupLiveDraftFields) {
+    document.getElementById(id).value = draft[id] ?? "";
+  }
+  previousSetupLiveKind = setupLiveKind.value;
+  updateSetupLiveTestFields();
+});
+setupLiveAuth.addEventListener("change", updateSetupLiveTestFields);
+
+async function assertSetupApiGuard() {
+  try {
+    const capabilities = await fetchJson("/api/setup/live-test-capabilities");
+    if (capabilities.apiConfiguration === true) {
+      return;
+    }
+  } catch {
+    // Older servers do not expose this capability.
+  }
+  throw new Error("API setup capability is unavailable. Use the reviewed repository setup instead.");
+}
+
+function configureSetupLiveTest(profile) {
+  const mode = setupLiveKind.value;
+  if (!mode) {
+    return;
+  }
+  const value = (id) => document.querySelector(`#${id}`).value.trim();
+  const required = (id, label) => {
+    const text = value(id);
+    if (!text) {
+      throw new Error(`${label} is required for live-test configuration.`);
+    }
+    return text;
+  };
+  const relativePath = (id, label) => {
+    const path = required(id, label);
+    if (/^(?:[A-Za-z]:|[/\\])|(?:^|[/\\])\.\.(?:[/\\]|$)/u.test(path)) {
+      throw new Error(`${label} must be relative to the repository without parent traversal.`);
+    }
+    return path;
+  };
+  const appDirectory = relativePath("setup-live-app-dir", "Application working directory");
+  const appCommand = required("setup-live-app-command", "Application startup command");
+  const port = Number(required("setup-live-port", "Local application port"));
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Local application port must be between 1 and 65535.");
+  }
+  let healthUrl;
+  try {
+    healthUrl = new URL(required("setup-live-health", "Local health URL"));
+  } catch {
+    throw new Error("Enter a valid local health URL.");
+  }
+  if (!["http:", "https:"].includes(healthUrl.protocol) ||
+      !["localhost", "127.0.0.1"].includes(healthUrl.hostname) ||
+      healthUrl.username || healthUrl.password || healthUrl.search || healthUrl.hash) {
+    throw new Error("The health URL must be a credential-free loopback URL without query or fragment.");
+  }
+  const testDirectory = relativePath("setup-live-test-dir", "Playwright working directory");
+  const testCommand = required("setup-live-test-command", "Playwright test command");
+  if (!setupLiveAuth.value) {
+    throw new Error("Select whether authentication is required.");
+  }
+  const existing = profile.browserAutomation ?? {};
+  const authentication = {
+    ...(existing.authentication ?? {}),
+    required: setupLiveAuth.value === "required"
+  };
+  if (authentication.required) {
+    authentication.command = required("setup-live-auth-command", "Sign-in command");
+    authentication.statusPaths = required("setup-live-auth-paths", "Authentication status paths")
+      .split(/\r?\n/u).map((path) => path.trim()).filter(Boolean);
+    if (authentication.statusPaths.some((path) =>
+      /^(?:[A-Za-z]:|[/\\])|(?:^|[/\\])\.\.(?:[/\\]|$)/u.test(path))) {
+      throw new Error("Authentication status paths must be relative without parent traversal.");
+    }
+    if (mode === "api") {
+      authentication.proofCommand = required("setup-live-api-proof", "API authentication proof command");
+    }
+  }
+  const dataSafety = { ...(existing.dataSafety ?? {}), productionAllowed: false };
+  if (mode === "api") {
+    dataSafety.allowedOrigins = required("setup-live-api-origins", "Approved API origins")
+      .split(/\r?\n/u).map((origin) => origin.trim()).filter(Boolean);
+    if (dataSafety.allowedOrigins.length > 16 || dataSafety.allowedOrigins.some((origin) => {
+      try {
+        const url = new URL(origin);
+        return url.origin !== origin || !(url.protocol === "https:" ||
+          (url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)));
+      } catch {
+        return true;
+      }
+    })) {
+      throw new Error("API origins must be credential-free HTTPS origins or loopback HTTP origins.");
+    }
+    dataSafety.allowedMethods = ["GET", "HEAD", "OPTIONS"];
+    dataSafety.policy = "Use approved non-production origins and read-only API requests.";
+  } else {
+    dataSafety.policy = "Use synthetic data and intercept mutating requests.";
+  }
+  const appName = mode === "api" ? "backend" : "frontend";
+  profile.applications = {
+    ...profile.applications,
+    [appName]: { ...profile.applications?.[appName], workingDirectory: appDirectory,
+      command: appCommand, port, healthUrl: healthUrl.href }
+  };
+  profile.browserAutomation = {
+    ...existing, mode, workingDirectory: testDirectory, package: "@playwright/test",
+    ...(mode === "browser" ? { browser: existing.browser ?? "chromium" } : {}),
+    testCommand, authentication, dataSafety,
+    testSynthesis: {
+      ...existing.testSynthesis,
+      enabled: true,
+      defaultDataSource: mode === "api" ? "non-production-read-only" : "synthetic-intercepted",
+      mutationMode: mode === "api" ? "none" : "intercepted",
+      requireScenarioEvidence: true
+    }
+  };
+}
+
+async function discoverSetupWorkspace() {
+  try {
+    const result = await fetchJson("/api/setup/discovery");
+    const components = result.proposed.components ?? [];
+    setupSapTechnologyDetected = [...components, ...(result.existing?.components ?? [])].some(
+      (component) => typeof component.technology === "string" &&
+        component.technology.startsWith("sap-")
+    );
+    updateSetupSapModelVisibility();
+    setupDiscoverySummary.replaceChildren(
+      ...components.map((component) => {
+        const card = document.createElement("article");
+        card.className = "setup-status-card";
+        card.innerHTML = `<strong>${escapeSetupHtml(component.id)}</strong><span>${escapeSetupHtml(component.technology)}</span><small>${escapeSetupHtml(component.path)}</small>`;
+        return card;
+      }),
+      ...(result.proposed.suggestedTestRunners ?? []).map((runner) => {
+        const card = document.createElement("article");
+        card.className = "setup-status-card";
+        card.innerHTML = `<strong>Suggested test command</strong><span>${escapeSetupHtml(`${runner.command.executable} ${runner.command.args.join(" ")}`)}</span><small>${escapeSetupHtml(runner.workingDirectory)} — not run or verified</small>`;
+        return card;
+      })
+    );
+    if (components.length === 0) {
+      setupDiscoverySummary.textContent =
+        "No manifests were discovered. The workspace can still be reviewed for generic commands.";
+    }
+    const profile = {
+      ...result.proposed,
+      ...result.existing,
+      components: result.existing?.components?.length
+        ? result.existing.components
+        : components
+    };
+    if (setupLiveKind.value === "api") {
+      await assertSetupApiGuard();
+    }
+    configureSetupLiveTest(profile);
+    if (result.workspaceContext) {
+      profile.workspaceType =
+        result.workspaceContext.workspaceType === "connected-system"
+          ? "connected-system"
+          : "repository";
+      profile.sapDevelopmentEnabled =
+        result.workspaceContext.sapDevelopmentEnabled === true;
+      if (
+        result.workspaceContext.connectionRef ||
+        result.workspaceContext.system ||
+        result.workspaceContext.client ||
+        result.workspaceContext.package ||
+        result.workspaceContext.transport ||
+        result.workspaceContext.objectRef
+      ) {
+        profile.provider = {
+          type: "approved-connection",
+          connectionRef: result.workspaceContext.connectionRef,
+          system: result.workspaceContext.system,
+          client: result.workspaceContext.client,
+          package: result.workspaceContext.package,
+          transport: result.workspaceContext.transport,
+          objectRef: result.workspaceContext.objectRef
+        };
+      }
+    }
+    if (setupDefaultModel.value !== "default") {
+      profile.ai = profile.ai ?? { taskModels: {} };
+      profile.ai.defaultModel = setupDefaultModel.value;
+    }
+    if (!setupSapModel.disabled && setupSapModel.value) {
+      profile.ai = profile.ai ?? { taskModels: {} };
+      profile.ai.taskModels = profile.ai.taskModels ?? {};
+      profile.ai.taskModels.sapDevelopment = setupSapModel.value;
+    }
+    setupProfileReview.textContent = JSON.stringify(profile, null, 2);
+    setupLiveMessage.textContent = "";
+    return true;
+  } catch (error) {
+    setupDiscoverySummary.textContent = error.message;
+    setupLiveMessage.textContent = error.message;
+    return false;
+  }
+}
+
+
+setupBack.addEventListener("click", () => {
+  if (setupStep > 0) {
+    setupStep -= 1;
+    renderSetupStep();
+  }
+});
+
+function setupWorkspaceRequest() {
+  const workspace = {
+    workspaceType: setupWorkspaceTypeValue,
+    workspacePath: setupWorkspacePath.value
+  };
+  if (setupWorkspaceTypeValue !== "local-repository") {
+    Object.assign(workspace, {
+      sapDevelopmentEnabled: setupSapWorkflow.checked,
+      connectionRef: setupConnectionRef.value,
+      system: setupSystem.value,
+      client: setupClient.value,
+      package: setupPackage.value,
+      transport: setupTransport.value,
+      objectRef: setupObject.value
+    });
+  }
+  return workspace;
+}
+
+function navigateToSetupWorkspace(body, step) {
+  if (body.status !== "switch") {
+    return false;
+  }
+  const url = localWorkspaceUrl(body.url);
+  url.hash = `setup=${step}`;
+  window.location.assign(url.href);
+  return true;
+}
+
+async function restoreSetupWorkspace() {
+  const step = new URLSearchParams(window.location.hash.slice(1)).get("setup");
+  if (step !== "workspace" && step !== "discovery") {
+    return;
+  }
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  setDashboardMode("setup");
+  setupStep = step === "workspace" ? 2 : 3;
+  renderSetupStep();
+  setupContinue.disabled = true;
+  setupSelectWorkspace.disabled = true;
+  try {
+    const result = await fetchJson("/api/setup/context");
+    const context = result.workspaceContext;
+    const card = [...document.querySelectorAll(".setup-workspace-card")]
+      .find((item) => item.dataset.workspaceType === context.workspaceType);
+    if (!card) {
+      throw new Error("Could not restore the selected workspace type.");
+    }
+    card.click();
+    setupWorkspacePath.value = result.workspacePath || "";
+    setupSapWorkflow.checked = context.sapDevelopmentEnabled === true;
+    setupConnectionRef.value = context.connectionRef || "";
+    setupSystem.value = context.system || "";
+    setupClient.value = context.client || "";
+    setupPackage.value = context.package || "";
+    setupTransport.value = context.transport || "";
+    setupObject.value = context.objectRef || "";
+    updateSetupSapModelVisibility();
+    setupWorkspaceMessage.textContent = `Workspace selected: ${context.workspaceType}.`;
+    if (setupStep === 3) {
+      await refreshSetupLiveSuggestions();
+    }
+  } catch (error) {
+    setupStep = 2;
+    renderSetupStep();
+    setupWorkspaceMessage.textContent = `Could not restore setup: ${error.message}`;
+  } finally {
+    setupContinue.disabled = false;
+    setupSelectWorkspace.disabled = false;
+  }
+}
+
+async function refreshSapAdtPrerequisites() {
+  setupSapAdtStatus.textContent = "Checking VS Code and SAP ADT…";
+  setupInstallVscode.hidden = true;
+  setupInstallSapAdt.hidden = true;
+  setupSapAdtCommand.hidden = true;
+  try {
+    const result = await fetchJson("/api/setup/sap-adt");
+    const vscode = result.vscode.detected
+      ? `VS Code found: ${result.vscode.path}`
+      : "VS Code was not found in standard locations or PATH.";
+    const extension = result.extension.installed === true
+      ? "SAP ADT extension found in the default VS Code extensions folder."
+      : result.extension.installed === false
+        ? "SAP ADT extension not found in the default VS Code extensions folder."
+        : "Could not inspect the default VS Code extensions folder.";
+    setupSapAdtStatus.textContent = `${vscode} ${extension} Custom installations may not be detected.`;
+    setupInstallVscode.hidden = result.vscode.detected;
+    setupInstallSapAdt.hidden = result.extension.installed === true;
+    setupSapAdtCommand.hidden =
+      !result.vscode.detected || result.extension.installed === true;
+  } catch {
+    setupSapAdtStatus.textContent = "Could not check SAP ADT prerequisites. Check your VS Code installation manually.";
+    setupInstallVscode.hidden = false;
+    setupInstallSapAdt.hidden = false;
+  }
+}
+
+setupCheckSapAdt.addEventListener("click", refreshSapAdtPrerequisites);
+
+setupLoadSapLogon.addEventListener("click", async () => {
+  setupLoadSapLogon.disabled = true;
+  setupSapLogonStatus.textContent = "Reading SAP Logon system names…";
+  try {
+    const result = await fetchJson("/api/setup/sap-logon-systems", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}"
+    });
+    const systems = Array.isArray(result.systems) ? result.systems : [];
+    setupSapLogonSystem.replaceChildren(
+      new Option(systems.length ? "Select a system" : "No systems found", ""),
+      ...systems.map((name) => new Option(name, name))
+    );
+    setupSapLogonSystem.disabled = systems.length === 0;
+    setupSapLogonStatus.textContent =
+      `${systems.length} system(s) found. Selecting a name does not connect or create an ADT destination.${result.warning ? ` ${result.warning}` : ""}`;
+  } catch {
+    setupSapLogonSystem.disabled = true;
+    setupSapLogonStatus.textContent = "Could not load SAP Logon systems. You can enter a system reference manually.";
+  } finally {
+    setupLoadSapLogon.disabled = false;
+  }
+});
+
+setupSapLogonSystem.addEventListener("change", () => {
+  if (setupSapLogonSystem.value) {
+    setupSystem.value = setupSapLogonSystem.value;
+    setupSapWorkflow.checked = true;
+    updateSetupSapModelVisibility();
+  }
+});
+
+setupSapWorkflow.addEventListener("change", updateSetupSapModelVisibility);
+
+setupSelectWorkspace.addEventListener("click", async () => {
+  setupWorkspaceMessage.textContent = "";
+  try {
+    const body = await fetchJson("/api/setup/workspace", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(setupWorkspaceRequest())
+    });
+    if (navigateToSetupWorkspace(body, "workspace")) {
+      return;
+    }
+    setupWorkspaceMessage.textContent =
+      `Workspace selected: ${body.workspaceType}.`;
+    await refreshRepositories();
+  } catch (error) {
+    setupWorkspaceMessage.textContent = error.message;
+  }
+});
+
+setupRefreshModels.addEventListener("click", refreshSetupModels);
+
+function guidedLiveValues() {
+  if (!setupLiveKind.value) { return null; }
+  const value = (id) => document.querySelector(`#setup-live-${id}`).value.trim();
+  return {
+    mode: setupLiveKind.value,
+    appDirectory: value("app-dir"), appCommand: value("app-command"), port: value("port"),
+    healthUrl: value("health"), testDirectory: value("test-dir"), testCommand: value("test-command"),
+    authRequired: { required: "yes", none: "no" }[setupLiveAuth.value] ?? "",
+    authCommand: value("auth-command"), authPaths: value("auth-paths"),
+    proofCommand: value("api-proof"), apiOrigins: value("api-origins")
+  };
+}
+
+async function openReviewedRepositorySetup() {
+  const live = guidedLiveValues();
+  // An existing profile loads here, so its live-test form can take the values directly.
+  if (live && await refreshLiveConfig()) {
+    liveConfigMode.value = live.mode;
+    liveConfigPreviousMode = live.mode;
+    for (const [name, selector] of Object.entries(liveConfigFields)) {
+      if (live[name]) { document.querySelector(selector).value = live[name]; }
+    }
+    document.querySelector("#live-config-auth-fields").hidden =
+      document.querySelector("#live-config-auth-required").value !== "yes";
+    document.querySelector("#live-config-api-fields").hidden = live.mode !== "api";
+    renderLiveSuggestions();
+    openWorkspaceSection("live-test-setup");
+    liveConfigMessage.textContent =
+      "Filled from Guided setup. Review the values, then choose Save live-test setup. Nothing is saved yet.";
+    return;
+  }
+  setDashboardMode("workspace");
+  document.querySelector("#add-local-repository").click();
+  document.querySelector("#repository-onboarding-answer").value = setupWorkspacePath.value;
+  document.querySelector("#repository-onboarding-message").textContent = "Review and approve the repository plan here. Model and connected-provider preferences shown in the previous wizard have not been saved.";
+  if (live) {
+    document.dispatchEvent(new CustomEvent("fixlab:guided-live-values", {
+      detail: { repository: setupWorkspacePath.value.trim(), live }
+    }));
+  }
+}
+setupApproveProfile.addEventListener("click", openReviewedRepositorySetup);
+document.querySelector("#setup-open-reviewed").addEventListener("click", openReviewedRepositorySetup);
+
+setupContinue.addEventListener("click", async () => {
+  if (setupStep === 0) {
+    await refreshSetupReadiness();
+  } else if (setupStep === 1) {
+    await refreshSetupModels();
+  } else if (setupStep === 2) {
+    try {
+      const body = await fetchJson("/api/setup/workspace", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(setupWorkspaceRequest())
+      });
+      if (navigateToSetupWorkspace(body, "discovery")) {
+        return;
+      }
+    } catch (error) {
+      setupWorkspaceMessage.textContent = error.message;
+      return;
+    }
+  } else if (setupStep === 3) {
+    if (!await discoverSetupWorkspace()) { return; }
+  } else if (setupStep === 4) {
+    if (!await discoverSetupWorkspace()) { return; }
+  } else if (setupStep === 5) {
+    setupReviewMessage.textContent =
+      "Continue to the separate reviewed repository setup. Model and provider preferences are not saved there.";
+  }
+  if (setupStep < 5) {
+    setupStep += 1;
+    renderSetupStep();
+    if (setupStep === 3) {
+      await refreshSetupLiveSuggestions();
+    }
+  }
+});
+
+for (const card of document.querySelectorAll(".setup-workspace-card")) {
+  card.addEventListener("click", () => {
+    for (const sibling of document.querySelectorAll(".setup-workspace-card")) {
+      sibling.classList.remove("selected");
+      sibling.setAttribute("aria-pressed", "false");
+    }
+    card.classList.add("selected");
+    card.setAttribute("aria-pressed", "true");
+    setupWorkspaceTypeValue = card.dataset.workspaceType;
+    setupSapTechnologyDetected = false;
+    updateSetupSapModelVisibility();
+    const connected = setupWorkspaceTypeValue === "connected-system";
+    setupWorkspacePath.disabled = connected;
+    setupLocalPath.hidden = connected;
+    connectedSystemFields.hidden = !connected;
+    if (connected) {
+      refreshSapAdtPrerequisites();
+    }
+    setupConnectionRef.disabled = !connected;
+    setupSystem.disabled = !connected;
+    setupClient.disabled = !connected;
+    setupPackage.disabled = !connected;
+    setupTransport.disabled = !connected;
+    setupObject.disabled = !connected;
+  });
+}
+
+
+document.querySelector("#setup-wizard-open").addEventListener("click", () => {
+  setDashboardMode("setup");
+  renderSetupStep();
+  void refreshSetupReadiness();
+});
+document.querySelector("#setup-dialog-close").addEventListener("click", () => setDashboardMode("workspace"));
+renderSetupStep();
+
+const refreshModelsButton = document.querySelector("#refresh-models");
+const modelStatus = document.querySelector("#model-status");
+const providerCapabilitiesStatus = document.querySelector("#provider-capabilities-status");
+const sapContextGrid = document.querySelector("#sap-context-grid");
+const jobTargetField = document.querySelector("#job-target-field");
+const jobTargetSelect = document.querySelector("#job-target");
+const sapTaskOption = document.querySelector("#sap-task-option");
+const taskTypeSelect = document.querySelector("#task-type");
+const useModelPreference = document.querySelector("#use-model-preference");
+let sapJobAvailable = false;
+
+async function refreshAvailableModels() {
+  refreshModelsButton.disabled = true;
+  try {
+    const result = await fetchJson("/api/models");
+    const previous = modelSelect.value;
+    const models = Array.isArray(result.models) ? result.models : [];
+    if (result.warning && models.every((model) => model.id === "default")) {
+      taskTypeSelect.disabled = true;
+      useModelPreference.checked = false;
+      useModelPreference.disabled = true;
+      modelStatus.textContent = `${result.warning} The configured model remains unchanged.`;
+      return;
+    }
+    modelSelect.replaceChildren(
+      new Option("Copilot default", ""),
+      ...models.filter((model) => model.id !== "default").map((model) => new Option(model.name, model.id))
+    );
+    if (previous && ![...modelSelect.options].some((option) => option.value === previous)) {
+      modelSelect.add(new Option(`${previous} (current, not discovered)`, previous));
+    }
+    if ([...modelSelect.options].some((option) => option.value === previous)) {modelSelect.value = previous;}
+    modelControl.hidden = result.runtime !== "copilot";
+    modelSelect.disabled = result.runtime !== "copilot";
+    useModelPreference.disabled = result.runtime !== "copilot" || result.taskPreferencesSupported !== true;
+    if (useModelPreference.disabled) { useModelPreference.checked = false; }
+    taskTypeSelect.disabled = useModelPreference.disabled || !useModelPreference.checked;
+    modelConfigured = true;
+    modelStatus.textContent = result.warning || (useModelPreference.disabled
+      ? "Models loaded. Task-specific preferences are unavailable on this server."
+      : "Models and task preferences are available.");
+  } catch (error) {
+    taskTypeSelect.disabled = true;
+    useModelPreference.checked = false;
+    useModelPreference.disabled = true;
+    modelStatus.textContent = `Model discovery unavailable; the configured model remains unchanged. ${error.message}`;
+  } finally {
+    refreshModelsButton.disabled = false;
+  }
+}
+
+useModelPreference.addEventListener("change", () => {
+  taskTypeSelect.disabled = useModelPreference.disabled || !useModelPreference.checked;
+});
+
+async function refreshProviderCapabilities() {
+  try {
+    const result = await fetchJson("/api/provider-capabilities");
+    const sapAvailable = result.sapAvailable === true;
+    const supportedWorkspace = ["repository", "connected-system", "hybrid"].includes(result.workspaceType);
+    sapJobAvailable = sapAvailable && supportedWorkspace;
+    jobTargetField.hidden = !sapJobAvailable;
+    jobTargetSelect.disabled = !sapJobAvailable;
+    jobTargetSelect.querySelector('option[value="repository"]').disabled =
+      result.workspaceType === "connected-system";
+    if (!sapJobAvailable) {
+      jobTargetSelect.value = "repository";
+    } else if (result.workspaceType === "connected-system") {
+      jobTargetSelect.value = "sap";
+    }
+    updateSapJobFields();
+    if (result.provider) {
+      providerCapabilitiesStatus.textContent =
+        `Connected workspace: ${result.workspaceType}; provider ${result.provider.type ?? "configured"}; operations ${result.operations?.join(", ") || "none available"}.`;
+    } else {
+      providerCapabilitiesStatus.textContent =
+        `Workspace: ${result.workspaceType}. No connected-system provider is configured; local repository workflows remain available.`;
+    }
+    if (Array.isArray(result.limitations) && result.limitations.length) {
+      providerCapabilitiesStatus.textContent += ` ${result.limitations.join(" ")}`;
+    }
+  } catch (error) {
+    sapContextGrid.hidden = true;
+    sapJobAvailable = false;
+    jobTargetField.hidden = true;
+    jobTargetSelect.disabled = true;
+    for (const input of sapContextGrid.querySelectorAll("input")) {
+      input.disabled = true;
+    }
+    sapTaskOption.hidden = true;
+    sapTaskOption.disabled = true;
+    if (taskTypeSelect.value === "sapDevelopment") {
+      taskTypeSelect.value = "";
+    }
+    providerCapabilitiesStatus.textContent =
+      `Provider capability discovery unavailable: ${error.message}`;
+  }
+}
+
+function updateSapJobFields() {
+  const sapTarget = sapJobAvailable && jobTargetSelect.value === "sap";
+  sapContextGrid.hidden = !sapTarget;
+  sapTaskOption.hidden = !sapTarget;
+  sapTaskOption.disabled = !sapTarget;
+  if (!sapTarget && taskTypeSelect.value === "sapDevelopment") {
+    taskTypeSelect.value = "";
+  }
+  for (const input of sapContextGrid.querySelectorAll("input")) {
+    input.disabled = sapContextGrid.hidden;
+  }
+}
+
+jobTargetSelect.addEventListener("change", updateSapJobFields);
+
+refreshModelsButton.addEventListener("click", refreshAvailableModels);
+
+const setupOnlyLanding = document.querySelector("#setup-only-landing");
+const setupOnlyStatus = document.querySelector("#setup-only-status");
+const setupOnlyOpen = document.querySelector("#setup-only-open");
+const setupOnlyRetry = document.querySelector("#setup-only-retry");
+const setupOnlyDialog = document.querySelector("#setup-only-dialog");
+const setupOnlyForm = document.querySelector("#setup-only-form");
+const setupOnlyRepository = document.querySelector("#setup-only-repository");
+const setupOnlySaved = document.querySelector("#setup-only-saved");
+const setupOnlyRefreshWorkspaces = document.querySelector("#setup-only-refresh-workspaces");
+const setupOnlyWorkspacesMessage = document.querySelector("#setup-only-workspaces-message");
+const setupOnlySubmit = document.querySelector("#setup-only-submit");
+const setupOnlyMessage = document.querySelector("#setup-only-message");
+const setupOnlyReadiness = document.querySelector("#setup-only-readiness");
+const appShell = document.querySelector(".app-shell");
+setupOnlyLanding.append(setupOnlyDialog);
+let setupOnlyCanSelect = false;
+let setupOnlyBusy = false;
+
+function setDashboardAvailability(mode, status) {
+  const changed = dashboardAvailability !== mode;
+  dashboardAvailability = mode;
+  appShell.hidden = mode !== "attached";
+  appShell.inert = mode !== "attached";
+  setupOnlyLanding.hidden = mode === "attached";
+  if (mode === "attached") {
+    setupOnlyDialog.hidden = true;
+    return changed;
+  }
+  setupOnlyCanSelect = status.capabilities?.repositorySelection === true;
+  setupOnlyOpen.hidden = !setupOnlyCanSelect;
+  setupOnlyRetry.hidden = true;
+  setupOnlyStatus.textContent = setupOnlyCanSelect
+    ? "Choose an existing configured repository to open its dashboard. No job is running here."
+    : "Repository selection is unavailable on this setup host.";
+  if (changed) {
+    activeJob = null;
+    selectedJobId = null;
+    dashboardRepository = "";
+    observedJobs.clear();
+    for (const dialog of document.querySelectorAll("dialog[open]")) {
+      if (dialog !== setupOnlyDialog) { dialog.close(); }
+    }
+    setupOnlyDialog.hidden = !setupOnlyCanSelect;
+    void refreshSetupOnlyReadiness();
+    if (setupOnlyCanSelect) { void refreshSetupOnlyWorkspaces(); }
+  }
+  return changed;
+}
+
+async function refreshSetupOnlyReadiness() {
+  setupOnlyReadiness.textContent = "Checking local prerequisites…";
+  try {
+    const readiness = await fetchJson("/api/setup/readiness");
+    const missing = [];
+    if (!readiness.node?.available || readiness.node.compatible === false) { missing.push("compatible Node.js"); }
+    if (!readiness.git) { missing.push("Git"); }
+    if (!readiness.npm) { missing.push("npm"); }
+    if (dashboardAvailability !== "setup-only") { return; }
+    setupOnlyReadiness.textContent = missing.length
+      ? `Check these prerequisites: ${missing.join(", ")}.`
+      : "Node.js, npm and Git were detected. Repository readiness is checked when opened.";
+  } catch {
+    if (dashboardAvailability === "setup-only") {
+      setupOnlyReadiness.textContent = "Could not check prerequisites; verify them manually.";
+    }
+  }
+}
+
+async function refreshSetupOnlyWorkspaces() {
+  setupOnlyRefreshWorkspaces.disabled = true;
+  setupOnlyWorkspacesMessage.textContent = "Loading saved repositories…";
+  try {
+    const result = await fetchJson("/api/workspaces");
+    if (dashboardAvailability !== "setup-only") { return; }
+    if (!result.available || !Array.isArray(result.workspaces)) {
+      throw new Error("Saved repositories are unavailable.");
+    }
+    const workspaces = result.workspaces.filter((workspace) =>
+      typeof workspace.path === "string" && workspace.path.trim());
+    setupOnlySaved.replaceChildren(
+      new Option("Enter a path or choose a saved repository", ""),
+      ...workspaces.map((workspace) => new Option(
+        `${typeof workspace.name === "string" && workspace.name ? workspace.name : workspace.path} — ${workspace.path}`,
+        workspace.path
+      ))
+    );
+    setupOnlyWorkspacesMessage.textContent = result.warning ||
+      (workspaces.length ? "Choosing a repository only fills the path; opening still requires confirmation." :
+        "No saved repositories. Enter a configured repository path.");
+  } catch {
+    if (dashboardAvailability === "setup-only") {
+      setupOnlyWorkspacesMessage.textContent = "Saved repositories are unavailable. Enter a configured repository path.";
+    }
+  } finally {
+    setupOnlyRefreshWorkspaces.disabled = false;
+  }
+}
+
+setupOnlySaved.addEventListener("change", () => {
+  if (setupOnlySaved.value) { setupOnlyRepository.value = setupOnlySaved.value; }
+});
+setupOnlyRefreshWorkspaces.addEventListener("click", () => { void refreshSetupOnlyWorkspaces(); });
+
+setupOnlyOpen.addEventListener("click", () => {
+  if (dashboardAvailability === "setup-only" && setupOnlyCanSelect) {
+    setupOnlyDialog.hidden = false;
+  }
+});
+document.querySelector("#setup-only-close").addEventListener("click", () => { setupOnlyDialog.hidden = true; });
+setupOnlyRetry.addEventListener("click", () => { void refresh(); });
+setupOnlyForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const repository = setupOnlyRepository.value.trim();
+  const instanceId = dashboardInstanceId;
+  if (dashboardAvailability !== "setup-only" || !setupOnlyCanSelect ||
+      !instanceId || !repository || setupOnlyBusy) {
+    setupOnlyMessage.textContent = "Choose a repository after the setup host is ready.";
+    return;
+  }
+  if (!window.confirm(`Open the existing configured repository at:\n${repository}\n\nNo profile will be created or changed, and no job will be started.`)) {
+    return;
+  }
+  setupOnlyBusy = true;
+  setupOnlySubmit.disabled = true;
+  setupOnlyMessage.textContent = "Checking repository…";
+  try {
+    const result = await fetchJson("/api/setup/workspace", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ instanceId, repository, confirmed: true })
+    });
+    if (dashboardAvailability !== "setup-only" || dashboardInstanceId !== instanceId ||
+        result.status !== "switch" || result.startedJob !== false) {
+      throw new Error("The setup host changed or did not return a safe workspace handoff.");
+    }
+    window.location.assign(localWorkspaceUrl(result.url).href);
+  } catch (error) {
+    setupOnlyMessage.textContent = `${error.message} No repository profile was changed.`;
+  } finally {
+    setupOnlyBusy = false;
+    setupOnlySubmit.disabled = false;
+  }
+});
+
+function startRepositoryServices() {
+  void refreshMetrics();
+  void refreshPlaywrightStatus();
+  void refreshFrontendStatus();
+  void refreshPlaywrightEvidence();
+  void refreshOnboarding();
+  void refreshRepositories();
+  void refreshWatcherHistory();
+  void refreshSessions();
+  void refreshLiveConfig();
+  void refreshBrowserSettings();
+  void restoreSetupWorkspace();
+  void refreshProviderCapabilities();
+}
+
+void refresh();
 setInterval(refresh, 1000);
-setInterval(refreshMetrics, 5000);
-refreshWatcherHistory();
-setInterval(refreshWatcherHistory, 5000);
-setInterval(refreshPlaywrightStatus, 5000);
-setInterval(refreshFrontendStatus, 5000);
-void refreshSessions();
-setInterval(refreshSessions, 5000);
-setInterval(refreshPlaywrightEvidence, 10000);
+for (const [callback, interval] of [
+  [refreshMetrics, 5000], [refreshWatcherHistory, 5000], [refreshPlaywrightStatus, 5000],
+  [refreshFrontendStatus, 5000], [refreshSessions, 5000], [refreshPlaywrightEvidence, 10000]
+]) {
+  setInterval(() => { if (dashboardAvailability === "attached") { void callback(); } }, interval);
+}

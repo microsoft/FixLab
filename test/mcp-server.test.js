@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import { dashboardAudit, dashboardControl, dashboardConversation } from "../mcp/dashboard-client.js";
 import { randomUUID } from "node:crypto";
 import { auditToolEvent } from "../dashboard/execution-audit.js";
+import { scanRepositoryCapabilities } from "../onboarding/onboarding-service.js";
+import { configuredTestRunners } from "../dashboard/testing.js";
 
 const server = fileURLToPath(new URL("../mcp/server.js", import.meta.url));
 
@@ -64,12 +66,31 @@ test("MCP server initializes and lists FixLab tools", async () => {
       params: {}
     });
     assert.deepEqual(
-      listed.result.tools.map((tool) => tool.name),
-      ["fixlab_inspect_repository", "fixlab_validation_commands", "fixlab_dashboard_status", "fixlab_dashboard_reply", "fixlab_dashboard_control", "fixlab_dashboard_audit"]
+      [...listed.result.tools.map((tool) => tool.name)].sort(),
+      [
+        "fixlab_discover_guidance",
+        "fixlab_discover_repository",
+        "fixlab_get_repository_capabilities",
+        "fixlab_inspect_repository",
+        "fixlab_validation_commands",
+        "fixlab_investigate_issue",
+        "fixlab_analyze_impact",
+        "fixlab_generate_regression_plan",
+        "fixlab_generate_tests",
+        "fixlab_run_validation",
+        "fixlab_validate_live_site",
+        "fixlab_get_job_status",
+        "fixlab_get_evidence_report",
+        "fixlab_prepare_pull_request",
+        "fixlab_dashboard_status",
+        "fixlab_dashboard_reply",
+        "fixlab_dashboard_control",
+        "fixlab_dashboard_audit"
+      ].sort()
     );
     for (const tool of listed.result.tools) {
       assert.equal(tool.annotations?.readOnlyHint,
-        ["fixlab_inspect_repository", "fixlab_validation_commands", "fixlab_dashboard_status", "fixlab_dashboard_audit"].includes(tool.name),
+        !["fixlab_dashboard_reply", "fixlab_dashboard_control"].includes(tool.name),
         tool.name);
     }
     assert.equal(listed.result.tools.at(-1)._meta, undefined, "text-only hosts get no UI metadata");
@@ -88,6 +109,42 @@ test("MCP server initializes and lists FixLab tools", async () => {
     assert.match(denied.error.message, /Only the declared/);
   } finally {
     await client.stop();
+  }
+});
+
+test("MCP SAP metadata responses omit unsafe provider and job context", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-sap-"));
+  const client = await startServer();
+  try {
+    const initialized = spawnSync("git", ["init", "--quiet"], { cwd: repository, windowsHide: true });
+    assert.equal(initialized.status, 0);
+    const profileDirectory = join(repository, ".github", "fixlab");
+    const historyDirectory = join(repository, ".git", "fixlab");
+    mkdirSync(profileDirectory, { recursive: true });
+    mkdirSync(historyDirectory, { recursive: true });
+    const profilePath = join(profileDirectory, "repository-profile.json");
+    const fakeToken = ["sk", "-", "a".repeat(36)].join("");
+    const writeProfile = (provider) => writeFileSync(profilePath, JSON.stringify({
+      schemaVersion: 2, workspaceType: "hybrid", components: [], provider
+    }));
+    const request = (id, name) => client.request({ jsonrpc: "2.0", id, method: "tools/call",
+      params: { name, arguments: { repository } } });
+    writeProfile({ type: "approved-connection", connectionRef: "approved/QAS", custom: "not-exposed" });
+    const safe = JSON.parse((await request(1, "fixlab_get_repository_capabilities")).result.content[0].text);
+    assert.deepEqual(safe.provider, { type: "approved-connection", connectionRef: "approved/QAS", configured: true });
+    writeProfile({ type: "approved-connection", secret: fakeToken });
+    const unsafe = (await request(2, "fixlab_get_repository_capabilities")).result.content[0].text;
+    assert.equal(JSON.parse(unsafe).provider, null);
+    assert.doesNotMatch(unsafe, new RegExp(fakeToken, "u"));
+    writeFileSync(join(historyDirectory, "dashboard-jobs.json"), JSON.stringify({
+      jobs: [{ id: "synthetic", status: "completed", sapContext: { system: fakeToken } }]
+    }));
+    const evidence = (await request(3, "fixlab_get_evidence_report")).result.content[0].text;
+    assert.equal(JSON.parse(evidence).sapContext, null);
+    assert.doesNotMatch(evidence, new RegExp(fakeToken, "u"));
+  } finally {
+    await client.stop();
+    rmSync(repository, { recursive: true, force: true });
   }
 });
 
@@ -370,6 +427,239 @@ test("MCP dashboard bridge rejects oversized, malformed and redirect responses w
   } finally {
     await client.stop();
     await new Promise((resolve) => dashboard.close(resolve));
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("MCP status and evidence use the linked worktree history and saved model", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-main-"));
+  const linked = join(tmpdir(), "fixlab-mcp-linked-" + randomUUID());
+  let client;
+  try {
+    const runGit = (cwd, args) => {
+      const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    runGit(repository, ["init", "--quiet"]);
+    runGit(repository, ["config", "user.email", "fixlab-test@example.test"]);
+    runGit(repository, ["config", "user.name", "FixLab test"]);
+    runGit(repository, ["commit", "--allow-empty", "--quiet", "-m", "init"]);
+    runGit(repository, ["worktree", "add", "--quiet", "-b", "test-worktree", linked]);
+    const mainHistory = join(repository, ".git", "fixlab");
+    const worktreeGitDirectory = runGit(linked, ["rev-parse", "--absolute-git-dir"]);
+    const worktreeHistory = join(worktreeGitDirectory, "fixlab");
+    mkdirSync(mainHistory, { recursive: true });
+    mkdirSync(worktreeHistory, { recursive: true });
+    writeFileSync(join(mainHistory, "dashboard-jobs.json"), JSON.stringify({ jobs: [
+      { id: "main-job", status: "completed", model: "wrong-checkout-model" }
+    ] }));
+    writeFileSync(join(worktreeHistory, "dashboard-jobs.json"), JSON.stringify({ jobs: [
+      { id: "linked-job", status: "completed", model: "saved-model" },
+      { id: "unknown-model-job", status: "completed" }
+    ] }));
+    client = await startServer();
+    const call = (id, name, jobId) => client.request({ jsonrpc: "2.0", id, method: "tools/call",
+      params: { name, arguments: { repository: linked, jobId } } });
+    for (const [index, name] of ["fixlab_get_job_status", "fixlab_get_evidence_report"].entries()) {
+      const result = await call(index + 1, name, "linked-job");
+      const body = JSON.parse(result.result.content[0].text);
+      assert.equal(body.requestedModel, "saved-model");
+      assert.equal(body.effectiveModel, "saved-model");
+    }
+    const unknown = await call(3, "fixlab_get_job_status", "unknown-model-job");
+    const body = JSON.parse(unknown.result.content[0].text);
+    assert.equal(body.effectiveModel, null);
+    assert.equal(body.requestedModel, "default");
+    const wrongCheckout = await call(4, "fixlab_get_job_status", "main-job");
+    assert.equal(JSON.parse(wrongCheckout.result.content[0].text).status, "not-found");
+  } finally {
+    if (client) { await client.stop(); }
+    rmSync(linked, { recursive: true, force: true });
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("MCP profile capabilities expose only credential-free model and guidance metadata", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-profile-public-"));
+  const profileDirectory = join(repository, ".github", "fixlab");
+  mkdirSync(profileDirectory, { recursive: true });
+  const modelSecret = "sk-" + "a".repeat(36);
+  const urlSecret = "synthetic-url-credential";
+  writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
+    schemaVersion: 2,
+    components: [],
+    ai: { defaultModel: modelSecret, apiKey: urlSecret,
+      taskModels: { browserValidation: "safe-model", apiKey: urlSecret } },
+    guidance: { discoverLocalInstructions: false, discoverInstalledSkills: false,
+      secret: urlSecret,
+      externalSkillSources: [
+        { url: "https://user:" + urlSecret + "@guide.example.test/docs", revision: "v1", approved: false },
+        { url: "https://guide.example.test/docs?access_token=" + urlSecret, revision: "v1", approved: true },
+        { url: "https://guide.example.test/safe", revision: "v1", approved: false, apiKey: urlSecret }
+      ] }
+  }));
+  const client = await startServer();
+  try {
+    const response = await client.request({ jsonrpc: "2.0", id: 8, method: "tools/call",
+      params: { name: "fixlab_get_repository_capabilities", arguments: { repository } } });
+    const serialized = response.result.content[0].text;
+    const body = JSON.parse(serialized);
+    assert.equal(body.ai.defaultModel, null);
+    assert.deepEqual(body.ai.taskModels, { browserValidation: "safe-model" });
+    assert.deepEqual(body.guidance.externalSkillSources, [
+      { url: "https://guide.example.test/safe", revision: "v1", approved: false }
+    ]);
+    assert.doesNotMatch(serialized, new RegExp(urlSecret, "u"));
+    assert.doesNotMatch(serialized, new RegExp(modelSecret, "u"));
+  } finally {
+    await client.stop();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("onboarding maps root manifests to the repository root and root components affect descendants", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-root-components-"));
+  const profileDirectory = join(repository, ".github", "fixlab");
+  mkdirSync(profileDirectory, { recursive: true });
+  writeFileSync(join(repository, "pyproject.toml"), "[project]\nname = 'sample'\n");
+  writeFileSync(join(profileDirectory, "repository-profile.json"), JSON.stringify({
+    schemaVersion: 2,
+    components: [{ id: "root", path: "." }]
+  }));
+  const discovery = scanRepositoryCapabilities(repository);
+  assert.deepEqual(discovery.components, [{ id: "python-1", technology: "python", path: "." }]);
+  const client = await startServer();
+  try {
+    const impact = await client.request({ jsonrpc: "2.0", id: 9, method: "tools/call",
+      params: { name: "fixlab_analyze_impact", arguments: { repository, changedPaths: ["src/App.tsx"] } } });
+    assert.deepEqual(JSON.parse(impact.result.content[0].text).affectedComponents.map(({ id }) => id), ["root"]);
+  } finally {
+    await client.stop();
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("onboarding suggests usable test runners for each stack only with evidence", () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-multi-stack-"));
+  const files = {
+    "api/pyproject.toml": "[project.optional-dependencies]\ntest = ['pytest']\n",
+    "lib/pyproject.toml": "[project]\nname = 'untested'\n",
+    "java/pom.xml": "<project/>",
+    "java/module/pom.xml": "<project/>",
+    "android/build.gradle.kts": "",
+    "go/go.mod": "module sample\n",
+    "rust/Cargo.toml": "[package]\n",
+    "native/CMakeLists.txt": "enable_testing()\n",
+    "tool/CMakeLists.txt": "project(tool)\n",
+    "web/package.json": JSON.stringify({ scripts: { test: "echo \"Error: no test specified\"" } })
+  };
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(join(repository, path, ".."), { recursive: true });
+      writeFileSync(join(repository, path), content);
+    }
+    const { suggestedTestRunners } = scanRepositoryCapabilities(repository);
+    assert.deepEqual(suggestedTestRunners.map(({ id, workingDirectory }) => `${id}:${workingDirectory}`).sort(),
+      ["cpp:native", "go:go", "gradle:android", "maven:java", "python:api", "rust:rust"]);
+    assert.equal(configuredTestRunners({ testing: { runners: suggestedTestRunners } }, repository).length, 6);
+  } finally {
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("MCP guidance discovery uses local instructions and no external default", async () => {
+  const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-guidance-"));
+  const instructionDirectory = join(repository, ".github");
+  mkdirSync(instructionDirectory, { recursive: true });
+  writeFileSync(
+    join(instructionDirectory, "copilot-instructions.md"),
+    "Follow repository policy"
+  );
+  const client = await startServer();
+  try {
+    const response = await client.request({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "fixlab_discover_guidance",
+        arguments: { repository }
+      }
+    });
+
+    await test("MCP bounded tools are read-only and never publish or execute", async () => {
+      const repository = mkdtempSync(join(tmpdir(), "fixlab-mcp-bounded-"));
+      const profileDirectory = join(repository, ".github", "fixlab");
+      mkdirSync(profileDirectory, { recursive: true });
+      writeFileSync(
+        join(profileDirectory, "repository-profile.json"),
+        JSON.stringify({
+          name: "Example",
+          components: [
+            { id: "frontend", name: "frontend", paths: ["src"] }
+          ],
+          applications: {},
+          environments: [],
+          browserAutomation: {}
+        })
+      );
+      const client = await startServer();
+      try {
+        const impact = await client.request({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "tools/call",
+          params: {
+            name: "fixlab_analyze_impact",
+            arguments: { repository, changedPaths: ["src/App.tsx"] }
+          }
+        });
+        const impactResult = JSON.parse(impact.result.content[0].text);
+        assert.deepEqual(
+          impactResult.affectedComponents.map((component) => component.id),
+          ["frontend"]
+        );
+
+        const live = await client.request({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "fixlab_validate_live_site",
+            arguments: { repository, environment: "SIT" }
+          }
+        });
+        const liveResult = JSON.parse(live.result.content[0].text);
+        assert.equal(liveResult.status, "blocked");
+
+        const pr = await client.request({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "fixlab_prepare_pull_request",
+            arguments: { repository }
+          }
+        });
+        const prResult = JSON.parse(pr.result.content[0].text);
+        assert.equal(prResult.sourceModified, false);
+        assert.equal(prResult.status, "blocked");
+      } finally {
+        await client.stop();
+        rmSync(repository, { recursive: true, force: true });
+      }
+    });
+    const result = JSON.parse(response.result.content[0].text);
+    assert.equal(result.allowGenericGuidance, true);
+    assert.equal(
+      result.sources.some(
+        (source) => source.source === ".github/copilot-instructions.md"
+      ),
+      true
+    );
+  } finally {
+    await client.stop();
     rmSync(repository, { recursive: true, force: true });
   }
 });
