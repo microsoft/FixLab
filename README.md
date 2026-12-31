@@ -81,7 +81,7 @@ Install from GitHub until npm/marketplace publication is available; see
 
 ## Author
 
-Monalisa Biswal
+FixLab developed by Mondalisa Biswal.
 
 ---
 
