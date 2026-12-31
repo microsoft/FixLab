@@ -4207,6 +4207,7 @@ test("unavailable discovery preserves the configured model and reports provider 
   await expect(page.locator("#task-type")).toBeDisabled();
   await expect(page.locator("#provider-capabilities-status")).toContainText("Connected-system execution is not available");
   await expect(page.locator("#job-target-field")).toBeHidden();
+  await expect(page.locator("#sap-navigation")).toBeHidden();
 });
 
 test("provider status does not imply operations when none are available", async ({ page }) => {
@@ -4220,13 +4221,67 @@ test("provider status does not imply operations when none are available", async 
   await expect(page.locator("#job-target-field")).toBeHidden();
 });
 
+test("saved repository settings refresh SAP context and visibility", async ({ page }) => {
+  await mockChatWorkspace(page);
+  let values = { enabled: true, package: "ZOLD" };
+  let planned;
+  await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
+    workspaceType: "repository", sapAvailable: values.enabled, provider: { type: "sap" },
+    operations: ["read"], sapContext: { system: "DEV", client: "100", package: values.package }
+  } }));
+  await page.route("**/api/repository/configuration", (route) => {
+    const body = route.request().postDataJSON();
+    if (body.action === "inspect") {
+      return route.fulfill({ json: { repository: "C:\\code\\alpha", revision: "one", values, fields: [
+        { key: "enabled", label: "SAP enabled", type: "boolean" },
+        { key: "package", label: "Package", type: "text" }
+      ] } });
+    }
+    if (body.action === "preview") {
+      planned = body.values;
+      return route.fulfill({ json: { planId: "plan", repository: "C:\\code\\alpha", notice: "Review", files: [], values: planned } });
+    }
+    values = planned;
+    return route.fulfill({ json: { saved: true } });
+  });
+  await page.goto(baseUrl);
+  await expect(page.locator("#sap-navigation")).toContainText("ZOLD");
+  await page.locator("[data-open=settings-group]").click();
+  for (const [enabled, packageName] of [[true, "ZNEW"], [false, "ZNEW"], [true, "ZFINAL"]]) {
+    await page.locator("#repository-settings-load").click();
+    await page.locator('#repository-settings-fields input[name="enabled"]').setChecked(enabled);
+    await page.locator('#repository-settings-fields input[name="package"]').fill(packageName);
+    await page.locator("#repository-settings-form button[type=submit]").click();
+    await expect(page.locator("#repository-settings-review")).toBeVisible();
+    page.once("dialog", (dialog) => dialog.accept());
+    await page.locator("#repository-settings-apply").click();
+    if (enabled) {
+      await expect(page.locator("#sap-navigation")).toBeVisible();
+      await expect(page.locator("#sap-navigation")).toContainText(packageName);
+    } else {
+      await expect(page.locator("#sap-navigation")).toBeHidden();
+    }
+  }
+});
+
 for (const workspaceType of ["repository", "connected-system"]) {
   test(`${workspaceType} workspace honors SAP provider capability`, async ({ page }) => {
     await mockChatWorkspace(page);
     await page.route("**/api/provider-capabilities", (route) => route.fulfill({ json: {
-      workspaceType, provider: { type: "sap" }, sapAvailable: true, operations: ["read"]
+      workspaceType, provider: { type: "sap" }, sapAvailable: true, operations: ["read"],
+      sapContext: { system: "DEV", client: "100", package: "ZSALES", transport: "", objectRef: "" }
     } }));
     await page.goto(baseUrl);
+    await page.evaluate(() => {
+      document.querySelector("#base-branch").value = "release/old";
+      document.querySelector('[name="mode"][value="playwright-only"]').checked = true;
+    });
+    await page.getByRole("navigation", { name: "SAP packages" }).getByRole("button", { name: "ZSALES" }).click();
+    await expect(page.locator("#base-branch")).toHaveValue("");
+    await expect(page.locator('[name="mode"][value="validate-only"]')).toBeChecked();
+    await expect(page.locator("#job-target")).toHaveValue("sap");
+    await expect(page.locator("#sap-package")).toHaveValue("ZSALES");
+    await expect(page.locator('[name="routineFileAccess"]')).toBeDisabled();
     await page.locator("#run-options > summary").click();
     await expect(page.locator("#job-target-field")).toBeVisible();
     const repositoryOption = page.locator('#job-target option[value="repository"]');

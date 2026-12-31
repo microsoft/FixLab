@@ -26,6 +26,11 @@
         <button id="add-local-repository" type="button" class="secondary">+ Add repository</button>
         <p id="repositories-message" class="sidebar-note" role="status"></p>
         <button id="setup-wizard-open" type="button" class="secondary">Guided setup</button>
+        <div id="sap-navigation" hidden>
+          <div class="sidebar-heading"><h2>SAP</h2></div>
+          <nav aria-label="SAP packages"><ul id="sap-tree"></ul></nav>
+          <p id="sap-tree-empty" class="sidebar-note">No packages yet. Packages appear after an SAP job names one.</p>
+        </div>
         <nav class="workspace-navigation" aria-label="Workspace sections">
           <button type="button" data-open="chat-view" aria-current="page">Chat <span id="chat-approval-badge" class="approval-badge" hidden></span></button>
           <button type="button" data-open="queue-panel">Jobs <span id="queue-nav-count">0</span></button>

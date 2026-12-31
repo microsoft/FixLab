@@ -1547,6 +1547,12 @@ changed-file list at start, target, environment, mode and start time. Resuming
 adds a record and leaves earlier ones unchanged. It is history for tracing what a
 run started from and grants no permissions.
 
+When a repository profile enables SAP, the sidebar also shows an **SAP** tree of
+system, client, package and object references, kept separate from
+**Repositories**. It is built only from the profile's provider metadata and from
+saved SAP jobs. It does not connect to SAP or list a system's contents. Choosing
+an entry starts a new SAP job with those references filled in.
+
 Interrupted capture windows close at the last recorded activity. Shutdown
 waits for the owned executor to exit before preserving eligible screenshots
 and videos from all temporary allowlisted roots and removing private inputs.

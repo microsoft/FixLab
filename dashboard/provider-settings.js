@@ -146,6 +146,16 @@ export function publicProviderMetadata(provider) {
   }
 }
 
+export function providerSapContext(provider) {
+  try {
+    const context = providerFields(provider);
+    delete context.connectionRef;
+    return context;
+  } catch {
+    return null;
+  }
+}
+
 export function publicSapContext(context) {
   try { return context === null || context === undefined ? null : normalizeSapContext(context); }
   catch { return null; }

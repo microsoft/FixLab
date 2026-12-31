@@ -2,6 +2,7 @@ import { workItemsRequest } from "./work-item-intake.js";
 import { buildAdoTestFile } from "./test-specifications.js";
 import { summaryText as recordedSummaryText } from "./job-summary.js";
 import { createJobWordDocument, relatedJobLinks } from "./office-documents.js";
+import { showSapWorkspace, updateSapJobs } from "./sap-tree.js";
 
 const stageNames = [
   "intake",
@@ -3688,6 +3689,7 @@ async function refresh() {
       renderRepositoryCatalog();
     }
     activeJob = body.job;
+    updateSapJobs([body.job, ...body.queue, ...(body.held ?? []), ...(body.history ?? [])]);
     if (currentJobDialog.open) {
       selectedJobId = activeJob?.id ?? null;
     }
@@ -5525,7 +5527,24 @@ useModelPreference.addEventListener("change", () => {
   taskTypeSelect.disabled = useModelPreference.disabled || !useModelPreference.checked;
 });
 
-async function refreshProviderCapabilities() {
+function startSapJob(context) {
+  document.querySelector("#new-conversation").click();
+  // SAP jobs reject a branch override or browser-only mode left over from an earlier draft.
+  document.querySelector("#base-branch").value = "";
+  if (document.querySelector('[name="mode"][value="playwright-only"]').checked) {
+    document.querySelector('[name="mode"][value="validate-only"]').click();
+  }
+  jobTargetSelect.value = "sap";
+  updateSapJobFields();
+  for (const [id, value] of [
+    ["sap-system", context.system], ["sap-client", context.client],
+    ["sap-package", context.package], ["sap-object", context.objectRef], ["sap-transport", ""]
+  ]) {
+    document.querySelector(`#${id}`).value = value ?? "";
+  }
+}
+
+export async function refreshProviderCapabilities() {
   try {
     const result = await fetchJson("/api/provider-capabilities");
     const sapAvailable = result.sapAvailable === true;
@@ -5541,6 +5560,7 @@ async function refreshProviderCapabilities() {
       jobTargetSelect.value = "sap";
     }
     updateSapJobFields();
+    showSapWorkspace(sapJobAvailable, result.sapContext, startSapJob);
     if (result.provider) {
       providerCapabilitiesStatus.textContent =
         `Connected workspace: ${result.workspaceType}; provider ${result.provider.type ?? "configured"}; operations ${result.operations?.join(", ") || "none available"}.`;
@@ -5554,6 +5574,7 @@ async function refreshProviderCapabilities() {
   } catch (error) {
     sapContextGrid.hidden = true;
     sapJobAvailable = false;
+    showSapWorkspace(false, null, startSapJob);
     jobTargetField.hidden = true;
     jobTargetSelect.disabled = true;
     for (const input of sapContextGrid.querySelectorAll("input")) {
@@ -5574,6 +5595,8 @@ function updateSapJobFields() {
   sapContextGrid.hidden = !sapTarget;
   sapTaskOption.hidden = !sapTarget;
   sapTaskOption.disabled = !sapTarget;
+  // SAP jobs cannot write repository source; a disabled box is left out of the submission.
+  document.querySelector('[name="routineFileAccess"]').disabled = sapTarget;
   if (!sapTarget && taskTypeSelect.value === "sapDevelopment") {
     taskTypeSelect.value = "";
   }

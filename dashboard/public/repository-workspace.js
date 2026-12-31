@@ -1,4 +1,4 @@
-import { fetchJson, openWorkspaceSection } from "./app.js";
+import { fetchJson, openWorkspaceSection, refreshProviderCapabilities } from "./app.js";
 
 const wizardPanel = document.querySelector("#repository-onboarding-chat");
 const wizardForm = document.querySelector("#repository-onboarding-form");
@@ -402,6 +402,7 @@ settingsApply.addEventListener("click", async () => {
     document.querySelector("#repository-settings-review").hidden = true;
     settingsMessage.textContent = "Repository settings saved. Reload settings before another edit; no job or command was started.";
     settingsForm.hidden = true;
+    await refreshProviderCapabilities();
   } catch (error) {
     if (settings === current) {
       current.plan = null;

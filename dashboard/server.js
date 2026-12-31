@@ -98,7 +98,7 @@ import { discoverLiveTestSuggestions, inspectSapAdtPrerequisites, scanRepository
 import { discoverSapLogonSystems } from "../integrations/sap-logon-discovery.js";
 import { createCopilotClient } from "./copilot-session.js";
 import { resolveJobModelPreference, safeModelText } from "./model-preferences.js";
-import { normalizeSapContext, publicProviderMetadata, publicSapContext } from "./provider-settings.js";
+import { normalizeSapContext, providerSapContext, publicProviderMetadata, publicSapContext } from "./provider-settings.js";
 import { safeWorkspacePath, safeWorkspaceText } from "./workspace-registry.js";
 export { configuredValidationEnvironments, validateTargetEnvironment } from "./validation-environments.js";
 import {
@@ -452,6 +452,7 @@ const staticFiles = new Map([
   ["/test-specifications.js", "test-specifications.js"],
   ["/work-item-intake.js", "work-item-intake.js"],
   ["/repository-workspace.js", "repository-workspace.js"],
+  ["/sap-tree.js", "sap-tree.js"],
   ["/styles.css", "styles.css"]
 ]);
 const contentTypes = {
@@ -6661,6 +6662,7 @@ ${validation.gates.some(gate => gate.liveTestPhase) ? "- Staged DEV validation: 
         workspaceType: ["repository", "connected-system", "hybrid"].includes(profile.workspaceType)
           ? profile.workspaceType : "repository", sapAvailable,
         provider: sapAvailable ? publicProviderMetadata(profile.provider) : null, operations: [],
+        sapContext: sapAvailable ? providerSapContext(profile.provider) : null,
         limitations: ["Connection metadata grants no access. Connected-system provider execution is not available on this server."]
       });
       return;
