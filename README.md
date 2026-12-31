@@ -79,9 +79,9 @@ See [Contributing](CONTRIBUTING.md) for setup and the `npm run validate` gate.
 Install from GitHub until npm/marketplace publication is available; see
 [GitHub releases](https://github.com/microsoft/FixLab/releases) for versions.
 
-## Author
+## Credits
 
-FixLab developed by Mondalisa Biswal.
+Developed by **Mondalisa Biswal**.
 
 ---
 
