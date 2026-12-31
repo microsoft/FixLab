@@ -683,9 +683,12 @@ test("job summaries preserve recorded failures and missing RCA without inventing
   assert.doesNotMatch(result, /Unverified scenario sentinel|synthetic-summary-credential/);
   assert.equal(summaryText("Read https://private.example.test/diagnostic"), "Read [Link omitted]");
   assert.equal(summaryText(`Found ghp_${"a".repeat(36)} in the log`), "[Sensitive detail omitted]");
-  for (const value of ["X-API-Key: synthetic-value", "api_key=synthetic-value", "API KEY: synthetic-value"]) {
+  for (const value of ["X-API-Key: synthetic-value", "api_key=synthetic-value", "API KEY: synthetic-value",
+    "AccountName=example;AccountKey=synthetic-value", "SharedAccessKey=synthetic-value",
+    "AccessKey=synthetic-value", "Pwd=synthetic-value"]) {
     assert.equal(summaryText(value), "[Sensitive detail omitted]");
   }
+  assert.equal(summaryText("Improve AccessKey handling"), "Improve AccessKey handling");
 });
 
 async function officeDocumentContents(blob) {
@@ -719,6 +722,10 @@ test("job documents include only recorded evidence and validated work-item links
   assert.match(word["word/document.xml"], /not stored/);
   assert.doesNotMatch(word["word/document.xml"], /Unverified scenario|evil\.example/);
   assert.match(word["word/_rels/document.xml.rels"], /github\.com\/example\/project\/pull\/12/);
+  job.request = "AccountName=example;AccountKey=synthetic-private-value";
+  job.stages.fix.message = "SharedAccessKey=synthetic-private-value";
+  const protectedWord = await officeDocumentContents(createJobWordDocument(job, FIXLAB_STAGES, "spec"));
+  assert.doesNotMatch(protectedWord["word/document.xml"], /synthetic-private-value/);
 });
 
 test("a new job reviews and revalidates the source branch before using a different base", async () => {
@@ -1358,6 +1365,34 @@ test("isolated dashboard jobs automatically hand off the same ID, run in paralle
     assert.equal(settledConversation.job.status, "cancelled");
   } finally {
     await current.dashboard.close();
+    rmSync(`${repository}.fixlab-worktrees`, { recursive: true, force: true });
+    rmSync(repository, { recursive: true, force: true });
+  }
+});
+
+test("isolated job workspaces inherit the host live-test skip setting", async () => {
+  const repository = createGitRepository();
+  writeFileSync(join(repository, ".github", "fixlab", "repository-profile.json"),
+    JSON.stringify(validProfile({ worktreeSetup: { mode: "isolated" } })));
+  git(repository, ["add", "."]);
+  git(repository, ["commit", "--quiet", "-m", "Isolated skip fixture"]);
+  const { dashboard, url } = await startDashboard(repository, () => ({
+    completion: new Promise(() => {}), terminate() {}
+  }), undefined, {
+    skipLiveTest: true,
+    workspaceSetup: async () => ({ ready: true, message: "Synthetic fixture restore completed." })
+  });
+  try {
+    const started = await jsonRequest(url, "/api/jobs", {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: url },
+      body: JSON.stringify({ request: "Fix this isolated fixture.", mode: "fix-and-validate" })
+    });
+    assert.equal(started.response.status, 202, JSON.stringify(started.body));
+    const child = await jsonRequest(started.body.job.workspace.url, "/api/status");
+    assert.equal(child.body.skipLiveTest, true);
+    assert.equal(child.body.job.skipLiveTest, true);
+  } finally {
+    await dashboard.close();
     rmSync(`${repository}.fixlab-worktrees`, { recursive: true, force: true });
     rmSync(repository, { recursive: true, force: true });
   }
@@ -8926,17 +8961,19 @@ test("a job blocked before its first session starts a new session when continued
     return { completion: Promise.resolve({ code: 0 }), terminate() {} };
   };
   const { dashboard, url } = await startDashboard(repository, executor);
-  git(repository, ["switch", "-c", "someone-elses-work"]);
+  const uncommitted = join(repository, "uncommitted.txt");
+  writeFileSync(uncommitted, "Preserve this work before starting the job.");
   const post = (path, body) => jsonRequest(url, path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   });
   try {
-    await post("/api/jobs", { request: "Fix issue", mode: "fix-and-validate", baseBranch: "develop" });
+    const started = await post("/api/jobs", { request: "Fix issue", mode: "fix-and-validate", baseBranch: "develop" });
+    assert.equal(started.response.status, 202, JSON.stringify(started.body));
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal((await jsonRequest(url, "/api/job")).body.job.status, "blocked");
     assert.equal(calls.length, 0);
-    git(repository, ["switch", "develop"]);
-    await post("/api/job/input", { action: "continue", details: "The checkout is on the base branch now." });
+    rmSync(uncommitted);
+    await post("/api/job/input", { action: "continue", details: "The uncommitted work was handled." });
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(calls[0].resume, false);
     assert.match(calls[0].prompt, /Start this job again from intake/);
@@ -15027,7 +15064,7 @@ test("repository setup API binds reviewed writes to its owner and opens an idle 
     launches++;
     return { completion: new Promise((resolve) => { finish = resolve; }),
       terminate() { finish({ code: 130 }); } };
-  });
+  }, undefined, { skipLiveTest: true });
   let childUrl;
   try {
     const instanceId = (await jsonRequest(url, "/api/status")).body.instanceId;
@@ -15088,6 +15125,7 @@ test("repository setup API binds reviewed writes to its owner and opens an idle 
     assert.equal(concurrentOpen.body.url, childUrl);
     assert.equal(opened.body.startedJob, false);
     assert.equal((await jsonRequest(childUrl, "/api/status")).body.job, null);
+    assert.equal((await jsonRequest(childUrl, "/api/status")).body.skipLiveTest, true);
     assert.equal((await configure({ action: "open", repository: another, confirmed: true })).body.url, childUrl);
     assert.equal((await jsonRequest(url, "/api/status")).body.job.id, started.body.job.id);
     assert.equal(launches, 1);

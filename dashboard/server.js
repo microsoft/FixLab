@@ -4829,7 +4829,7 @@ export function createDashboardServer({
       }
       if (workspaceServers.size >= 8) { throw new Error("Eight owned workspaces are already open; no existing work was interrupted."); }
       const dashboard = createDashboardServer({
-        repository: receipt.repository, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership,
+        repository: receipt.repository, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership, skipLiveTest,
         workspaceServers, ownsWorkspaceServers: false, workspaceHostState, workspaceRegistry, stateNamespace, assignedWorkspace: receipt, workspaceSetup
       });
       workspace = { dashboard, ready: dashboard.listen({ port: 0 }) };
@@ -4877,7 +4877,7 @@ export function createDashboardServer({
         throw new Error("This host already owns eight additional repository workspaces.");
       }
       const dashboard = createDashboardServer({
-        repository: root, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership,
+        repository: root, packageRoot, runtime, model, executor, diagnostics, preflight, browserOpener, browserOwnership, skipLiveTest,
         workspaceServers, ownsWorkspaceServers: false, workspaceHostState, workspaceRegistry, stateNamespace
       });
       workspace = { dashboard, ready: dashboard.listen({ port: 0 }) };
