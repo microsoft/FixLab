@@ -5544,7 +5544,7 @@ function startSapJob(context) {
   }
 }
 
-async function refreshProviderCapabilities() {
+export async function refreshProviderCapabilities() {
   try {
     const result = await fetchJson("/api/provider-capabilities");
     const sapAvailable = result.sapAvailable === true;
