@@ -4,6 +4,7 @@ import childProcess, { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -682,6 +683,8 @@ test("job summaries preserve recorded failures and missing RCA without inventing
   assert.match(result, /Recorded error: \[Sensitive detail omitted\]/);
   assert.doesNotMatch(result, /Unverified scenario sentinel|synthetic-summary-credential/);
   assert.equal(summaryText("Read https://private.example.test/diagnostic"), "Read [Link omitted]");
+  assert.equal(summaryText("Failed postgresql://reader:private@example.test/db"), "Failed [Link omitted]");
+  assert.equal(summaryText(`${"x".repeat(1995)} ghp_${"a".repeat(36)}`), "[Sensitive detail omitted]");
   assert.equal(summaryText(`Found ghp_${"a".repeat(36)} in the log`), "[Sensitive detail omitted]");
   for (const value of ["X-API-Key: synthetic-value", "api_key=synthetic-value", "API KEY: synthetic-value",
     "AccountName=example;AccountKey=synthetic-value", "SharedAccessKey=synthetic-value",
@@ -716,6 +719,8 @@ test("job documents include only recorded evidence and validated work-item links
   };
   assert.equal(relatedJobLinks(job).length, 2);
   assert.equal(safeJobLink("https://github.com/example/project/pull/12?token=secret", "pr"), "");
+  assert.equal(safeJobLink(`https://github.com/example/ghp_${"a".repeat(36)}/pull/12`, "pr"), "");
+  assert.equal(safeJobLink(`https://github.com/example/%67hp_${"a".repeat(36)}/pull/12`, "pr"), "");
   const word = await officeDocumentContents(createJobWordDocument(job, FIXLAB_STAGES, "spec"));
   assert.match(word["word/document.xml"], /FixLab job summary/);
   assert.match(word["word/document.xml"], /Recorded analysis/);
@@ -723,9 +728,13 @@ test("job documents include only recorded evidence and validated work-item links
   assert.doesNotMatch(word["word/document.xml"], /Unverified scenario|evil\.example/);
   assert.match(word["word/_rels/document.xml.rels"], /github\.com\/example\/project\/pull\/12/);
   job.request = "AccountName=example;AccountKey=synthetic-private-value";
-  job.stages.fix.message = "SharedAccessKey=synthetic-private-value";
+  job.stages.fix.message = `${"x".repeat(1995)} ghp_${"a".repeat(36)}`;
+  job.error = "Failed postgresql://reader:synthetic-private-value@example.test/db";
+  job.pullRequestLinks.push(`https://github.com/example/ghp_${"a".repeat(36)}/pull/12`);
   const protectedWord = await officeDocumentContents(createJobWordDocument(job, FIXLAB_STAGES, "spec"));
   assert.doesNotMatch(protectedWord["word/document.xml"], /synthetic-private-value/);
+  assert.doesNotMatch(protectedWord["word/document.xml"], /ghp_/u);
+  assert.doesNotMatch(protectedWord["word/_rels/document.xml.rels"], /ghp_/u);
 });
 
 test("a new job reviews and revalidates the source branch before using a different base", async () => {
@@ -14638,6 +14647,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
     mkdirSync(join(repository, "sessions", "profile"));
     writeFileSync(join(repository, "sessions", "dev", "session.json"), "{}");
     writeFileSync(join(repository, "sessions", "profile", "session.json"), "{}");
+    linkSync(join(repository, "sessions", "dev", "session.json"), join(repository, "session-copy.json"));
     profile.browserAutomation.authentication.statusPaths = ["sessions/dev/session.json", "sessions/profile"];
     symlinkSync(join(repository, "sessions"), join(repository, "session-alias"), process.platform === "win32" ? "junction" : "dir");
     writeFileSync(join(repository, "bearer.txt"), "Bearer abcdefghijklmnopqrstuvwxyz");
@@ -14657,6 +14667,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ path: "sessions/dev/session.json" }],
       [{ path: "sessions/profile/session.json" }],
       [{ path: "session-alias/dev/session.json" }],
+      [{ path: "session-copy.json" }],
       [{ path: "bearer.txt" }],
       [{ path: "basic.txt" }],
       [{ path: "token.json" }],

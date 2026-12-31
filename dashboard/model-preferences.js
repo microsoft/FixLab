@@ -1,4 +1,5 @@
 import { safeRuntimeText } from "./runtime-requests.js";
+import { containsCredential } from "../security/credential-policy.js";
 
 export const MODEL_SETTING_FIELDS = Object.freeze([
   { key: "aiDefaultModel", label: "Default model (empty inherits; default selects Copilot default).", type: "text", optional: true },
@@ -15,6 +16,7 @@ const taskFields = Object.freeze({
 
 export function safeModelText(value, limit = 128) {
   return safeRuntimeText(value, limit) &&
+    !containsCredential(value) &&
     !/(?:^|[^A-Za-z0-9_-])(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16})(?![A-Za-z0-9_-])/u.test(value);
 }
 

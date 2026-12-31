@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 function Read-Landscape([string] $Path) {
     $settings = [System.Xml.XmlReaderSettings]::new()

@@ -80,6 +80,9 @@ test("credentials and incompatible runtime selections do not enter returned pref
   assert.throws(() => inspectProfileModelPreferences({ ai: { defaultModel: fakeApiKey } }),
     (error) => !error.message.includes(fakeApiKey));
   assert.equal(safeModelText(`Model ${fakeApiKey}`), false);
+  const googleKey = "AIza" + "B".repeat(35);
+  assert.equal(safeModelText(`Model ${googleKey}`), false);
+  assert.throws(() => inspectProfileModelPreferences({ ai: { defaultModel: googleKey } }), /Invalid profile model preferences/u);
   assert.equal(safeModelText("Model gpt-4o"), true);
   assert.throws(() => resolve({ useModelPreference: true, profile: { ai: { defaultModel: "profile-model" } },
     runtime: "agency", catalog }), /copilot runtime/u);

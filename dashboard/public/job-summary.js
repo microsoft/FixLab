@@ -1,11 +1,11 @@
 export function summaryText(value) {
-  const text = String(value ?? "").replace(/\s+/gu, " ").trim().slice(0, 2000);
+  const text = String(value ?? "").replace(/\s+/gu, " ").trim();
   if (/(?:password|passwd|secret|token|authorization|bearer|cookie|connection.?string|private.?key|api[-_ ]?key)/iu.test(text) ||
       /\b(?:(?:account|access|shared[-_ ]?access)[-_ ]?key|pwd)\b["']?\s*[:=]\s*\S/iu.test(text) ||
       /\b(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|sk-|(?:sk|rk)_(?:live|test)_|AIza)[A-Za-z0-9_-]{16,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\./u.test(text)) {
     return "[Sensitive detail omitted]";
   }
-  return text.replace(/https?:\/\/\S+/giu, "[Link omitted]") || "Not recorded";
+  return text.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/giu, "[Link omitted]").slice(0, 2000) || "Not recorded";
 }
 
 export function jobSummarySections(job, stageNames) {

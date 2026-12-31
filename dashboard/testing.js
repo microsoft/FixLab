@@ -97,6 +97,9 @@ export function repositoryTestFile(repository, value, profile) {
   if (!details.isFile() || details.size > MAX_TEST_FILE_BYTES) {
     throw new Error(`test file must be a regular file of at most ${MAX_TEST_FILE_BYTES} bytes`);
   }
+  if (details.nlink > 1) {
+    throw new Error("test files cannot have multiple hard links");
+  }
   const content = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(path));
   boundedText(content, "test file", MAX_TEST_FILE_BYTES);
   rejectBrowserState(content);
@@ -136,6 +139,7 @@ export function configuredTestRunners(profile, repository) {
     if (containsCredential(command.args.join(" "))) {
       throw new Error("runner arguments cannot contain credentials; use protected runtime environment sources");
     }
+    suppliedBrowserOrigins(command.args);
     const testPatterns = runner.testPatterns ?? [];
     if (!Array.isArray(testPatterns) || testPatterns.length > 20 ||
         testPatterns.some((pattern) => typeof pattern !== "string" || !pattern || pattern.length > 300 ||

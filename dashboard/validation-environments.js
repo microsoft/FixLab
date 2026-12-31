@@ -22,7 +22,7 @@ export function configuredValidationEnvironments(profile) {
 
 // Browser issue plans cannot run without an environment, so an unselected one means DEV.
 export function issuePlanEnvironment(profile, selected) {
-  if (selected || !profile?.browserAutomation?.testSynthesis?.issuePlans) {
+  if (selected || profile?.browserAutomation?.enabled === false || !profile?.browserAutomation?.testSynthesis?.issuePlans) {
     return selected ?? "";
   }
   const environments = configuredValidationEnvironments(profile);

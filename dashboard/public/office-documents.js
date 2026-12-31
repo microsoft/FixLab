@@ -1,4 +1,4 @@
-import { jobSummarySections } from "./job-summary.js";
+import { jobSummarySections, summaryText } from "./job-summary.js";
 
 const encoder = new TextEncoder();
 const escapeXml = (value) => String(value ?? "").replace(/[&<>"']/gu, (character) => ({
@@ -11,6 +11,7 @@ export function safeJobLink(value, type) {
     if (url.protocol !== "https:" || url.username || url.password || url.port || url.search || url.hash) { return ""; }
     const host = url.hostname.toLowerCase();
     const path = url.pathname;
+    if (summaryText(decodeURIComponent(path)) === "[Sensitive detail omitted]") { return ""; }
     if (type === "ado" && (
       host === "dev.azure.com" && /^\/[^/]+\/[^/]+\/_workitems\/edit\/\d+\/?$/iu.test(path) ||
       /^[a-z0-9-]+\.visualstudio\.com$/u.test(host) && /^\/[^/]+\/_workitems\/edit\/\d+\/?$/iu.test(path)

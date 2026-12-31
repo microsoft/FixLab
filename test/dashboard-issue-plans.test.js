@@ -98,6 +98,8 @@ test("an unselected environment uses DEV for browser issue plans or asks before 
   assert.equal(issuePlanEnvironment(profile, ""), "Dev");
   assert.equal(issuePlanEnvironment(profile, "sit"), "sit");
   assert.equal(issuePlanEnvironment({ environments: ["dev"] }, ""), "");
+  assert.equal(issuePlanEnvironment({ ...profile, environments: ["local"],
+    browserAutomation: { ...profile.browserAutomation, enabled: false } }, ""), "");
   assert.throws(() => issuePlanEnvironment({ ...profile, environments: ["sit", "uat"] }, ""),
     /Choose a Validation environment in Run options \(sit, uat\)/u);
 });
