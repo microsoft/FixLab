@@ -74,6 +74,14 @@ test("credential formats and authentication schemes are detected and fully redac
     assert.equal(containsCredential(header), true);
     assert.equal(redactCredentials(header), "[REDACTED]\nNext: retained");
   }
+  for (const key of ["AccountKey", "SharedAccessKey"]) {
+    const connection = `AccountName=example;${key}=synthetic-private-key`;
+    assert.equal(containsCredential(connection), true);
+    assert.doesNotMatch(redactCredentials(connection), /synthetic-private-key/u);
+  }
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl";
+  assert.equal(containsCredential(jwt), true);
+  assert.doesNotMatch(redactCredentials(jwt), /c2lnbmF0dXJl/u);
 });
 
 test("quoted passwords, database URLs and fragment tokens are treated as credentials", () => {
@@ -114,7 +122,9 @@ test("testing runners reject credential arguments and expose only executable inp
   for (const args of [
     ["--api-key", "synthetic-secret"],
     ["--access-token", "ghp_" + "a".repeat(36)],
-    ["--api-key=AIza" + "B".repeat(35)]
+    ["--api-key=AIza" + "B".repeat(35)],
+    ["--connection", "AccountName=example;AccountKey=synthetic-private-key"],
+    ["--connection", "SharedAccessKey=synthetic-private-key"]
   ]) {
     assert.throws(() => configuredTestRunners({ testing: { runners: [
       { ...runner, command: { executable: "node", args } }

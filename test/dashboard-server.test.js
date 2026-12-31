@@ -14605,6 +14605,8 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
     symlinkSync(join(repository, "sessions"), join(repository, "session-alias"), process.platform === "win32" ? "junction" : "dir");
     writeFileSync(join(repository, "bearer.txt"), "Bearer abcdefghijklmnopqrstuvwxyz");
     writeFileSync(join(repository, "basic.txt"), "Authorization: Basic dXNlcjpwYXNz");
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl";
+    writeFileSync(join(repository, "token.json"), JSON.stringify({ id_token: jwt }));
     writeFileSync(join(repository, "invalid.txt"), Buffer.from([0xc3, 0x28]));
     writeFileSync(join(repository, "binary.txt"), "case\u0000data");
     writeFileSync(join(repository, "url.txt"), "https://user:password@app.example.test");
@@ -14620,6 +14622,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ path: "session-alias/dev/session.json" }],
       [{ path: "bearer.txt" }],
       [{ path: "basic.txt" }],
+      [{ path: "token.json" }],
       [{ path: "invalid.txt" }],
       [{ path: "binary.txt" }],
       [{ path: "url.txt" }],
@@ -14630,6 +14633,7 @@ test("testing inputs reject oversized, unsafe and escaping files without launchi
       [{ name: "storage-state.json", content: "{}" }],
       [{ name: "cases.txt", content: "Bearer abcdefghijklmnopqrstuvwxyz" }],
       [{ name: "cases.txt", content: "Authorization: Basic dXNlcjpwYXNz" }],
+      [{ name: "fixture.json", content: JSON.stringify({ id_token: jwt }) }],
       [{ name: "cases.txt", content: `ghp_${"a".repeat(36)}` }],
       [{ name: "script.exe", content: "not text" }],
       Array.from({ length: 6 }, () => ({ name: "cases.txt", content: "case" }))

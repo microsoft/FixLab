@@ -3,12 +3,12 @@ import { isAbsolute, relative, resolve } from "node:path";
 const credentialPatterns = [
   /\b(?:Cookie|Set-Cookie)\s*:\s*[^\r\n]*/gi,
   /(?:\bAuthorization\b\s*:\s*(?:Bearer|Basic|Negotiate|NTLM)\s+|\bBearer\s+)[^\s,;]+/gi,
-  /\b(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key)\b["']?\s*(?:=|:)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)/gi,
-  /(--(?:password|passwd|secret|access[-_]?token|refresh[-_]?token|token|authorization|bearer|cookie|client[-_]?secret|api[-_]?key)(?:=|\s+))(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\S+)/gi,
+  /\b(?:password|passwd|secret|token|access[_-]?token|refresh[_-]?token|authorization|bearer|cookie|client[_-]?secret|api[_-]?key|account[_-]?key|shared[_-]?access[_-]?key)\b["']?\s*(?:=|:)\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)/gi,
+  /(--(?:password|passwd|secret|access[-_]?token|refresh[-_]?token|token|authorization|bearer|cookie|client[-_]?secret|api[-_]?key|account[-_]?key|shared[-_]?access[-_]?key)(?:=|\s+))(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\S+)/gi,
   /https?:\/\/[^\s/@]+@/gi,
   // Other schemes allow a bare user name (ssh://git@host), so only a password is a credential.
   /\b[a-z][a-z0-9+.-]*:\/\/[^\s/@:"'<>]*:[^\s/@"'<>]+@/gi,
-  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,})\b/gi
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|sk-(?:proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b/gi
 ];
 
 
